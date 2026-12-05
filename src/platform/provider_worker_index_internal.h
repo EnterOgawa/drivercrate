@@ -2,7 +2,7 @@
 /**
  * @file provider_worker_index_internal.h
  * @brief 通常workerの固定索引serviceと隔離fixture能力を定義します
- * @version 01.09.00
+ * @version 01.15.00
  * @date 2026/10/11
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -32,6 +32,12 @@
  * Ver.01.07.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.08.00 Shunji Ogawa  2026/11/18  P3同scan fullhost観測と取得直前拒否を接続
  * Ver.01.09.00 Shunji Ogawa  2026/11/20  機種条件付き行の端末型番観測を追加
+ * Ver.01.10.00 Shunji Ogawa  2026/11/29  通常検索へASUS基板観測と専用固定取得を追加
+ * Ver.01.11.00 Shunji Ogawa  2026/11/29  認証した機種別行を選択時の検査入口へ結合
+ * Ver.01.12.00 Shunji Ogawa  2026/11/29  製品の機種別検査を利用者指定ZIPへ接続
+ * Ver.01.13.00 Shunji Ogawa  2026/11/29  二段規約索引と認証済み親を同じ端末スキャンへ接続
+ * Ver.01.14.00 Shunji Ogawa  2026/11/29  公式Catalog別配布の固定取得を同じ検索に接続
+ * Ver.01.15.00 Shunji Ogawa  2026/12/02  配置付きSFX専用索引の固定取得依存を追加
  * </pre>
  *
  * @note 製品constructorはこの能力を外部入力から作りません
@@ -40,10 +46,12 @@
 //------------------------------------------------------------------------------
 #pragma once
 #include "core/index_capacity_limits.h"
+#include "platform/asus_system_identity.h"
 #include "platform/inf_dependency_native_internal.h"
 #include "platform/provider_worker.h"
 #include "platform/signed_index_store.h"
 #include "platform/signed_index_refresh.h"
+#include "platform/signed_index_asus_model_zip_record.h"
 #include "platform/signed_index_acquisition_adapter.h"
 #include "platform/official_http_transport.h"
 #include "platform/driver_store_inf_transport_internal.h"
@@ -122,6 +130,35 @@ struct Services {
 	std::function<HardwareRefreshResult()>										  hardwareRefresh ;
 	/// 機種条件付き索引用の端末内型番観測です。空は不明として扱います
 	std::function<IndexPlatformMachineIdentity()>								  platformMachine ;
+	/// 機種別ZIPに使う同端末の基板観測です。空のfixtureを補完しません
+	std::function<NativeError( AsusSupportPageRequest &, bool &)>				  asusBoard ;
+	/// 通常本文の処理後にだけ呼ぶ、同じ認証済み親を借りる固定匿名入口です
+	std::function<AsusModelZipRefreshResult(
+		const AuthenticatedIndexAssetBytes &, const AuthenticatedAsusModelZipIndex *,
+		std::chrono::steady_clock::time_point, const ProviderScanCancellation &)>
+		refreshAsusModelZip ;
+	/// 親v2を確認した同じ通常スキャンだけで呼ぶ二段規約専用の固定匿名入口です
+	std::function<LinkedTermsRefreshResult( const IndexRecordsSchemaReceipt &,
+										   std::chrono::steady_clock::time_point,
+										   const ProviderScanCancellation &)>
+		refreshLinkedTerms ;
+	/// 同じ親v2だけを借用する公式Catalog別配布の固定匿名取得です
+	std::function<CatalogOverflowRefreshResult( const IndexRecordsSchemaReceipt &,
+											   std::chrono::steady_clock::time_point,
+											   const ProviderScanCancellation &)>
+		refreshCatalogOverflow ;
+	/// 通常検索と同じ親v2に結ぶ配置付きSFX専用索引の取得依存
+	std::function<ParentBoundIndexRefreshResult( const IndexRecordsSchemaReceipt &,
+												std::chrono::steady_clock::time_point,
+												const ProviderScanCancellation &)>
+		refreshCopyInf ;
+	/// 同workerの検査入口です。同一の実タスクと元署名行を同期で借用します。空の場合は閲覧用です
+	std::function<OfficialPreparationTransferResult( const AsusModelZipIndexRecord &,
+													const OfficialPreparationTask &,
+													const PreparationCancellation &)>
+		 inspectAsusModelZip ;
+	/// 同じ元行に対する利用者指定ZIPを実検査する固定製品入口です。内部fixtureは既定で無効です
+	bool asusLocalZipInspection{} ;
 } ;
 /** @brief Unit専用serviceをprivate worker constructorへ結ぶ内部能力です */
 struct Access {

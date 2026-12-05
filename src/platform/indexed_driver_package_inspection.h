@@ -2,7 +2,7 @@
 /**
  * @file indexed_driver_package_inspection.h
  * @brief 索引hintと固定済みarchiveの通常共通検査を結合する
- * @version 01.06.00
+ * @version 01.09.00
  * @date 2026/10/05
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -28,6 +28,9 @@
  * Ver.01.04.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.05.00 Shunji Ogawa  2026/11/22  公式範囲の元CABと現在Modelsを端末で独立照合
  * Ver.01.06.00 Shunji Ogawa  2026/11/22  公式範囲の保持閉包を元署名と再照合
+ * Ver.01.07.00 Shunji Ogawa  2026/11/29  機種別ZIPの保護入力と元配布行の内容照合を追加
+ * Ver.01.08.00 Shunji Ogawa  2026/12/03  公式Catalog v3音声子の元CABと読み取り作用を保持
+ * Ver.01.09.00 Shunji Ogawa  2026/12/04  Store関連付けの元閉包検査を宣言
  * </pre>
  *
  * @note Worker内だけで使用する。Hintはmetadata参照であり、索引署名、公式由来、取得許可、
@@ -46,6 +49,8 @@
 #include <vector>
 
 namespace drivercrate {
+struct AsusModelZipIndexRecord ;
+struct IndexDistributionRecord ;
 namespace signed_index_detail {
 struct CollectorScopedModelsEvidence ;
 }
@@ -108,6 +113,109 @@ struct IndexedDriverPackageInspection {
 	CommonDriverPackageInspection inspection ;
 } ;
 
+/** @brief 公式Catalog v3の元CABと音声子の同じ元選択から検査した非実行内容です */
+struct IndexedAudioComponentInspection {
+	/// 元署名行のハッシュです。別の行への再利用には新規検査を要求します
+	std::wstring				  recordSha256 ;
+	/// 元取得を結合した署名索引のハッシュです
+	std::wstring				  indexSha256 ;
+	/// 抽出しなかったファイルを含む元CABの全通常ファイルです
+	std::vector<OfficialZipEntry> archiveEntries ;
+	/// 元の主Hardware IDと同じModelsから読んだ基本導入節です
+	std::wstring				  basicSection ;
+	/// 現在Windowsの装飾済み導入節、配置、COMとサービスの検査結果です
+	SelectedComponentInfEffects	  effects ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 公式Catalog v3のSoftwareComponent CABで専用読取りを試せるか確認します
+ * @param[in] record 認証済み索引をcodecで読んだ元レコードです
+ * @return 同形式と元用途・クラスに限ってtrueです。媒体と作用は照合していません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool mayInspectIndexedAudioComponent( const IndexDistributionRecord &record) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元公式レコードがStore関連付けの更新条件と利用者通知を持つか確認します
+ * @param[in] record 同じ認証済み索引の元レコードです
+ * @return Windows 11 25H2以降の完全対象と元INFに結ぶ通知がそろった場合trueです
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool mayInspectIndexedStoreComponent( const IndexDistributionRecord &record) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元公式CABからStore関連付けを持つ元INFとCATだけを検査して保持します
+ * @param[in] session 同じ取得を所有するスキャンです
+ * @param[in] hint 元署名と取得に結ぶ元CABと唯一の選択INFです
+ * @param[in] input 元取得を保持した管理者保護領域です
+ * @param[in] record 同じ認証済みの公式レコードです
+ * @param[out] content 全照合に成功した元閉包です。失敗時は空です
+ * @param[in] cancellation 協調取消しを照会します
+ * @return 元閉包を保持した場合0、それ以外はHRESULTです
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError inspectIndexedStoreComponent( ScanSessionId				   session,
+													   const IndexedDriverArchiveHint &hint,
+													   const DriverArchiveInput		  &input,
+													   const IndexDistributionRecord  &record,
+													   CollectorDriverPackageContent  &content,
+													   const std::function<bool()> &cancellation) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元公式レコードと保持したStore関連付けのINF・CATを再照合します
+ * @param[in] session 同じ取得を所有するスキャンです
+ * @param[in] hint 同じ取得、元CABと唯一の選択INFの期待値です
+ * @param[in] record 同じ認証済みの公式レコードです
+ * @param[in] content 非実行内容検査で保持した元閉包です
+ * @return 全照合に成功した場合0、それ以外はHRESULTです
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError reverifyIndexedStoreComponent(
+	ScanSessionId session, const IndexedDriverArchiveHint &hint,
+	const IndexDistributionRecord &record, const CollectorDriverPackageContent &content) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ署名行とCABから選択した音声子機器の内容を検査します
+ * @param[in] session 同取得を所有するスキャンです
+ * @param[in] hint 元行と同一の取得物・選択INFの証拠です
+ * @param[in] input 同じCABを固定した管理者保護領域の取得結果です
+ * @param[in] record 同一の認証済みv3元レコードです
+ * @param[in] content 通常検査で同じ元CABから保持した一件の署名閉包です
+ * @param[out] result 元一覧と作用を所有する結果です。失敗時は空です
+ * @param[in] cancellation 同workerの協調取消しです
+ * @return 元内容と作用が一致して0、その他は元HRESULTです
+ * @pre 呼出し側が署名索引・取得許可・実取得seal・期限を検証します
+ * @note 読取り専用です。端末の実選択、適合、導入許可は発行しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError inspectIndexedAudioComponent(
+	ScanSessionId session, const IndexedDriverArchiveHint &hint, const DriverArchiveInput &input,
+	const IndexDistributionRecord &record, const CommonDriverPackageInspection &content,
+	IndexedAudioComponentInspection &result, const std::function<bool()> &cancellation = {}) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 保持した音声子の元行、CABと同じ作用を読み直します
+ * @param[in] session 同取得を所有するスキャンです
+ * @param[in] hint 元行と同じ取得物の期待値です
+ * @param[in] input 元の保護CABです
+ * @param[in] record 認証済みの同じ元レコードです
+ * @param[in] content 通常検査で保持した同じ元CABの署名閉包です
+ * @param[in] result 同じ選択から得た保持中の元検査結果です
+ * @return 元byte、全閉包、署名と作用が一致する場合0、その他は元HRESULTです
+ * @pre 呼出し側が元取得の所有・許可・期限を検証します
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError reverifyIndexedAudioComponent(
+	ScanSessionId session, const IndexedDriverArchiveHint &hint, const DriverArchiveInput &input,
+	const IndexDistributionRecord &record, const CommonDriverPackageInspection &content,
+	const IndexedAudioComponentInspection &result) ;
+
 //------------------------------------------------------------------------------
 /**
  * @brief 索引hintと固定済み入力の有限identityだけを非I/Oで照合する
@@ -142,6 +250,24 @@ struct IndexedDriverPackageInspection {
 	ScanSessionId activeScanSessionId, const IndexedDriverArchiveHint &hint,
 	const DriverArchiveInput &input, OfficialDriverArchiveFormat format,
 	IndexedDriverPackageInspection &result, const std::function<bool()> &cancellation = {}) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 保護済みZIPを機種別索引の元行と通常の署名・内容検査へ照合します
+ * @param[in] activeScanSessionId 元行を選んだ0ではないスキャンです
+ * @param[in] manifestSha256 認証済みの機種別マニフェストの小文字SHA-256です
+ * @param[in] row 同じ元マニフェストに結び、呼出し側が原期限を確認した一行です
+ * @param[in] input 同じスキャンが全呼出し中保持する保護ZIPです。出力とaliasさせません
+ * @param[out] content 同じINFとCAT・署名者・元Modelsを確認した保護閉包です。失敗では空です
+ * @param[in] cancellation 空または同worker内で同期使用する非blocking停止確認です
+ * @return 内容一致時0、それ以外は入力・検査・停止のHRESULTです
+ * @note 端末適合性、配布規約への同意、導入権限は発行しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError inspectIndexedAsusModelZip(
+	ScanSessionId activeScanSessionId, std::wstring_view manifestSha256,
+	const AsusModelZipIndexRecord &row, const DriverArchiveInput &input,
+	CommonInfInspection &content, const std::function<bool()> &cancellation = {}) ;
 
 //------------------------------------------------------------------------------
 /**

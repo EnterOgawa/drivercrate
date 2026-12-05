@@ -2,7 +2,7 @@
 /**
  * @file composite_update_provider.h
  * @brief 複合update provider定義
- * @version 01.17.00
+ * @version 01.17.01
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -91,6 +91,7 @@
  * Ver.01.15.00 Shunji Ogawa  2026/11/23  現行計画へ残る署名索引の検査専用対象を保持
  * Ver.01.16.00 Shunji Ogawa  2026/11/23  取得操作の取消しを候補発行の確定まで結ぶ
  * Ver.01.17.00 Shunji Ogawa  2026/11/23  明示同意したWiX規約を同じ導入操作内だけに保持
+ * Ver.01.17.01 Shunji Ogawa  2026/12/02  継続する署名索引対象を元候補の機器集合へ絞る入口を追加
  * </pre>
  *
  * @note 組み込みProviderの検索・取得・導入を同じregistryで管理し、旧sessionを拒否します
@@ -196,6 +197,12 @@ public:
 	 */
 	[[nodiscard]] bool isRetainedPreparationReference( std::wstring_view				 identity,
 													  const OfficialPreparationPlan &plan) const ;
+	/**
+	 * @brief 継続計画の署名索引の通常取得を、元表示で全機器を結合した対象へ絞ります
+	 * @param[in,out] plan 同じスキャンの未選択対象です。該当対象だけを除き、元値と順序は保持します
+	 * @note 同じworker上で同期処理します。検査専用対象と他の取得元は各自の検証へ渡します
+	 */
+	void			   pruneUnpublishedIndexPreparationTargets( OfficialPreparationPlan &plan) const ;
 	/**
 	 * @brief 現行計画で未消費の検査専用対象だけを元候補に保持します
 	 * @param[in] plan 同じworkerが照合した現行計画です。nullptrの場合は検査対象をすべて失効します

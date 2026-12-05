@@ -2,7 +2,7 @@
 /**
  * @file metadata_inventory_tests.cpp
  * @brief 現在属性列挙の上限・欠損・停止境界の決定的試験
- * @version 01.17.03
+ * @version 01.17.07
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -51,6 +51,10 @@
  * Ver.01.17.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
  * Ver.01.17.02 Shunji Ogawa  2026/11/27  ホスト観測付きの部分一致集約と個別取得準備を検証
  * Ver.01.17.03 Shunji Ogawa  2026/11/28  元scanと同じ時刻を取得前表示試験へ渡す
+ * Ver.01.17.04 Shunji Ogawa  2026/11/28  互換ID未設定・アクセス拒否・非一致を対照検証
+ * Ver.01.17.05 Shunji Ogawa  2026/11/29  Catalogの互換属性が限定用途でだけ使えることを確認
+ * Ver.01.17.06 Shunji Ogawa  2026/12/02  容量試験の端末数を元ハンドルの一回の発行から観測
+ * Ver.01.17.07 Shunji Ogawa  2026/12/03  属性が未設定の対照に使う期待診断値の説明を補足
  * </pre>
  *
  * @note 現在属性とdevnodeの六APIを全てfakeへ置換し、実device列挙と導入を行わない
@@ -1180,6 +1184,8 @@ struct WorkerIndexState {
 	std::vector<unsigned>	 hardwareOrder ;
 	/// 容量試験だけが指定する完全fake present件数です。既存既定は二件です
 	DWORD					 capacityNodes{2U} ;
+	/// 通常照合が発行した元端末集合の件数です。検査用に再発行しません
+	std::atomic_size_t		 indexPresentCount{} ;
 	/// 容量試験だけの架空末尾公開IDです。空は既存の人工IDです
 	std::wstring			 capacityPublishedId ;
 	/// 0正常、1非一意、2入力不足、3元API障害のinventory mode
@@ -1447,6 +1453,7 @@ public:
 			return resolver ;
 		}
 
+		state_->indexPresentCount = present.size() ;
 		return std::make_unique<WorkerIndexStoppingResolver>( std::move( resolver), state_) ;
 	}
 	/**
@@ -1832,7 +1839,11 @@ void testIndexIdExplicitEmptyLists( TestContext &context)
 			static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER))) ;
 	auto missing	  = indexIdProperty( oneNull) ;	// 正常NUL本文を持っていても初回不存在です
 	missing.sizeError = ERROR_NOT_FOUND ;
-	addBoth( "N12-missing", missing, static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_NOT_FOUND))) ;
+	// Hardware IDとCompatible IDの片方が未設定の場合に期待する診断値です
+	const auto missingError = static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_NOT_FOUND)) ;
+	// 未設定の元診断を残し、別属性の検証済みHardware一致だけを独立して確認します
+	cases.push_back( {"N12-missing-H", missing, {}, missingError, 0U}) ;
+	cases.push_back( {"N12-missing-C", {}, missing, missingError, 1U}) ;
 	// 初回・二回目の二診断を別々に保持します
 	for( const bool sizeQuery : {true, false}) {
 		// Win32診断をERROR_INVALID_DATAへまとめず、元codeを期待します
@@ -1919,8 +1930,12 @@ void testIndexIdExplicitEmptyLists( TestContext &context)
 					   "{11111111-2222-3333-4444-555555555555}", issued, present) ;	// 元公開tuple
 				DRIVERCRATE_EXPECT( context, result.completed == (testCase.expectedError == 0U)) ;
 				DRIVERCRATE_EXPECT( context, result.error == testCase.expectedError) ;
+				const bool expectPartialProof =
+					testCase.expectedError != 0U &&
+					testCase.expectedMatches != 0U ;	// 元診断と独立した正の一致です
 				DRIVERCRATE_EXPECT( context, result.devices.size() == testCase.expectedMatches &&
-												!result.positiveProof) ;
+												static_cast<bool>( result.positiveProof) ==
+													expectPartialProof) ;
 				DRIVERCRATE_EXPECT( context, result.context == issued &&
 												run.fixture.propertyCalls == propertyCalls) ;
 				DRIVERCRATE_EXPECT( context, result.devices.empty() ||
@@ -2795,6 +2810,36 @@ void runDriverStoreIndexResolverTests( TestContext									   &context,
 		const auto scoped =
 			callback->resolveHardwareId( CATALOG_HARDWARE_ID, PUBLISHED_CLASS, issued,
 										nodes) ;	// HardwareIds限定の結果です
+		const auto catalog = callback->resolveCatalogId(
+			CATALOG_HARDWARE_ID, PUBLISHED_CLASS, issued, nodes) ;	// 共通公式用途の個別照合です
+		DRIVERCRATE_EXPECT( context, catalog.context == issued && catalog.completed &&
+										catalog.error == 0U && catalog.devices == result.devices &&
+										catalog.deviceProofs.size() == 1U &&
+										catalog.deviceProofs[0]) ;
+		// 専用の互換属性証拠を、通常の照合や完全Hardware限定として使えないことを確認します
+		if( catalog.deviceProofs.size() == 1U && catalog.deviceProofs[0]) {
+			const auto &proof = *catalog.deviceProofs[0] ;	// 元属性と一件の端末に結ぶ証拠です
+			const bool	compatibleMatch =
+				run.fixture.publishedIdInCompatible ;	// 端末側だけで選んだ原属性です
+			DRIVERCRATE_EXPECT( context, proof.catalogCompatible() == compatibleMatch) ;
+			DRIVERCRATE_EXPECT( context,
+							   proof.matches( issued, kind, CATALOG_HARDWARE_ID, PUBLISHED_CLASS,
+											 GetCurrentThreadId(), catalog.devices, catalog.error,
+											 catalog.completed, nodes[0], true, true)) ;
+			DRIVERCRATE_EXPECT(
+				context, proof.matches( issued, kind, CATALOG_HARDWARE_ID, PUBLISHED_CLASS,
+									   GetCurrentThreadId(), catalog.devices, catalog.error,
+									   catalog.completed, nodes[0], true) == !compatibleMatch) ;
+			DRIVERCRATE_EXPECT( context,
+							   !proof.matches( issued, kind, CATALOG_HARDWARE_ID, PUBLISHED_CLASS,
+											  GetCurrentThreadId(), catalog.devices, catalog.error,
+											  catalog.completed, nodes[0], false, true)) ;
+			DRIVERCRATE_EXPECT( context,
+							   !proof.matches( issued, kind, CATALOG_HARDWARE_ID, PUBLISHED_CLASS,
+											  GetCurrentThreadId(), catalog.devices, catalog.error,
+											  catalog.completed, nodes[1], true, true)) ;
+		}
+
 		DRIVERCRATE_EXPECT( context,
 						   scoped.context == issued && scoped.completed && scoped.error == 0U) ;
 		// 同じ完全値がCompatibleIdsにだけある場合は個別証拠も発行しません
@@ -3127,13 +3172,13 @@ void runDriverStoreIndexResolverTests( TestContext									   &context,
 		}
 	}
 
-	// 既知Classの端末でCompatibleIdsだけの読取失敗を再現します
-	{
+	// 同じ既知Classの端末で、CompatibleIds未設定と拒否を比較します
+	for( const auto fault : {PropertyFault::MISSING, PropertyFault::ACCESS_DENIED}) {
 		const auto runOwner	  = std::make_unique<InventoryCase>() ;	// 同scanのfixtureを保持します
 		auto	  &run		  = *runOwner ;							// 属性の読取診断を設定します
 		run.fixture.faultKey  = DEVPKEY_Device_CompatibleIds ;
 		run.fixture.faultNode = 0U ;
-		run.fixture.propertyFault = PropertyFault::ACCESS_DENIED ;
+		run.fixture.propertyFault = fault ;
 		static_cast<void>( run.scanForIndex()) ;
 		IndexLookupContext		  issued ;	// 同scanで発行したcontextです
 		std::vector<std::wstring> nodes ;	// 元の全presentです
@@ -3141,17 +3186,44 @@ void runDriverStoreIndexResolverTests( TestContext									   &context,
 			// 同scanの能力
 			run.provider.makeIndexPublicIdResolver( 902U, issued, nodes) ;
 		DRIVERCRATE_EXPECT( context, callback && nodes.size() == 2U) ;
-		// 既知ClassではHardwareIds限定照合だけがCompatibleIdsの読取診断に影響されません
+		// 元列挙成立時だけ未設定の部分一致と他診断での拒否を比較します
 		if( callback && nodes.size() == 2U) {
+			const bool missing =
+				// 未設定だけが完全Hardware一致を保持します
+				fault == PropertyFault::MISSING ;
+			const auto expectedError = static_cast<NativeError>(
+				missing ? HRESULT_FROM_WIN32( ERROR_NOT_FOUND) : E_ACCESSDENIED) ;	// 元の読取診断です
 			const auto result =
 				callback->resolve( IndexPnpIdKind::HARDWARE, PUBLISHED_ID, PUBLISHED_CLASS, issued,
 								  nodes) ;	// 両属性を必要とする従来照合です
+			const auto unrelated = callback->resolve(
+				IndexPnpIdKind::HARDWARE, "TESTBUS\\SYNTH_UNRELATED", PUBLISHED_CLASS, issued,
+				nodes) ;	// 属性が未設定の端末を別のIDへ結び付けません
 			const auto scoped = callback->resolveHardwareId( PUBLISHED_ID, PUBLISHED_CLASS, issued,
 															nodes) ;	// Hardwareは正常です
 			DRIVERCRATE_EXPECT( context,
-							   !result.completed &&
-								   result.error == static_cast<NativeError>( E_ACCESSDENIED) &&
-								   result.devices.empty()) ;
+							   !result.completed && result.error == expectedError &&
+								   static_cast<bool>( result.positiveProof) == missing &&
+								   result.devices == (missing ? std::vector<std::wstring>{nodes[0]}
+															  : std::vector<std::wstring>{})) ;
+			DRIVERCRATE_EXPECT( context, !unrelated.completed && unrelated.error == expectedError &&
+											!unrelated.positiveProof && unrelated.devices.empty()) ;
+			const auto lookup =
+				lookupSignedIndexRecords( snapshot, issued, issued, nodes, {}, nowUtc,
+										 // 署名済みfixtureと同じ個別関係です
+										 callback.get()) ;
+			DRIVERCRATE_EXPECT( context, lookup.lookup && lookup.lookup->relations().size() == 2U) ;
+			// 正の一致だけが元診断付きの部分関係として後続処理へ渡ります
+			if( lookup.lookup && lookup.lookup->relations().size() == 2U) {
+				const auto &relation = lookup.lookup->relations().front() ;	// 原Hardware関係です
+				DRIVERCRATE_EXPECT( context,
+								   relation.error == expectedError &&
+									   relation.state ==
+										   (missing ? IndexRecordMatchState::VERIFIED_PARTIAL
+													: IndexRecordMatchState::UNDETERMINED) &&
+									   relation.deviceIdentity.has_value() == missing) ;
+			}
+
 			DRIVERCRATE_EXPECT( context,
 							   scoped.context == issued && scoped.completed && scoped.error == 0U &&
 								   scoped.devices == std::vector<std::wstring>{nodes[0]} &&

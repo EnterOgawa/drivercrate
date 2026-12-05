@@ -2,7 +2,7 @@
 /**
  * @file signed_index_candidate_binding.h
  * @brief 元認証recordと実取得閉包から候補と指定導入routeを私有保持します
- * @version 01.21.00
+ * @version 01.25.00
  * @date 2026/10/12
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -46,6 +46,10 @@
  * Ver.01.20.00 Shunji Ogawa  2026/11/23  元規約に結ぶ導入同意と再検証の契約を追加
  * Ver.01.20.01 Shunji Ogawa  2026/11/27  初回検査と再照合で署名済み配布形式を共有
  * Ver.01.21.00 Shunji Ogawa  2026/11/28  全取得前参照に表示直前の個別期限を適用
+ * Ver.01.22.00 Shunji Ogawa  2026/11/29  メーカーの元Models主IDが一致した端末属性を保持
+ * Ver.01.23.00 Shunji Ogawa  2026/11/30  表示から集約した公式Catalog取得対象を通信前に拒否
+ * Ver.01.24.00 Shunji Ogawa  2026/12/03  公式Catalog音声子の非実行内容を元取得に保持
+ * Ver.01.25.00 Shunji Ogawa  2026/12/03  音声子の元作用検査の診断を保持
  * </pre>
  *
  * @note Worker内だけで直列使用し、公開設定から取得権限を生成しません
@@ -71,6 +75,8 @@
 #include <vector>
 
 namespace drivercrate {
+
+enum class IndexInboxIdMatch ;
 struct ScopedInfInstallQualification ;
 struct WixTermsPresentation ;
 
@@ -150,17 +156,19 @@ private:
 	/** @brief 元同scanの一意なtargetと既表示参照行を結合します */
 	struct Reference {
 		/// 原認証lookupのglobal関係位置
-		std::size_t					relationIndex{} ;
+		std::size_t						 relationIndex{} ;
 		/// 同じ選択意図へ厳密集約した全原Models recordのrelation位置。代表も含む
-		std::vector<std::size_t>	relationIndices ;
+		std::vector<std::size_t>		 relationIndices ;
 		/// describeが生成した未変更の取得対象
-		OfficialPreparationTarget	target ;
+		OfficialPreparationTarget		 target ;
 		/// 同Providerの既表示非導入行
-		UpdateCandidate				candidate ;
+		UpdateCandidate					 candidate ;
 		/// 元Driver Store現在行。現在版不足を補完しません
-		UpdateCandidate				current ;
+		UpdateCandidate					 current ;
 		/// 元deviceの検証済みopaque hint
-		OfficialDiscoveryDeviceHint hint ;
+		OfficialDiscoveryDeviceHint		 hint ;
+		/// メーカーの元Models主IDが一致した同じ端末属性です。通常の取得では空です
+		std::optional<IndexInboxIdMatch> vendorInboxMatch ;
 	} ;
 	/** @brief 元取得task・grant・seal・全内容をmove所有します */
 	struct PreparedRecord {
@@ -190,6 +198,10 @@ private:
 		IndexedDriverPackageInspection						   inspection ;
 		/// DMの元証拠で照合した非導入用の閉包です。保持した場合だけ非nullです
 		std::shared_ptr<const CollectorDriverPackageContent>   scopedInspection ;
+		/// 同じ公式v3行に結ぶ元音声子の証拠です。通常の導入閉包と互換ではありません
+		std::shared_ptr<const IndexedAudioComponentInspection> audioComponentInspection ;
+		/// 通常閉包の音声作用を読めなかった元診断です。未実施または成功時は0です
+		NativeError											   audioComponentInspectionError{} ;
 		/// 元署名EXEと同じ規約原文、MSIとドライバー閉包です。同じscanの検査専用で保持します
 		std::shared_ptr<const OfficialWixDriverContent>		   wixInspection ;
 		/// この元取得で発行した全言語の表示証拠です。同じものへの明示同意だけを照合します
@@ -273,8 +285,8 @@ private:
 		OfficialInfInstallBinding								  binding ;
 		/// 元検証済みbyteから生成し同issuerへ固定した必要役割計画です
 		std::shared_ptr<const RequiredDriverComponentPlan>		  requiredPlan ;
-		/// 公式配布対象のHardwareIds限定証拠に結ぶ元選択です
-		bool													  hardwareScoped{} ;
+		/// 公式配布の元Modelsと端末属性を導入直前まで照合する元選択です
+		bool													  publishedModelScoped{} ;
 		/// 同issuerの元present/current専用guardです。INFのrank tokenと分けます
 		std::uint64_t											  installerToken{} ;
 		/// 全guard後の表示用候補。権限は元record/tokenに保持します
@@ -284,6 +296,27 @@ private:
 	 * @brief 未発行の私有ownerを作ります
 	 */
 	SignedIndexCandidateBindingSession() = default ;
+	/**
+	 * @brief メーカーの元標準INFと端末の同梱観測を一つの元Models主IDへ結びます
+	 * @param[in] adapter 同じ署名索引と端末のworker内所有者です
+	 * @param[in] lookup 元スキャンの凍結済み照合です
+	 * @param[in] relationIndex 元Models主IDと端末に結んだ原関係の位置です
+	 * @param[in] target 同じ配布の確認計画です
+	 * @param[in] verifyCurrent 確定後の再読取りならtrue、検索公開前ならfalseです
+	 * @return 全条件が成立した場合だけ、同じ現用端末の照合属性を返します
+	 */
+	[[nodiscard]] static IndexInboxIdMatch observeVendorInboxMatch(
+		const SignedIndexAcquisitionAdapter &adapter, const SignedIndexRecordLookup &lookup,
+		std::size_t relationIndex, const OfficialPreparationTarget &target, bool verifyCurrent) ;
+	/**
+	 * @brief 明示選択したメーカー置換確認の原端末属性とホストを通信前に照合します
+	 * @param[in] adapter 取得計画を発行した同workerの所有者です
+	 * @param[in] target 元計画から選択された取得対象です
+	 * @return 通常取得または元条件の一致で0、非表示へ集約した対象や元観測の変更はHRESULTです
+	 */
+	[[nodiscard]] NativeError reverifyVendorInboxTarget(
+		const SignedIndexAcquisitionAdapter &adapter,
+		const OfficialPreparationTarget		&target) const ;
 	/**
 	 * @brief 新candidate・tokenを一括rollbackします
 	 * @param[in,out] store 元token issuer
@@ -321,7 +354,7 @@ private:
 	 * @param[in] hints 同deviceの検証済みopaque hint
 	 * @param[in] nowUtc 表示直前の信頼UTCです。未確認の場合は索引の参照を発行しません
 	 * @return 元recordと同deviceへ結合した非導入参照行
-	 * @note WiX候補は元計画と同じ端末への私有参照を保持し、検査専用の表示を返します
+	 * @note 同じ公式Catalog配布は期限が後退しない一件を表示します。WiX候補は検査専用です
 	 */
 	[[nodiscard]] std::vector<UpdateCandidate> makeReferences(
 		const std::shared_ptr<const SignedIndexRecordLookup> &lookup,
@@ -329,6 +362,22 @@ private:
 		std::span<const UpdateCandidate>			 candidates,
 		std::span<const OfficialDiscoveryDeviceHint> hints,
 		std::optional<std::chrono::sys_seconds>		 nowUtc) ;
+	/**
+	 * @brief 端末別の取得前参照を、同じ公式Catalog配布の一意な再観測へ絞ります
+	 * @param[in] lookup 元スキャンの認証済み索引と照合関係です
+	 * @param[in] adapter 同じ元取得計画の発行者です
+	 * @param[in] plan 同じ元取得計画です。変更しません
+	 * @param[in] nowUtc 表示直前の信頼UTCです
+	 * @param[in,out] pending 元候補に対応する私有参照です
+	 * @param[in,out] displayed 公開する候補です。集約対象を除き元順序を維持します
+	 * @return 非表示にした同計画の元取得対象IDです
+	 * @throws std::bad_alloc 有限な元参照の比較値または非表示集合を確保できません
+	 */
+	[[nodiscard]] static std::vector<std::wstring> suppressRenewedCatalogReferences(
+		const std::shared_ptr<const SignedIndexRecordLookup> &lookup,
+		const SignedIndexAcquisitionAdapter &adapter, const OfficialPreparationPlan &plan,
+		std::chrono::sys_seconds nowUtc, std::vector<Reference> &pending,
+		std::vector<UpdateCandidate> &displayed) ;
 	/**
 	 * @brief 元取得と実sealを再確認して内容・rank・bindingをpendingへ監査します
 	 * @param[in,out] owner 元scan/取得の私有owner
@@ -487,6 +536,8 @@ private:
 		std::span<const WixInstallConsent> wixConsents = {}) ;
 	/// 最大256件の元targetと既表示行
 	std::vector<Reference>		references_ ;
+	/// 同じ公式配布として非表示にした同スキャンの元取得対象IDです
+	std::vector<std::wstring>	suppressedCatalogTargets_ ;
 	/// 元取得権限/byte/内容を単独所有する最大256record
 	std::vector<PreparedRecord> records_ ;
 	/// 全監査における元pair結果。観測0を適用性合格へしません

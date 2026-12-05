@@ -2,7 +2,7 @@
 /**
  * @file windows_update_scan_tests.cpp
  * @brief WUA共有終端と通常Compositeの部分結果保持を非通信で検証します
- * @version 01.00.06
+ * @version 01.00.08
  * @date 2026/11/12
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -26,6 +26,8 @@
  * Ver.01.00.04 Shunji Ogawa  2026/11/13  bounded opaque PnP IDのrank照合と限定回帰を接続
  * Ver.01.00.05 Shunji Ogawa  2026/11/13  847p9の型付きSYSTEM全作用と全選択資格を接続
  * Ver.01.00.06 Shunji Ogawa  2026/11/14  導入後の推奨表示から処理済み対象だけを除外
+ * Ver.01.00.07 Shunji Ogawa  2026/11/29  機種別取得の匿名診断改訂値に整合
+ * Ver.01.00.08 Shunji Ogawa  2026/11/29  公式Catalog別配布の匿名診断改訂値に整合
  * </pre>
  * @note 全実Providerのscanをfakeまたは無効へ固定し、現在行/通信/保護state生成を持ちません
  */
@@ -295,7 +297,7 @@ void terminalMatrix( drivercrate::test::TestContext &context)
 	DRIVERCRATE_EXPECT( context, !invalid.succeeded && invalid.state == ProviderScanState::FAILURE &&
 									invalid.error == static_cast<NativeError>( E_INVALIDARG) &&
 									isProviderScanResultConsistent( invalid, true)) ;
-	DRIVERCRATE_EXPECT( context, LOCAL_DIAGNOSTIC_REVISION == 12U) ;
+	DRIVERCRATE_EXPECT( context, LOCAL_DIAGNOSTIC_REVISION == 14U) ;
 }
 //------------------------------------------------------------------------------
 /**

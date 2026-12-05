@@ -2,7 +2,7 @@
 /**
  * @file update_types.h
  * @brief Driver update共通値型定義
- * @version 01.29.00
+ * @version 01.32.00
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -95,6 +95,9 @@
  * Ver.01.27.00 Shunji Ogawa  2026/11/23  同じ候補行の検査専用取得対象を追加
  * Ver.01.28.00 Shunji Ogawa  2026/11/23  WiX候補の規約を同じ元の検査行に結ぶ
  * Ver.01.29.00 Shunji Ogawa  2026/11/27  基本更新と別に表示する付随INFの件数を追加
+ * Ver.01.30.00 Shunji Ogawa  2026/11/29  Windows同梱版からの切替確認と検査結果を表示値に追加
+ * Ver.01.31.00 Shunji Ogawa  2026/12/03  音声子の適合確認段階と現用サービス設定を表示値に追加
+ * Ver.01.32.00 Shunji Ogawa  2026/12/03  格納済み互換新版の表示値を追加
  * </pre>
  *
  * @note Provider、状態管理、およびUI間で交換する値型を定義します。Windows固有型を公開せず、unit testからも利用できる構成とします
@@ -165,6 +168,16 @@ enum class DriverAction {
 	DOWNGRADE,
 	/// 初回導入の表示分類。Executor接続前は導入・初期選択を禁止する
 	INITIAL_INSTALL,
+} ;
+
+/** @brief 取得前の順位確認と検査済みWindows同梱版置換を区別します */
+enum class WindowsInboxReplacementState {
+	/// 同梱ドライバーからの切替に関する診断はありません
+	NONE,
+	/// 公式候補の取得、内容とWindows順位の確認を待っています
+	PENDING_REVIEW,
+	/// 別提供者の候補と、現用同梱ノードを上回るWindows順位を確認しました
+	VERIFIED,
 } ;
 
 /**
@@ -391,6 +404,40 @@ enum class CandidateInstallReadiness {
 	BLOCKED,
 } ;
 
+/** @brief 元と同じ音声子の読取りで確認した段階です */
+enum class AudioComponentAuditStage {
+	/// 音声子の個別観測は未実施です
+	NONE,
+	/// 元CABの依存参照と選択作用が未確認です
+	CONTENT,
+	/// 現在の子機器と元属性が未確認です
+	CHILD,
+	/// 対応する親機器の起動が未確認です
+	PARENT,
+	/// 元の現用INFと選択が未確認です
+	REGISTERED,
+	/// Windowsの候補の選択行と現用に対する順位が未確認です
+	SELECTION,
+	/// 現在のサービスと共有COMの元所有が未確認です
+	OWNERSHIP,
+	/// 元機器と現在登録を再確認できなかった状態です
+	RECHECK,
+	/// 元機器・選択・現用所有を読取りで確認しました
+	OBSERVED
+} ;
+
+/** @brief 音声子の同じ候補に紐づく公開可能な読取り結果です。導入許可は含みません */
+struct AudioComponentAuditStatus {
+	/// 個別の理由または読取り確認の状態です
+	AudioComponentAuditStage stage{AudioComponentAuditStage::NONE} ;
+	/// 失敗時の元HRESULTです。読取り確認成功時は0です
+	NativeError				 diagnostic{} ;
+	/// 現在のサービスに依存設定があり、候補での保持が未確認の場合trueです
+	bool					 hasDependencies{} ;
+	/// 現在のサービスに回復設定があり、候補での保持が未確認の場合trueです
+	bool					 hasRecovery{} ;
+} ;
+
 /**
  * @brief 候補の取得根拠、取得、内容、system監査とinstall準備状態を保持する
  *
@@ -408,6 +455,8 @@ struct CandidateAuditStatus {
 	CandidateAuditGateState	  systemApplicability{CandidateAuditGateState::PENDING} ;
 	/// 利用者がこの候補からinstall workflowを開始できる状態
 	CandidateInstallReadiness installReadiness{CandidateInstallReadiness::BLOCKED} ;
+	/// 同じ音声子の個別判定と設定の読取り結果です。通常候補では未実施です
+	AudioComponentAuditStatus audioComponent ;
 } ;
 
 /**
@@ -801,25 +850,31 @@ struct UpdateCandidate {
 	/// 由来、取得、内容、system適用性とinstall準備状態を独立して保持する
 	CandidateAuditStatus	   audit ;
 	/// 公式metadata候補だけが持つ前回観測との差。取得・監査・導入の許可ではない
-	std::optional<ReleaseObservationDifference>	 releaseObservationDifference ;
+	std::optional<ReleaseObservationDifference> releaseObservationDifference ;
 	/// trueの場合は現在device構成の代表行である。Driver存在は観測で別確認する
-	bool										 current{} ;
+	bool										current{} ;
+	/// 現用の一意な登録済みノードでWindows同梱属性を確認した現在行だけtrueです
+	bool										currentWindowsInboxDriver{} ;
+	/// 一意な端末適合を確認した格納済み新版です。現在構成と一緒に表示し、選択や導入に使いません
+	std::wstring								localDriverStoreUpdateVersion ;
+	/// 同梱版からの切替に関する表示状態です。導入の権限には使いません
+	WindowsInboxReplacementState windowsInboxReplacement{WindowsInboxReplacementState::NONE} ;
 	/// trueの場合はProviderが初期選択を許可する候補である
-	bool										 recommended{} ;
+	bool						 recommended{} ;
 	/// trueの場合だけ明示選択後のinstall workflowを開始できる。監査完了とは限らない
-	bool										 installable{} ;
+	bool						 installable{} ;
 	/// trueの場合は候補発行前に対象EULAを受諾済みである
-	bool										 eulaAccepted{} ;
+	bool						 eulaAccepted{} ;
 	/// trueの場合はProviderが全contentを保持済み
-	bool										 allContentCached{} ;
+	bool						 allContentCached{} ;
 	/// trueの場合はinstall後に再起動する可能性がある
-	bool										 rebootMayBeRequired{} ;
+	bool						 rebootMayBeRequired{} ;
 	/// trueの場合はWindows Update上のoptional候補である
-	bool										 browseOnly{} ;
+	bool						 browseOnly{} ;
 	/// 同一device／同一版にある取得元候補数
-	std::uint32_t								 equivalentSourceCount{1} ;
+	std::uint32_t				 equivalentSourceCount{1} ;
 	/// trueの場合は同一版内の既定取得元である
-	bool										 preferredSource{true} ;
+	bool						 preferredSource{true} ;
 	/// 情報検索だけの配布版と許諾表示。通常scan／現在属性行では値なし
 	std::optional<MetadataDistributionDetails>	 metadataDistribution ;
 	/// Local現在構成行だけが持つsession結合済み観測。生IDや導入許可を含まない

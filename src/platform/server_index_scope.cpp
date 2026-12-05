@@ -2,7 +2,7 @@
 /**
  * @file server_index_scope.cpp
  * @brief Server版/product別の三条件と同INF根拠を有限照合します
- * @version 01.02.00
+ * @version 01.02.01
  * @date 2026/11/17
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -24,6 +24,7 @@
  * Ver.01.01.00 Shunji Ogawa  2026/11/17  宣言Server scopeとpolicy・Models・identityを分離接続
  * Ver.01.01.01 Shunji Ogawa  2026/11/17  GetObject macroを当該翻訳単位のJSON検査から隔離
  * Ver.01.02.00 Shunji Ogawa  2026/11/18  P3同scan fullhost観測と取得直前拒否を接続
+ * Ver.01.02.01 Shunji Ogawa  2026/11/30  同じ配列位置の読取りでGetObjectのビルド時名衝突を回避
  * </pre>
  * @note 同期DTO/WinRT JSON検査だけで、host観測/通信/導入を行いません。未知/不正は空で保持します
  * @see docs/adr/0508-exact-server-release-collection-and-acquisition.md
@@ -33,16 +34,13 @@
 #include "platform/signed_index_acquisition_descriptor_internal.h"
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <regex>
 #include <string>
 #include <initializer_list>
 #include <stdexcept>
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.Collections.h>
-
-// Windows SDKのGetObject aliasを保存し、以下のWinRT JSON member名へ展開させません
-#pragma push_macro( "GetObject")
-#undef GetObject
 
 namespace drivercrate {
 namespace {
@@ -520,8 +518,8 @@ bool isLegacyServerIndexRecord( const winrt::Windows::Data::Json::JsonObject &re
 
 		bool generic{} ;	// 旧generic条件も重複を許しません
 		// 全元条件を検査し、new markerや未知LOCAL_CHECKを残したままfallbackしません
-		for( const auto &item : items) {
-			const auto		   condition = item.GetObject() ;						// 一原条件です
+		for( std::uint32_t index{}; index < items.Size(); ++index) {
+			const auto		   condition = items.GetObjectAt( index) ;				// 同じ位置の原条件です
 			const std::wstring text{condition.GetNamedString( L"description")} ;	// 値を正規化しません
 			// 旧generic一個だけを例外にして新markerと分離します
 			if( condition.GetNamedString( L"kind") == L"LOCAL_CHECK") {
@@ -597,8 +595,8 @@ ServerIndexScope readServerIndexTemplateScope( const winrt::Windows::Data::Json:
 			winrt::to_string( published.GetNamedString( L"evidenceSha256")),
 			IndexRecordsStatus::INVALID_RECORD) ;
 		// 最大16の元条件を全て移し、未知kindを別条件へ読み替えません
-		for( const auto &item : items) {
-			const auto value = item.GetObject() ;	// 一つの原条件です
+		for( std::uint32_t index{}; index < items.Size(); ++index) {
+			const auto value = items.GetObjectAt( index) ;	// 同じ位置の原条件です
 			scopeFields( value, {L"kind", L"description", L"evidenceUrl", L"evidenceSha256"}) ;
 			const auto kind = value.GetNamedString( L"kind") ;	// 閉じた三kindです
 			scopeRequire( kind == L"LOCAL_CHECK" || kind == L"USER_CONFIRMATION" ||
@@ -730,4 +728,3 @@ IndexHostGateResult matchServerIndexHost( const ServerIndexScope				  &scope,
 } // namespace drivercrate
 
 // include後に保存したWindows SDKのmacro状態を復元します
-#pragma pop_macro( "GetObject")

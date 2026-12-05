@@ -2,7 +2,7 @@
 /**
  * @file official_cab.h
  * @brief 公式CAB安全解析および選択展開定義
- * @version 01.00.03
+ * @version 01.01.00
  * @date 2026/09/04
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -31,6 +31,7 @@
  * Ver.01.00.01   Shunji Ogawa  2026/10/16 型と関数の契約コメントを宣言と実装へ対応付ける
  * Ver.01.00.02 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.00.03 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.01.00 Shunji Ogawa  2026/11/29  一件のCAB選択に保護された出力名を指定可能にする
  * </pre>
  *
  * @note SetupAPIのCAB列挙を二回使用し、全entryを書込み前に検証したうえで、指定された通常fileだけを保護workspaceへ展開します
@@ -120,6 +121,7 @@ struct OfficialCabExtractionPolicy {
  * @param[in] selectedFiles 一件以上のASCII `\\`区切り相対file path。 展開する固定相対path群
  * @param[in,out] workspace 初期化済みで選択fileを所有する保護workspace。 選択fileの所有とcleanup先
  * @param[out] entries 成功時に作成した通常file一覧とSHA-256。 展開済みfileとSHA-256の一覧
+ * @param[in] singleDestination 選択が一件のときに使える出力相対名。空なら元の内包名を使う
  * @return 全entryの事前検証と選択fileの完全な展開成功時は0。 全entry検証、選択展開、size、hash確定の成功時は0
  * @note 選択pathの欠落、重複、不正pathはfile作成前に拒否する
  */
@@ -128,6 +130,7 @@ struct OfficialCabExtractionPolicy {
 												  const OfficialCabExtractionPolicy &policy,
 												  std::span<const std::wstring_view> selectedFiles,
 												  OfficialDownloadWorkspace			&workspace,
-												  std::vector<OfficialZipEntry>		&entries) ;
+												  std::vector<OfficialZipEntry>		&entries,
+												  std::wstring_view singleDestination = {}) ;
 
 } // namespace drivercrate

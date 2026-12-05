@@ -2,7 +2,7 @@
 /**
  * @file official_driver_closure_tests.cpp
  * @brief 公式driver package監査単体試験実装
- * @version 01.17.01
+ * @version 01.18.01
  * @date 2026/09/04
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -72,6 +72,9 @@
  * Ver.01.16.00 Shunji Ogawa  2026/11/24  収集専用DDInstallの登録所有とコピー・署名・用途境界を回帰
  * Ver.01.17.00 Shunji Ogawa  2026/11/24  複数Ports選択の標準ページ共有と元作用・CAT境界を回帰
  * Ver.01.17.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
+ * Ver.01.17.02 Shunji Ogawa  2026/11/29  選択ZIPの実長とcopy中の取消しを検証
+ * Ver.01.18.00 Shunji Ogawa  2026/11/29  SFXの単一MSZip参照と拒否境界を検証
+ * Ver.01.18.01 Shunji Ogawa  2026/12/01  SFXの固定試料を本人権限回帰と共有
  * </pre>
  *
  * @note Minizで生成した架空ZIPを使用し、INF、CAT、参照fileだけが保護workspaceへ抽出されることを検証します
@@ -104,6 +107,8 @@
 
 #include <WinTrust.h>
 #include <Windows.h>
+#include <SetupAPI.h>
+#include <Wincrypt.h>
 #include <miniz.h>
 
 #include <algorithm>
@@ -354,7 +359,8 @@ constexpr std::string_view X86_INF =
 
 constexpr std::string_view CATALOG = "fictional catalog" ;	// 架空CAT byte列
 constexpr std::string_view DRIVER  = "fictional driver" ;	// 架空SYS byte列
-constexpr std::string_view SETUP   = "fictional setup" ;	// 閉包選択対象外のEXE byte列
+
+constexpr std::string_view SETUP = "fictional setup" ;	// 閉包選択対象外のEXE byte列
 
 // Windows MakeCabで架空INF、CAT、SYSを格納したdriver閉包CAB fixture
 constexpr auto			   DRIVER_CLOSURE_CAB = std::to_array<unsigned char>(
@@ -1486,6 +1492,99 @@ void testCabCleanupContinuesAfterFailure( TestContext &context)
 	const OfficialCabFileDiscardOperation missingCallback{} ;	// 不正な空callback
 	DRIVERCRATE_EXPECT( context, discardOfficialCabFilesBestEffort( paths, missingCallback) ==
 									static_cast<NativeError>( E_INVALIDARG)) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 架空SFXの同位置圧縮CABを本人検査領域で展開し境界条件を検証する
+ * @param[in,out] context 生成された原・展開tuple、誤名・衝突・別方式・容量拒否の集計先
+ * @note 内容構造だけを検証し、架空CATの署名や導入資格は作りません
+ */
+//------------------------------------------------------------------------------
+void testMsZipSfxSource( TestContext &context)
+{
+	std::vector<std::byte> bytes( 1481U) ;									// 固定試料の全長だけを収容する領域
+	DWORD				   actual  = static_cast<DWORD>( bytes.size()) ;	// 復号が確定した実長
+	const BOOL			   decoded = CryptStringToBinaryA(
+		MSZIP_SFX_BASE64.data(), static_cast<DWORD>( MSZIP_SFX_BASE64.size()),
+		CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT, reinterpret_cast<BYTE *>( bytes.data()), &actual,
+		nullptr, nullptr) ;	// Windowsのbyte出力引数を試験専用の固定領域へ渡す
+	DRIVERCRATE_EXPECT( context, decoded != FALSE && actual == bytes.size()) ;
+	// 固定試料を復元できない場合は書き出さない
+	if( decoded == FALSE || actual != bytes.size()) {
+		return ;
+	}
+
+	OfficialDownloadWorkspace original ;	// 実行しない架空SFXの本人所有領域
+	DRIVERCRATE_EXPECT( context,
+					   original.initialize( L"mszip-sfx-in", 615U,
+										   OfficialWorkspaceMode::CURRENT_USER_INSPECTION) == 0) ;
+	std::wstring hash ;	// 取得と同じ原全byteの固定SHA-256
+	DRIVERCRATE_EXPECT( context, storeArchive( original, L"source.exe", bytes, hash) == 0) ;
+	const DriverArchiveInput archive{
+		.scanSessionId	= 615U,
+		.inspectionPath = original.path( L"source.exe"),
+		.byteCount		= bytes.size(),
+		.sha256			= hash,
+		.workspaceMode	= OfficialWorkspaceMode::CURRENT_USER_INSPECTION,
+	} ; // 原名、内容hash、本人所有を同じ検査入力に固定する
+	constexpr std::wstring_view PAYLOAD_HASH =
+		L"683b31d9070185e324e96f3d434c2c683e190e9b0099cf5496ecad4c7abb5bbe" ;	// 架空本体のSHA-256
+	// 圧縮元名と展開方式、容量制限を対照する固定case
+	constexpr std::array scenarios{std::wstring_view( L"valid"), std::wstring_view( L"full"),
+								   std::wstring_view( L"wrong"), std::wstring_view( L"collision"),
+								   std::wstring_view( L"lzx"),	std::wstring_view( L"limit")} ;
+	// 同じ原archiveで二つの正名と四つの負例を独立ownerへ渡す
+	for( const auto scenario : scenarios) {
+		const std::wstring		   folder( scenario == L"limit" ? L"valid" : scenario) ;	// 元の相対親
+		const auto				   infPath = folder + L"\\sample.inf" ;						// 選択した架空INFの元相対名
+		const std::array		   selected{std::wstring_view( infPath)} ;					// 呼出中だけ借用する一INF
+		const DriverClosureRequest request{
+			.input			  = &archive,
+			.archiveFormat	  = OfficialDriverArchiveFormat::SEVEN_ZIP_SFX,
+			.selectedInfPaths = selected,
+			.workspaceTag	  = L"mszip-sfx-out",
+		} ; // 同じ本人所有で選択sourceだけを実体化する要求
+		OfficialDriverClosurePolicy policy = POLICY ;	// 出力制限だけを条件ごとに選ぶ試験policy
+		policy.infPolicy.allowWindowsManagedDriverDataForContent = true ;
+		// 原CABは収まるが展開後の単一ファイルだけが超過する条件
+		if( scenario == L"limit") {
+			policy.cabPolicy.maximumSingleFileBytes = 512U ;
+		}
+
+		OfficialDownloadWorkspace output ;												// 展開先と全失敗を隔離する領域
+		OfficialDriverClosure	  closure ;												// 全構造の成功後だけ公開する結果
+		const auto error	= extractDriverClosure( request, policy, output, closure) ;	// 元診断です
+		const auto target	= folder + L"\\extras\\sample.sys" ;						// INFが指定する唯一の出力名
+		const bool accepted = scenario == L"valid" || scenario == L"full" ;				// 正名二例だけを受理
+		DRIVERCRATE_EXPECT( context, (error == 0) == accepted) ;
+		// 拒否時に派生出力や成功tupleを返さない
+		if( !accepted) {
+			DRIVERCRATE_EXPECT( context,
+							   closure.entries.empty() && closure.compressedSources.empty()) ;
+			DRIVERCRATE_EXPECT( context, GetFileAttributesW( output.path( target).c_str()) ==
+											INVALID_FILE_ATTRIBUTES) ;
+			continue ;
+		}
+
+		DRIVERCRATE_EXPECT( context,
+						   closure.entries.size() == 3U && closure.compressedSources.size() == 1U) ;
+		// 前提失敗を空tupleの参照に波及させない
+		if( closure.compressedSources.size() != 1U) {
+			continue ;
+		}
+
+		const auto &transform = closure.compressedSources.front() ;	// 元と派生の独立した検証結果
+		DRIVERCRATE_EXPECT( context, transform.compressionType == FILE_COMPRESSION_MSZIP &&
+										transform.compressedEntry.relativePath ==
+											folder + L"\\extras\\sample.sy_" &&
+										transform.expandedEntry.relativePath == target) ;
+		DRIVERCRATE_EXPECT( context,
+						   verifyOfficialFileMetadata( output.path( target),
+													  {1024U, std::wstring( PAYLOAD_HASH)}) == 0) ;
+		DRIVERCRATE_EXPECT( context, GetFileAttributesW( output.path( L"sample.sy").c_str()) ==
+										INVALID_FILE_ATTRIBUTES) ;
+	}
 }
 
 //------------------------------------------------------------------------------
@@ -4488,6 +4587,27 @@ void testCommonArchiveContentBoundary( TestContext &context)
 	DRIVERCRATE_EXPECT( context, input.sha256 == sha256 && input.byteCount == archive.size()) ;
 	DRIVERCRATE_EXPECT( context, input.inspectionPath != source.path( L"payload.zip")) ;
 	DRIVERCRATE_EXPECT( context, format == OfficialDriverArchiveFormat::ZIP) ;
+	OfficialDownloadWorkspace exact ;		// 元行と同じ実長のcopyです
+	DriverArchiveInput		  exactInput ;	// 元のZIPと同じ内容を検証します
+	DRIVERCRATE_EXPECT( context, copyLocalDriverArchive( source.path( L"payload.zip"), 901U, exact,
+													   exactInput, format, archive.size()) == 0) ;
+	DRIVERCRATE_EXPECT( context,
+					   exactInput.sha256 == sha256 && exactInput.byteCount == archive.size()) ;
+	OfficialDownloadWorkspace wrongLength ;			// 期待するサイズだけを変えます
+	DriverArchiveInput rejectedInput = exactInput ;	// 失敗で以前の成功値も返さないことを確認します
+	DRIVERCRATE_EXPECT( context,
+					   copyLocalDriverArchive( source.path( L"payload.zip"), 901U, wrongLength,
+											  rejectedInput, format, archive.size() + 1U) ==
+						   static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_REVISION_MISMATCH))) ;
+	DRIVERCRATE_EXPECT( context,
+					   rejectedInput.inspectionPath.empty() && rejectedInput.byteCount == 0U) ;
+	OfficialDownloadWorkspace cancelled ;	// 初回は通し、copyの途中で中止する領域です
+	unsigned				  checks{} ;	// 同期callbackとしてcopyの確認順を観測します
+	DRIVERCRATE_EXPECT( context, copyLocalDriverArchive( source.path( L"payload.zip"), 901U, cancelled,
+													   rejectedInput, format, archive.size(),
+													   [&checks] { return ++checks == 2U ; }) ==
+									static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_CANCELLED))) ;
+	DRIVERCRATE_EXPECT( context, checks == 2U && rejectedInput.inspectionPath.empty()) ;
 	OfficialDriverArchiveInventory inventory ;	// 由来と独立した全file一覧
 	DRIVERCRATE_EXPECT( context,
 					   inspectDriverArchiveInventory( {&input, format, {}}, POLICY, inventory) == 0) ;
@@ -7611,6 +7731,7 @@ void runOfficialDriverClosureTests( TestContext &context)
 	testAsusInstallReverification( context) ;
 	testSelectiveMixedArchive( context) ;
 	testSelectiveCabArchive( context) ;
+	testMsZipSfxSource( context) ;
 	testReferencedProgramRejected( context) ;
 	testInstallActionRejected( context) ;
 	testNestedZipClosure( context) ;

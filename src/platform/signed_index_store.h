@@ -2,7 +2,7 @@
 /**
  * @file signed_index_store.h
  * @brief 保護headの原子保存後だけ発行する署名索引snapshotを定義します
- * @version 01.08.00
+ * @version 01.13.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -32,6 +32,12 @@
  * Ver.01.06.01 Shunji Ogawa  2026/11/26  端末照合に借りる二領域の値を前置契約で説明
  * Ver.01.07.00 Shunji Ogawa  2026/11/27  隔離ストアの追加欄再読試験へ同じsnapshotを許可
  * Ver.01.08.00 Shunji Ogawa  2026/11/28  端末用レコードの使用期限を同じ行の確認期限へ結合
+ * Ver.01.08.01 Shunji Ogawa  2026/11/28  公式Catalog専用欄の行別期限を契約へ明記
+ * Ver.01.09.00 Shunji Ogawa  2026/11/29  公式Catalog互換ID照合の署名領域条件を追加
+ * Ver.01.10.00 Shunji Ogawa  2026/11/29  同じ親v2に認証した二段リンク規約の原領域を保持
+ * Ver.01.11.00 Shunji Ogawa  2026/11/29  同じ親に結び付く公式Catalog別配布の元領域を保持
+ * Ver.01.12.00 Shunji Ogawa  2026/12/02  配置付きSFXの端末用領域と元期限を保持
+ * Ver.01.13.00 Shunji Ogawa  2026/12/02  公式Displayの専用領域と元PCI互換IDを確認
  * </pre>
  *
  * @note Workerで同期I/Oします。通常UI・通信・端末照合・導入許可を実装しません
@@ -64,20 +70,26 @@ enum class Fault ;
 class SignedIndexStore ;
 class SignedIndexScanSession ;
 
-/** @brief スキャンが保持する本文と追加欄を元の順序で借用するレコード参照です */
+/** @brief スキャンが保持する本文と追加の原領域を元の順序で借用するレコード参照です */
 struct IndexConsumerRecordView {
 	/// 署名済み本文の元レコードです
 	std::span<const IndexDistributionRecord>	 base ;
 	/// 同じassetの確認済み追加レコードです
 	std::span<const IndexDistributionRecord>	 supplement ;
+	/// 同じ親と期限へ認証した二段リンク規約の原レコードです
+	std::span<const IndexDistributionRecord>	 linkedTerms ;
+	/// 独立認証と既存領域との容量検査を通った公式Catalog別配布の元行です
+	std::span<const IndexDistributionRecord>	 catalogOverflow ;
+	/// 同じ親と全領域の検査を通過した配置付きSFXの元行
+	std::span<const IndexDistributionRecord>	 copyInf ;
 	/**
-	 * @brief 同じ索引の両領域にある端末用レコードの合計件数を返します
-	 * @return 本文と追加欄を合わせた件数です
+	 * @brief 同じ親に結ぶ全領域の端末用レコードの合計件数を返します
+	 * @return 本文、同じassetの追加欄、二段リンク規約、Catalog別配布、配置付きSFXの合計
 	 */
 	[[nodiscard]] std::size_t					 size() const noexcept ;
 	/**
-	 * @brief 本文の直後に追加欄を並べた位置から元レコードを借用します
-	 * @param[in] index 両領域に連続する0起点の位置です
+	 * @brief 本文、同じassetの追加欄、二段リンク規約、Catalog別配布、配置付きSFXの順に元行を借用する
+	 * @param[in] index 全領域に連続する0起点の位置です
 	 * @pre indexはsize()未満です
 	 * @return 元領域が所有する不変レコードです
 	 */
@@ -128,14 +140,36 @@ public:
 	[[nodiscard]] const IndexRecordsSchemaReceipt &schemaReceipt() const noexcept ;
 	/**
 	 * @brief 同じ署名済み索引の端末用レコードを借用します
-	 * @return 本文とスキャンが確認済みの追加欄を同じ順序で参照する値です
+	 * @return 本文とスキャンが検査した各追加領域を固定順で参照する値です
 	 */
 	[[nodiscard]] IndexConsumerRecordView		   consumerRecords() const noexcept ;
+	/**
+	 * @brief 端末用の元位置が二段リンク規約の専用索引に属するかを調べます
+	 * @param[in] recordIndex 全領域に連続する0起点の元位置です
+	 * @return 同じ親に結んだ二段リンク規約の領域内だけtrueです
+	 */
+	[[nodiscard]] bool isLinkedTermsRecord( std::size_t recordIndex) const noexcept ;
+	/**
+	 * @brief 元発行時点で公開用途に合格した公式Catalog追加欄にレコードが属するか調べます
+	 * @param[in] recordIndex 端末用レコード参照の0起点位置です
+	 * @return 公開用途に合格した公式Catalog v3のDC又は別配布の元行だけtrueです
+	 * @note 署名領域の条件だけを返し、行の現在期限、Windows、端末の条件は呼出側で確認します
+	 */
+	[[nodiscard]] bool allowsCatalogCompatibleIds( std::size_t recordIndex) const noexcept ;
+	/**
+	 * @brief 配置付きSFXの表示クラスに限り、署名行のPCIベンダー・デバイスIDを調べる
+	 * @param[in] recordIndex 端末用レコード参照の0起点位置
+	 * @param[in] idIndex 同じ元Models内でのID位置
+	 * @return 専用署名領域で許可されるPCI形式のHardware欄だけtrue
+	 * @note 現在のWindows、元期限、機器属性、適用性は呼出側が確認する
+	 */
+	[[nodiscard]] bool allowsCopyInfCompatibleId( std::size_t recordIndex,
+												 std::size_t idIndex) const noexcept ;
 	/**
 	 * @brief 同じ元位置に対応する取得元・展開hashと期限を借用します
 	 * @param[in] index 端末用レコード参照の0起点位置です
 	 * @pre indexはconsumerRecords().size()未満です
-	 * @return 元領域の参照と、manifest・領域・同じレコードの元確認に基づく最短期限です
+	 * @return 元領域の参照と、manifest・同じ行の元確認・適用される欄期限の最短値です
 	 */
 	[[nodiscard]] IndexConsumerRecordRegion consumerRecordRegion( std::size_t index) const noexcept ;
 	/**
@@ -178,6 +212,12 @@ public:
 
 private:
 	/**
+	 * @brief 元位置が公式Catalog別配布に属することを確認します
+	 * @param[in] recordIndex 全領域に連続する0起点の元位置です
+	 * @return 同じ親に認証した公式Catalog別配布内だけtrueです
+	 */
+	[[nodiscard]] bool isCatalogOverflowRecord( std::size_t recordIndex) const noexcept ;
+	/**
 	 * @brief 実head確認が終わった所有値だけを受け取ります
 	 * @param[in] receipt 全schema再認証済みの所有値
 	 * @param[in] envelope 実headから読んだ原外側byte
@@ -196,6 +236,12 @@ private:
 	std::vector<std::byte>			  gzip_ ;
 	/// 通常スキャンが同じ原byteから検証した端末用追加欄です
 	IndexConsumerSupplementResult	  consumerSupplement_ ;
+	/// 通常スキャンが同じ親に認証した二段リンク規約の本文と原ハッシュです
+	IndexConsumerSupplementResult	  linkedTermsSupplement_ ;
+	/// 通常スキャンが既存領域と併存できると検査した公式Catalog別配布と原ハッシュです
+	IndexConsumerSupplementResult	  catalogOverflowSupplement_ ;
+	/// 通常スキャンが同じ親に認証し、既存領域と併存できると確認した配置付きSFXの本文
+	IndexConsumerSupplementResult	  copyInfSupplement_ ;
 	/// 通常スキャンが同じinventory contextで観測した端末情報です
 	IndexPlatformMachineIdentity	  platformMachine_ ;
 	/// 端末型番を採った元のinventory contextです

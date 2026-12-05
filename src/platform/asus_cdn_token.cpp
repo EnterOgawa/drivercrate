@@ -2,7 +2,7 @@
 /**
  * @file asus_cdn_token.cpp
  * @brief 保存一次仕様の匿名CDN文脈とresponseを非永続で解決する
- * @version 01.00.02
+ * @version 01.02.00
  * @date 2026/11/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -22,8 +22,11 @@
  * Ver.01.00.00 Shunji Ogawa  2026/11/03  新規作成
  * Ver.01.00.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.00.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.01.00 Shunji Ogawa  2026/11/29  機種別ZIPを公式の機種名符号化へ接続
+ * Ver.01.02.00 Shunji Ogawa  2026/11/29  公式一覧と取得で元機種名検証を共有
  * </pre>
  * @note HTTPを開始せず、公開文脈の構築とsession限定responseの解釈だけを行う
+ * @see docs/adr/0611-asus-model-driver-zip-acquisition.md
  */
 //------------------------------------------------------------------------------
 #include "platform/official_cdn_token.h"
@@ -165,20 +168,37 @@ struct SecretFields {
 
 //------------------------------------------------------------------------------
 /**
- * @brief 現固定protocolの公開値を有限文法へ検査する
+ * @brief 機種別ZIP一覧とCDN取得が共有する符号化前の公開機種名を検証します
+ * @param[in] model 公式の元表記です。ASCII空白を含め、URLの符号化前の値です
+ * @return 1～64文字の許可されたASCIIで両端に空白がなければtrueです
+ */
+//------------------------------------------------------------------------------
+bool validAsusModelDriverZipModel( const std::wstring_view model) noexcept
+{
+	return !model.empty() && model.size() <= 64U && model.front() != L' ' && model.back() != L' ' &&
+		   std::ranges::all_of( model, []( const wchar_t c) {
+			   return alphaNumeric( c) || c == L'_' || c == L'-' || c == L' ' ;
+		   }) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 固定protocolの公開値を指定用途の有限文法へ検査する
  * @param[in] plan 元recordの公開文脈
  * @return 現protocolで表現可能ならtrue
  */
 //------------------------------------------------------------------------------
 bool validAsusAnonymousCdnPlan( const OfficialAnonymousCdnPlan &plan) noexcept
 {
-	return !plan.model.empty() && plan.model.size() <= 64U &&
-		   std::ranges::all_of(
-			   plan.model,
-			   []( const wchar_t c) { return alphaNumeric( c) || c == L'_' || c == L'-' ; }) &&
-		   plan.systemCode == L"asus" && plan.path.starts_with( L"/pub/ASUS/") &&
-		   plan.path.size() <= 512U && !plan.path.ends_with( L'/') &&
-		   plan.path.find( L"//") == std::wstring::npos &&
+	const bool modelZip =
+		plan.purpose ==
+		AsusAnonymousCdnPurpose::MODEL_DRIVER_ZIP ;	// 機種別ZIPの型だけに空白を許可する
+	return (plan.purpose == AsusAnonymousCdnPurpose::PE_RESOURCE_CONTAINER ||
+			(modelZip && plan.path.ends_with( L".zip"))) &&
+		   validAsusModelDriverZipModel( plan.model) &&
+		   (modelZip || plan.model.find( L' ') == plan.model.npos) && plan.systemCode == L"asus" &&
+		   plan.path.starts_with( L"/pub/ASUS/") && plan.path.size() <= 512U &&
+		   !plan.path.ends_with( L'/') && plan.path.find( L"//") == std::wstring::npos &&
 		   plan.path.find( L"/./") == std::wstring::npos &&
 		   plan.path.find( L"/../") == std::wstring::npos && !plan.path.ends_with( L"/.") &&
 		   !plan.path.ends_with( L"/..") && std::ranges::all_of( plan.path, []( const wchar_t c) {
@@ -187,7 +207,7 @@ bool validAsusAnonymousCdnPlan( const OfficialAnonymousCdnPlan &plan) noexcept
 }
 //------------------------------------------------------------------------------
 /**
- * @brief 元path/modelから唯一のpublic canonical URLを作る
+ * @brief 元pathと機種名を公式の第一段の符号化で公開GET URLへ結ぶ
  * @param[in] plan 検査済み公開文脈
  * @return 正常時の元URL。不成立なら空
  */
@@ -195,7 +215,7 @@ bool validAsusAnonymousCdnPlan( const OfficialAnonymousCdnPlan &plan) noexcept
 std::wstring asusAnonymousCdnCanonicalUrl( const OfficialAnonymousCdnPlan &plan)
 {
 	return validAsusAnonymousCdnPlan( plan)
-			   ? std::wstring( PAYLOAD_ORIGIN) + plan.path + L"?model=" + plan.model
+			   ? encode( std::wstring( PAYLOAD_ORIGIN) + plan.path + L"?model=" + plan.model, false)
 			   : std::wstring{} ;
 }
 //------------------------------------------------------------------------------
@@ -217,8 +237,8 @@ NativeError makeAsusAnonymousCdnPost( const OfficialAnonymousCdnPlan &plan,
 
 	try {
 		OfficialEmptyJsonQueryPost next ;	// 全検証後だけ公開するrequest
-		next.url_ = std::wstring( ENDPOINT) +
-					encode( encode( asusAnonymousCdnCanonicalUrl( plan), false), true) +
+		// GETと共通の第一段の符号化を保持し、POSTパラメータとして第二段だけを適用する
+		next.url_ = std::wstring( ENDPOINT) + encode( asusAnonymousCdnCanonicalUrl( plan), true) +
 					L"&systemCode=asus" ;
 		// 共通HTTP parserの有限URL枠に収める
 		if( next.url_.size() > 2048U) {

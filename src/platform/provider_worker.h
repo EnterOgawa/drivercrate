@@ -2,7 +2,7 @@
 /**
  * @file provider_worker.h
  * @brief Provider worker定義
- * @version 01.07.00
+ * @version 01.08.00
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -45,6 +45,7 @@
  * Ver.01.06.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.06.03 Shunji Ogawa  2026/11/12  導入前保護失敗に結合した一回の明示復元なし続行を接続
  * Ver.01.07.00 Shunji Ogawa  2026/11/23  WiXの元規約同意を導入と一回の復元なし続行へ引き継ぐ
+ * Ver.01.08.00 Shunji Ogawa  2026/11/29  利用者が選んだ検査専用ZIPを一回のworker要求へ保持
  * </pre>
  *
  * @note Blocking provider operationをCOM MTA worker threadへ隔離します。UI通知は有限result queueとPostMessageを使用し
@@ -281,9 +282,11 @@ public:
 	 * @brief 表示した全対象の取得可否を有限queueへコピーする
 	 * UIの判断を取得許可として信用せず、workerで固定計画へ再照合する
 	 * @param[in] approval 利用者の判断。承認自体はworker内で再照合する。 全対象のsnapshotと取得判断
+	 * @param[in] localArchivePath 機種別の検査対象一件に明示したZIP位置です。通常は空で、要求以外へ保存しません
 	 * @return 有界な新操作を登録した場合true。0／古い操作IDと停止中は拒否する。 有界な新操作をqueueへコピーした場合true
 	 */
-	[[nodiscard]] bool requestPreparation( const OfficialPreparationApproval &approval) ;
+	[[nodiscard]] bool requestPreparation( const OfficialPreparationApproval &approval,
+										  std::wstring						 localArchivePath = {}) ;
 
 	/**
 	 * @brief 同じ操作IDのqueued／active取得に協調取消しを要求する
@@ -355,6 +358,8 @@ private:
 		OfficialPreparationApproval		  approval ;
 		/// queued／activeで同じ信号を共有する
 		std::shared_ptr<std::atomic_bool> cancellation ;
+		/// 機種別検査の要求にだけ保持する選択ファイルです。承認やイベントに含めません
+		std::wstring					  localArchivePath ;
 	} ;
 
 	/** @brief 非導入検索の入力とqueued／active共通の取消し信号を所有する */

@@ -2,7 +2,7 @@
 /**
  * @file signed_index_refresh_tests.cpp
  * @brief 実HTTP検証/codecと完全fake保存のrefresh回帰です
- * @version 01.07.00
+ * @version 01.08.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -29,6 +29,7 @@
  * Ver.01.06.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.06.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.07.00 Shunji Ogawa  2026/11/28  個別期限と同世代の署名移行を隔離ストアで回帰
+ * Ver.01.08.00 Shunji Ogawa  2026/11/28  追加欄を要求した匿名検査で本文のみの応答を拒否
  * </pre>
  * @note 暗号/HTTP policy/codecは製品実装、低位I/Oとstore観測はRAM fakeです
  * 再利用と個別期限の試験群では実隔離storeを使います。製品鍵/実HTTP/実deviceは使いません
@@ -641,7 +642,7 @@ thread_local Fixture			   *ACTIVE{} ;
 
 //------------------------------------------------------------------------------
 /**
- * @brief 固定N01～N28を既存の完全fake transportと実codecへ到達させます
+ * @brief 固定N01～N29を既存の完全fake transportと実codecへ到達させます
  * @param[in,out] context 実assertionと原失敗を保持する既存test集計です
  * @param[in] key 同runの非永続RAM fixture鍵です
  * @param[in] trust 同鍵の公開byteだけの借用集合です
@@ -651,10 +652,10 @@ thread_local Fixture			   *ACTIVE{} ;
 void runPublicReadbackFixtures( TestContext &context, const RamKey &key,
 							   const std::span<const signed_index_detail::TrustKey> trust)
 {
-	const int firstAssertion = context.assertionCount() ;	// 新28IDの独立開始位置です
+	const int firstAssertion = context.assertionCount() ;	// 匿名確認IDの独立開始位置です
 	const int firstFailure	 = context.failureCount() ;		// 旧41IDの原失敗を分離します
-	// 固定28IDを分母から削らず、全て一度ずつ実行します
-	for( unsigned mode = 1U; mode <= 28U; ++mode) {
+	// 全固定IDを分母から削らず、一度ずつ実行します
+	for( unsigned mode = 1U; mode <= 29U; ++mode) {
 		const int before = context.failureCount() ;	// 当IDの原失敗差です
 		Fixture	  fixture ;							// 完全fakeの一回だけの状態です
 		ACTIVE					   = &fixture ;
@@ -755,9 +756,11 @@ void runPublicReadbackFixtures( TestContext &context, const RamKey &key,
 		}
 
 		public_index_readback_detail::Services services ;	// 全依存を明示したRAM fixtureです
-		services.transport	  = transport() ;
-		services.trust		  = trust ;
-		services.monotonicNow = [&fixture]() { return fixture.monotonic ; } ;
+		services.transport = transport() ;
+		services.trust	   = trust ;
+		// 本文だけでは不足する通常公開の用途です
+		services.requireCatalog = mode == 29U ;
+		services.monotonicNow	= [&fixture]() { return fixture.monotonic ; } ;
 		// 読取前の開始から一秒を消費した同deadlineを第三resourceまで保持します
 		if( mode == 22U) {
 			services.operationStarted	   = fixture.monotonic ;
@@ -932,8 +935,8 @@ void runPublicReadbackFixtures( TestContext &context, const RamKey &key,
 								   fixture.sends == 0U) ;
 		}
 
-		// 全原byteが一致してもrecords schema拒否を成功へしません
-		if( mode == 27U) {
+		// 全原byteが一致しても本文schema又は必須の追加欄が不成立なら拒否します
+		if( mode == 27U || mode == 29U) {
 			DRIVERCRATE_EXPECT( context,
 							   result.failureStage == PublicIndexFailureStage::CONTENT &&
 								   std::all_of( result.resources.begin(), result.resources.end(),
@@ -957,7 +960,7 @@ void runPublicReadbackFixtures( TestContext &context, const RamKey &key,
 		ACTIVE = nullptr ;
 	}
 
-	std::cout << "P5 anonymous reached cases: 28, assertions: "
+	std::cout << "P5 anonymous reached cases: 29, assertions: "
 			  << context.assertionCount() - firstAssertion
 			  << ", failures: " << context.failureCount() - firstFailure << '\n' ;
 }

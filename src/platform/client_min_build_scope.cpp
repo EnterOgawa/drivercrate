@@ -2,7 +2,7 @@
 /**
  * @file client_min_build_scope.cpp
  * @brief client最低buildの原条件と同Catalog owner欄を厳密照合します
- * @version 01.10.01
+ * @version 01.11.02
  * @date 2026/11/18
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -32,6 +32,9 @@
  * Ver.01.09.00 Shunji Ogawa  2026/11/22  公式Models専用行の取得と検査を同ホストに結合
  * Ver.01.10.00 Shunji Ogawa  2026/11/23  WiX配布のWindowsクライアント条件を同一端末へ照合
  * Ver.01.10.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
+ * Ver.01.11.00 Shunji Ogawa  2026/12/02  配置付きSFXとWiXの共通クライアント照合を追加
+ * Ver.01.11.01 Shunji Ogawa  2026/12/02  25H2以降の保守用ドライバー単独明細を照合
+ * Ver.01.11.02 Shunji Ogawa  2026/12/04  25H2以降の通常とSの保守用明細を照合
  * </pre>
  * @note 同MTAの原JSONは変更せず、比較用の所有textだけを作ります。通信/host APIを呼びません
  * @see docs/adr/0511-client-minimum-build-index-scope.md
@@ -535,15 +538,15 @@ IndexHostGateResult matchClientMinimumBuildHost(
 }
 //------------------------------------------------------------------------------
 /**
- * @brief 署名索引のWiX配布条件を同じ端末で観測したWindowsの種類とアーキテクチャへ照合します
+ * @brief 署名索引のWiXと配置付きSFXの配布条件を同じ端末で観測したWindowsの種類とアーキテクチャへ照合します
  * @param[in] record 元OSとアーキテクチャを保持する認証済みレコードです
  * @param[in] observed 同スキャンで取得した端末の観測です
  * @return 未観測、未対応、不一致又は対象条件の一致を表す判定です
  * @note 対象条件の一致だけを返します。追加のシステムAPIを呼ばず、端末の観測と原エラーを保持します
  */
 //------------------------------------------------------------------------------
-IndexHostGateResult matchWixIndexHost( const IndexDistributionRecord		   &record,
-									  const WindowsHostPlatformObservation &observed) noexcept
+IndexHostGateResult matchIndexInspectionHost(
+	const IndexDistributionRecord &record, const WindowsHostPlatformObservation &observed) noexcept
 {
 	auto result = classifyIndexHost( observed) ;	// 必須項目とWindows x64の確認結果です
 	// 端末観測の不足や既知の対象外は共通判定を保持します
@@ -551,8 +554,9 @@ IndexHostGateResult matchWixIndexHost( const IndexDistributionRecord		   &record
 		return result ;
 	}
 
-	// 私有WiX配布の確認済み対象条件がなければ一致と扱いません
-	if( !record.wixContentEvidence || !record.targetOs.value || !record.architecture.value) {
+	// 専用配布の確認済み対象条件がなければ一致と扱いません
+	if( (!record.wixContentEvidence && !record.copyInfEvidence) || !record.targetOs.value ||
+	   !record.architecture.value) {
 		result.state = IndexHostGateState::UNKNOWN ;
 		result.error = E_NOTIMPL ;
 		return result ;
@@ -641,7 +645,7 @@ ClientMinBuildScope declaredClientMinimumBuildScope( const Object &target, const
  * @brief 一つの可視製品欄を明示Client最低buildの許容表記に照合します
  * @param[in] products 同じ更新行又は明細から抽出した可視製品欄です
  * @param[in] minimumBuild 期待する正規floorです。別releaseを救済しません
- * @return 通常Clientの二表記があり、残りが同版Client Sだけの場合trueです
+ * @return 通常Clientの二表記か、25H2以降の通常とSの保守用だけがある場合trueです
  * @throws std::bad_alloc 比較値の割当て失敗です
  * @throws std::regex_error 固定比較式の処理失敗です
  * @note 検索行では確認順の判定だけに使います。Architectureは原明細の別欄です
@@ -707,7 +711,8 @@ bool clientMinimumBuildProductsMatch( std::wstring_view products, const std::uin
 		}
 	}
 
-	return seen[0] && seen[1] ;
+	// 25H2以降では通常ClientとSの保守用記載だけの公式配布も認めます
+	return seen[0] && (seen[1] || (minimumBuild == 26200U && seen[2] && !seen[3])) ;
 }
 //------------------------------------------------------------------------------
 /**
@@ -715,7 +720,7 @@ bool clientMinimumBuildProductsMatch( std::wstring_view products, const std::uin
  * @param[in] products 厳密walkerで確認した明細本文の製品欄です
  * @param[in] architecture 同じ更新の明細のArchitecture欄です
  * @param[in] minimumBuild 期待する正規Client最低buildです
- * @return 単独AMD64と正規のClient製品表記が両方成立した場合trueです
+ * @return 単独AMD64で、製品欄が許容するClient製品集合または25H2以降の通常Client保守用ならtrueです
  * @throws std::bad_alloc 比較値の割当てに失敗しました
  * @throws std::regex_error 固定比較式の処理に失敗しました
  */
@@ -724,7 +729,10 @@ bool clientMinimumBuildFieldsMatch( std::wstring_view products, std::wstring_vie
 								   const std::uint32_t minimumBuild)
 {
 	return comparison( std::wstring{architecture}) == L"amd64" &&
-		   clientMinimumBuildProductsMatch( products, minimumBuild) ;
+		   (clientMinimumBuildProductsMatch( products, minimumBuild) ||
+			(minimumBuild == 26200U &&
+			 catalogProductComparison( products) ==
+				 L"windows 11 client, version 25h2 and later, servicing drivers")) ;
 }
 //------------------------------------------------------------------------------
 /**

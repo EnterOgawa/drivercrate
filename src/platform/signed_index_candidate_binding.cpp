@@ -2,7 +2,7 @@
 /**
  * @file signed_index_candidate_binding.cpp
  * @brief 索引の私有取得根拠とWindows指定bindingを原子的候補へ接続します
- * @version 01.51.00
+ * @version 01.62.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -88,6 +88,19 @@
  * Ver.01.50.00 Shunji Ogawa  2026/11/27  付随INFの不在を確認した標準Display更新を通常候補へ接続
  * Ver.01.50.01 Shunji Ogawa  2026/11/27  非実行配布形式を取得後監査と導入前の再照合で維持
  * Ver.01.51.00 Shunji Ogawa  2026/11/28  全取得前参照に表示直前の個別期限を適用
+ * Ver.01.52.00 Shunji Ogawa  2026/11/29  検査済みの元Modelsから同じ端末属性を指定導入へ渡す
+ * Ver.01.53.00 Shunji Ogawa  2026/11/29  Windows同梱版を上回る別提供者の候補を通常更新に分類
+ * Ver.01.54.00 Shunji Ogawa  2026/11/29  ASUSの一意な元機器参照を閲覧候補へ投影
+ * Ver.01.54.01 Shunji Ogawa  2026/11/29  WiXの回帰専用観測を宣言と同じ試験構成へ限定
+ * Ver.01.55.00 Shunji Ogawa  2026/11/29  通常の候補詳細に同じ機種別明示検査だけを結合
+ * Ver.01.56.00 Shunji Ogawa  2026/11/29  メーカーの署名済みINFを同梱置換確認へ接続
+ * Ver.01.56.01 Shunji Ogawa  2026/11/29  Windowsと元INFの同値な版の表記を元INFへ揃える
+ * Ver.01.57.00 Shunji Ogawa  2026/11/30  同じ公式Catalog配布の再観測を元期限付きの一候補に集約
+ * Ver.01.58.00 Shunji Ogawa  2026/12/02  現用SoftwareComponentを署名索引の単一INF更新へ接続
+ * Ver.01.59.00 Shunji Ogawa  2026/12/03  音声子の公式CABを取得元と再照合し内容検査だけを反映
+ * Ver.01.60.00 Shunji Ogawa  2026/12/03  公式音声子の同一候補へ端末適合と共有設定の診断を返す
+ * Ver.01.61.00 Shunji Ogawa  2026/12/04  同版のDriverVer日付を元参照と実Windows候補に結合
+ * Ver.01.62.00 Shunji Ogawa  2026/12/04  作用を確認した元端末とStore関連付けの導入資格を結合
  * </pre>
  *
  * @note Worker内だけで直列使用し、公開設定から取得権限を生成しません
@@ -109,6 +122,7 @@
 #include "core/official_preparation_operation.h"
 #include "core/official_preparation_audit.h"
 #include "core/provider_registry.h"
+#include "core/device_observation.h"
 #include "core/pending_reference_version.h"
 #include <Windows.h>
 #include <algorithm>
@@ -120,6 +134,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -137,6 +152,7 @@ thread_local PublicationObserver publicationObserver{} ;
 thread_local void				*publicationObserverState{} ;
 #endif
 }
+#if defined( DRIVERCRATE_INTERNAL_INDEX_TESTS)
 //------------------------------------------------------------------------------
 /**
  * @brief 試験用の同じWiX対象と表示行が保持した元照合数を返します
@@ -158,6 +174,7 @@ std::size_t Access::wixReferenceRelationCountForFixture( const SignedIndexScanSe
 	  }) ; // 元取得対象と元表示行を同じ機器で照合する条件です
 	return found == references.end() ? 0U : found->relationIndices.size() ;
 }
+#endif
 //------------------------------------------------------------------------------
 /**
  * @brief 完全表を同threadへ固定します
@@ -775,6 +792,29 @@ private:
 					   : *candidateVersion > *currentVersion  ? DriverAction::UPDATE
 					   : *candidateVersion == *currentVersion ? DriverAction::REINSTALL
 															  : DriverAction::DOWNGRADE ;
+	// 同版では、署名行と実INFの日付が一致し、現用より新しい場合に改訂とします
+	if( candidate.action == DriverAction::REINSTALL && !reference.driverDate.empty()) {
+		const auto expectedDate =
+			// 元署名行の日付です
+			parseDriverCalendarDate( reference.driverDate) ;
+		const auto nativeDate =
+			// Windowsの実候補日です
+			parseDriverCalendarDate( binding.candidateDate) ;
+		const auto currentDate = parseDriverCalendarDate( binding.currentDate) ;	// 現用の実日付です
+		// 版や日付が同じ場合と、検査で元日付を再現できない場合は通常更新へ繰り上げません
+		if( nativeDate && currentDate && nativeDate == expectedDate && *nativeDate > *currentDate) {
+			candidate.action = DriverAction::UPDATE ;
+		}
+	}
+
+	candidate.windowsInboxReplacement = WindowsInboxReplacementState::NONE ;
+	// 取得前の案内を合格へ繰り上げず、元tokenが現用と実INFの順位を確認した場合だけ置換を更新にします
+	if( reference.windowsInboxReplacement == WindowsInboxReplacementState::PENDING_REVIEW &&
+	   candidate.action == DriverAction::DOWNGRADE && binding.replacesWindowsInboxDriver) {
+		candidate.action				  = DriverAction::UPDATE ;
+		candidate.windowsInboxReplacement = WindowsInboxReplacementState::VERIFIED ;
+	}
+
 	candidate.installable	   = true ;
 	candidate.allContentCached = true ;
 	candidate.eulaAccepted	   = terms == OfficialPreparationTerms::CONFIRMED_NO_CONSENT ||
@@ -992,6 +1032,7 @@ void SignedIndexCandidateBindingSession::invalidate( DriverStoreProvider *const 
 	pairs_.clear() ;
 	records_.clear() ;
 	references_.clear() ;
+	suppressedCatalogTargets_.clear() ;
 	pending_	   = false ;
 	retainedBytes_ = 0U ;
 }
@@ -999,18 +1040,14 @@ void SignedIndexCandidateBindingSession::invalidate( DriverStoreProvider *const 
 namespace {
 //------------------------------------------------------------------------------
 /**
- * @brief 署名索引の元INF情報を同じ端末の表示項目へ投影します
- * @param[in] original 署名索引で確認した元配布レコードです
- * @param[in] relationIndex 同じスキャンで一意な元の照合関係の位置です
- * @param[in] current 同じ端末の現在行です。表示属性だけを借ります
- * @return 実行権限を持たない取得前の参照行です
- * @throws std::bad_alloc 表示情報を所有する領域を確保できません
- * @note 版は同クラスの内容検査済み元INFだけから投影します
+ * @brief 取得前の署名索引参照に共通する同端末の表示項目を作ります
+ * @param[in] current 同じ端末の現在観測です。表示属性だけを借ります
+ * @param[in] identity 同じスキャンで一意な閲覧候補のopaque IDです
+ * @return 取得や導入の実行権限を持たない表示行です
  */
 //------------------------------------------------------------------------------
-[[nodiscard]] UpdateCandidate makeIndexReferenceCandidate( const IndexDistributionRecord &original,
-														  const std::size_t		 relationIndex,
-														  const UpdateCandidate &current)
+[[nodiscard]] UpdateCandidate makeIndexReferenceFields( const UpdateCandidate &current,
+													   std::wstring			  identity)
 {
 	UpdateCandidate candidate ;	// 導入、実適用性、同意と取得targetを持たない取得前情報です
 	candidate.deviceIdentity		= current.deviceIdentity ;
@@ -1019,7 +1056,7 @@ namespace {
 	candidate.driverClass			= current.driverClass ;
 	candidate.deviceClassGuid		= current.deviceClassGuid ;
 	candidate.discoveryBus			= current.discoveryBus ;
-	candidate.identity				= L"index-reference-" + std::to_wstring( relationIndex) ;
+	candidate.identity				= std::move( identity) ;
 	candidate.providerId			= SIGNED_INDEX_PROVIDER_ID ;
 	candidate.discoveryBasis		= CandidateDiscoveryBasis::SIGNED_INDEX_COLLECTOR_ATTESTATION ;
 	candidate.sourceName			= L"署名索引（収集者確認）" ;
@@ -1027,8 +1064,29 @@ namespace {
 	candidate.audit					= {.sourceOrigin = CandidateAuditGateState::PASSED} ;
 	candidate.title					= L"署名索引（収集者確認・取得前）" ;
 	candidate.detailDisplayIdentity = candidate.identity ;
-	const auto &identity = original.publishedIdentityEvidence ;	// 元INF、Modelsとハッシュの申告です
-	// 内容検査済みの同クラスINFだけから版を表示します
+	return candidate ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 署名索引の元INF情報を同じ端末の表示項目へ投影します
+ * @param[in] original 署名索引で確認した元配布レコードです
+ * @param[in] relationIndex 同じスキャンで一意な元の照合関係の位置です
+ * @param[in] current 同じ端末の現在行です。表示属性だけを借ります
+ * @return 実行権限を持たない取得前の参照行です
+ * @throws std::bad_alloc 表示情報を所有する領域を確保できません
+ * @note 版と日付は同クラスの内容検査済み元INFだけから投影します
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] UpdateCandidate makeIndexReferenceCandidate( const IndexDistributionRecord &original,
+														  const std::size_t		 relationIndex,
+														  const UpdateCandidate &current)
+{
+	auto candidate = makeIndexReferenceFields(
+		current,
+		L"index-reference-" + std::to_wstring( relationIndex)) ;	// 元relationの識別子を持つ閲覧行です
+	const auto &identity = original.publishedIdentityEvidence ;		// 元INF、Modelsとハッシュの申告です
+	// 内容検査済みの同クラスINFだけから版と元DriverVer日付を表示します
 	if( original.inspectionStage == IndexInspectionStage::CONTENT_INSPECTED &&
 	   identity.state == IndexEvidenceState::PUBLISHED &&
 	   identity.kind == IndexIdentityEvidenceKind::INF && identity.evidenceSha256 &&
@@ -1037,11 +1095,268 @@ namespace {
 	   original.acquisition.value == IndexAcquisitionKind::STANDARD_INF_ARCHIVE &&
 	   original.version.value) {
 		candidate.version.assign( original.version.value->begin(), original.version.value->end()) ;
+		// 元記録に日付がある場合だけ、現在行からの補完なしで表示します
+		if( original.publishedDate.value) {
+			candidate.driverDate.assign( original.publishedDate.value->begin(),
+										original.publishedDate.value->end()) ;
+		}
 	}
 
 	return candidate ;
 }
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Windows同梱版から別配布の順位確認を案内できるか調べます
+ * @param[in] snapshot 同スキャンの署名済み取得元とWindows観測です
+ * @param[in] relation 同じ端末と元署名レコードを結ぶ取得前の照合です
+ * @param[in] current 同端末の現在観測です
+ * @param[in] proposedVersion 同じ署名レコードの申告版です
+ * @param[in] candidates 同スキャンの現在行と候補です。同期中だけ借用します
+ * @param[in] vendorInbox メーカーの元署名行と端末属性の独立した照合が成立している場合trueです
+ * @return 元照合と既登録の同梱ノードに結ぶ数値上の旧版ならtrueです
+ * @note 取得前に候補の提供者、適用性又は順位を推測しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool shouldReviewWindowsInboxReplacement(
+	const AuthenticatedIndexSnapshot &snapshot, const IndexRecordRelation &relation,
+	const UpdateCandidate &current, const std::wstring_view proposedVersion,
+	const std::span<const UpdateCandidate> candidates, const bool vendorInbox)
+{
+	// 独立に照合したメーカーの元Modelsか、既存のCatalog完全Hardware IDを要求します
+	if( (!vendorInbox && (!relation.deviceProof || relation.deviceProof->catalogCompatible() ||
+						 !snapshot.allowsCatalogCompatibleIds( relation.recordIndex))) ||
+	   !current.currentWindowsInboxDriver || !current.deviceObservation ||
+	   current.deviceObservation->driverPresence != DeviceDriverPresence::REGISTERED ||
+	   !isDeviceObservationBound( *current.deviceObservation, relation.context.scanSessionId,
+								 current.deviceIdentity)) {
+		return false ;
+	}
+
+	const auto *host =
+		// 当該取得元を照合した同じWindowsです
+		snapshot.windowsHost( relation.context) ;
+	// 同梱版の置換を別OSや観測不能なホストに広げません
+	if( !host || host->state != WindowsHostObservationState::OBSERVED || !host->value ||
+	   host->value->productType != VER_NT_WORKSTATION || host->value->majorVersion != 10U ||
+	   host->value->minorVersion != 0U || host->value->buildNumber == 0U ||
+	   host->value->nativeArchitecture != PROCESSOR_ARCHITECTURE_AMD64) {
+		return false ;
+	}
+
+	const auto installed = parseFourPartDriverVersion( current.version) ;	// 観測済みの現用版です
+	const auto proposed = parseFourPartDriverVersion( proposedVersion) ;	// 認証した配布元の申告版です
+	return installed && proposed && *proposed < *installed &&
+		   std::ranges::count_if(
+			   candidates,
+			   [&current]( const UpdateCandidate &candidate) {
+				   return candidate.current && candidate.deviceIdentity == current.deviceIdentity ;
+			   }) == 1 ;
+}
 } // namespace
+
+//------------------------------------------------------------------------------
+/**
+ * @brief メーカーの元標準INFと端末の同梱観測を一つの元Models主IDへ結びます
+ * @param[in] adapter 同じ署名索引と端末のworker内所有者です
+ * @param[in] lookup 元スキャンの凍結済み照合です
+ * @param[in] relationIndex 元Models主IDと端末に結んだ原関係の位置です
+ * @param[in] target 同じ配布の確認計画です
+ * @param[in] verifyCurrent 確定後の再読取りならtrue、検索公開前ならfalseです
+ * @return 全条件が成立した場合だけ、同じ現用端末の照合属性を返します
+ */
+//------------------------------------------------------------------------------
+IndexInboxIdMatch SignedIndexCandidateBindingSession::observeVendorInboxMatch(
+	const SignedIndexAcquisitionAdapter &adapter, const SignedIndexRecordLookup &lookup,
+	const std::size_t relationIndex, const OfficialPreparationTarget &target,
+	const bool verifyCurrent)
+{
+	// 同じ署名・スキャンを所有する一台用の確認計画を必要とします
+	if( adapter.lookup_.get() != &lookup || !adapter.platformDeviceStore_ || !adapter.host_ ||
+	   !adapter.hostObserver_ || relationIndex >= lookup.relations().size() ||
+	   target.deviceCount != 1U || target.terms != OfficialPreparationTerms::CONFIRMED_NO_CONSENT ||
+	   target.requiresPrerequisiteConfirmation) {
+		return IndexInboxIdMatch::NONE ;
+	}
+
+	const auto &relation	= lookup.relations()[relationIndex] ;	// 配布・端末・元IDを結ぶ原関係です
+	const auto &snapshot	= lookup.snapshot() ;					// 凍結に使った不変の署名索引です
+	const auto	baseRecords = snapshot.schemaReceipt().records() ;	// 通常欄の元レコードだけです
+	// 追加用途や別端末へ通常欄の承認を広げません
+	if( relation.context != adapter.context_ || relation.recordIndex >= baseRecords.size() ||
+	   !relation.deviceIdentity || !relation.publicIdIndex ||
+	   relation.relatedDevices.size() != 1U ||
+	   relation.relatedDevices.front() != *relation.deviceIdentity) {
+		return IndexInboxIdMatch::NONE ;
+	}
+
+	const auto &record	   = baseRecords[relation.recordIndex] ;		// 同じ元バイトの内容検査済み行です
+	const auto &identity   = record.publishedIdentityEvidence ;			// 元INFの出典と全Modelsの申告です
+	const auto &descriptor = record.acquisitionDescriptor ;				// 元配布と対応する閉じた取得経路です
+	const auto *host	   = snapshot.windowsHost( relation.context) ;	// 同端末の元Windows観測です
+	// 署名付きのメーカーPEリソース計画と対象のx64クライアントだけを扱います
+	if( record.recordSchemaVersion != 2U || record.recordSha256 != relation.recordSha256 ||
+	   record.sourceId != relation.sourceId || record.recordId != relation.recordId ||
+	   record.inspectionStage != IndexInspectionStage::CONTENT_INSPECTED ||
+	   record.acquisition.value != IndexAcquisitionKind::STANDARD_INF_ARCHIVE ||
+	   record.driverKind.value != IndexDriverKind::NORMAL_DRIVER ||
+	   record.architecture.value != IndexArchitecture::X64 || !host ||
+	   host->state != WindowsHostObservationState::OBSERVED || !host->value ||
+	   host->value->majorVersion != 10U || host->value->minorVersion != 0U ||
+	   host->value->buildNumber == 0U || host->value->productType != VER_NT_WORKSTATION ||
+	   host->value->nativeArchitecture != PROCESSOR_ARCHITECTURE_AMD64 ||
+	   record.targetOs.value != (host->value->buildNumber >= 22000U ? IndexTargetOs::WINDOWS_11
+																	: IndexTargetOs::WINDOWS_10) ||
+	   !descriptor || descriptor->state != IndexDescriptorState::KNOWN ||
+	   descriptor->format != IndexPayloadFormat::PE_RESOURCE_CONTAINER ||
+	   descriptor->schemaVersion != 2U || !descriptor->attestation ||
+	   !descriptor->resourceContent ||
+	   descriptor->attestation->authorityMethod !=
+		   IndexAuthorityMethod::OFFICIAL_SITE_CONTROL_AND_LINK ||
+	   descriptor->terms.state != IndexTermsState::CONFIRMED_NO_CONSENT ||
+	   descriptor->prerequisites.state != IndexDescriptorState::KNOWN ||
+	   !descriptor->prerequisites.items.empty() || isIndexHardwareScoped( record) ||
+	   !record.platformFirmwareGroups.empty() || record.wixContentEvidence) {
+		return IndexInboxIdMatch::NONE ;
+	}
+
+	const auto	sources = snapshot.schemaReceipt().sources() ;	// 同じ署名本文の公式起点です
+	// 同じ取得元を原IDで照合します
+	const auto	source	= std::ranges::find( sources, record.sourceId, &IndexRecordSource::sourceId) ;
+	const auto &content = *descriptor->resourceContent ;	// 原配布で指定した一つのINFを確認します
+	// 解析で実行可能ファイルを起動せず、元INFのハッシュに結びます
+	const auto	inf		= std::ranges::find( content.files, OfficialResourceRole::INF,
+											&OfficialResourceRoleFile::role) ;
+	const auto &package = record.packageEvidence ;	// 原配布物の正確なサイズとハッシュです
+	// 元取得の実ハッシュを必須にし、メーカー公表値があるときは両方を照合します
+	if( source == sources.end() || source->officialEvidence.state != IndexEvidenceState::PUBLISHED ||
+	   (source->officialEvidence.kind != IndexOfficialEvidenceKind::OFFICIAL_LINK_REVIEW &&
+		source->officialEvidence.kind != IndexOfficialEvidenceKind::OFFICIAL_PAGE) ||
+	   !source->officialEvidence.evidenceSha256 || !package.size.value ||
+	   *package.size.value != content.rootBytes || !package.calculatedHash.sha256 ||
+	   !matchesDigest( *package.calculatedHash.sha256, content.rootSha256) ||
+	   (package.publishedHash.sha256 &&
+		!matchesDigest( *package.publishedHash.sha256, content.rootSha256)) ||
+	   inf == content.files.end() || !identity.evidenceSha256 ||
+	   !matchesDigest( *identity.evidenceSha256, inf->slice.sha256) ||
+	   !matchesPublishedText( identity.infIdentity, content.selectedInf) ||
+	   identity.state != IndexEvidenceState::PUBLISHED ||
+	   identity.kind != IndexIdentityEvidenceKind::INF || !identity.nestedArchiveIdentity.empty() ||
+	   identity.modelSection.empty() ||
+	   !matchesPublishedText( identity.classGuid, L"{4D36E97D-E325-11CE-BFC1-08002BE10318}") ||
+	   !isIndexLookupIdEligible( record, *relation.publicIdIndex)) {
+		return IndexInboxIdMatch::NONE ;
+	}
+
+	const auto &model = identity.pnpIds[*relation.publicIdIndex] ;	// 同じ公式INFの元Models主IDです
+	const auto	id	  = std::string_view{model.value} ;				// 共有クラスIDとは区別する公開IDです
+	const auto	hexDigit = []( const char value) {
+		 return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'F') ||
+				(value >= 'a' && value <= 'f') ;
+	} ; // 固定ASCIIの製造元・製品部分だけを検査します
+	// 出典がINFの主IDであり、PCIの製造元と製品の具体値を両方持つ場合に限ります
+	if( model.kind != IndexPnpIdKind::HARDWARE || id.size() < 21U || !id.starts_with( "PCI\\VEN_") ||
+	   id.substr( 12U, 5U) != "&DEV_" || !std::ranges::all_of( id.substr( 8U, 4U), hexDigit) ||
+	   !std::ranges::all_of( id.substr( 17U, 4U), hexDigit) || (id.size() > 21U && id[21U] != '&') ||
+	   id.find( '*') != id.npos) {
+		return IndexInboxIdMatch::NONE ;
+	}
+
+	return adapter.platformDeviceStore_->observeIndexInboxPciId(
+		relation.context, *relation.deviceIdentity, std::wstring{id.begin(), id.end()},
+		verifyCurrent) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 明示選択したメーカー置換確認の原端末属性とホストを通信前に照合します
+ * @param[in] adapter 取得計画を発行した同workerの所有者です
+ * @param[in] target 元計画から選択された取得対象です
+ * @return 通常取得または元条件の一致で0、非表示へ集約した対象や元観測の変更はHRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError SignedIndexCandidateBindingSession::reverifyVendorInboxTarget(
+	const SignedIndexAcquisitionAdapter &adapter, const OfficialPreparationTarget &target) const
+{
+	// 表示から集約した同計画の原対象は、導入意図を伴わない取得からも開始しません
+	if( std::ranges::find( suppressedCatalogTargets_, target.identity) !=
+	   suppressedCatalogTargets_.end()) {
+		return static_cast<NativeError>( E_ACCESSDENIED) ;
+	}
+
+	const auto reference = std::ranges::find_if( references_, [&]( const auto &value) {
+		return value.vendorInboxMatch && value.target == target ;
+	}) ; // 同じ選択計画に結び付く元端末を探します
+	// 通常の明示取得に同梱置換固有の条件を追加しません
+	if( reference == references_.end()) {
+		return 0U ;
+	}
+
+	const auto error = adapter.reobserveHost( adapter.context_) ;	// 同じWindowsの観測です
+	// 端末の属性だけから元Windowsの失効を救済しません
+	if( error != 0U) {
+		return error ;
+	}
+
+	return adapter.lookup_ && reference->relationIndices.size() == 1U &&
+				   observeVendorInboxMatch( adapter, *adapter.lookup_, reference->relationIndex,
+										   target, true) == *reference->vendorInboxMatch
+			   ? 0U
+			   : static_cast<NativeError>( E_ACCESSDENIED) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同スキャンの機種別行を、同じ計画の検査があれば結合して表示します
+ * @param[in] plan 同じ通常検索の元計画です。承認や導入を発行しません
+ * @param[in] current 同じ通常検索の現在観測だけを借用します
+ * @param[in] now 元期限の再照合用UTCです。確認不能なら表示を作りません
+ * @param[in,out] references 同じ通常検索の検査前参照候補の所有先です
+ */
+//------------------------------------------------------------------------------
+void SignedIndexScanSession::appendAsusReferences( const OfficialPreparationPlan			&plan,
+												  const std::span<const UpdateCandidate> current,
+												  const std::optional<std::chrono::sys_seconds> now,
+												  std::vector<UpdateCandidate> &references) const
+{
+	// 元の検索と生存中の認証済み署名に結んだ表示だけを作ります
+	if( plan.scanSessionId == 0U || context_.scanSessionId != plan.scanSessionId) {
+		return ;
+	}
+
+	// 端末に結んだ全元行を照合し、他の端末・期限切れの候補を表示へ混ぜません
+	for( const auto &match : asusDeviceMatches_) {
+		const auto *row = matchedAsusRow( match, now) ;	// 同じ完全IDへの個別観測に結ぶ元行です
+		// 別スキャン・別元行や表示直前の失効を拒否します
+		if( row == nullptr) {
+			continue ;
+		}
+
+		const auto &device	 = match.resolution.devices.front() ;	// Windowsが確認した元端末です
+		const auto	observed = std::ranges::find_if( current, [&device]( const auto &value) {
+			 return value.current && value.deviceIdentity == device ;
+		 }) ; // 現在の同じ端末の表示行だけを借用します
+		// 端末の表示属性を公式情報から補わず、同じClassを表示側でも確認します
+		if( observed == current.end() ||
+		   !matchesPublishedText( match.classGuid, observed->deviceClassGuid)) {
+			continue ;
+		}
+
+		auto candidate =
+			makeIndexReferenceFields( *observed, L"index-asus-model-zip-reference-" +
+													// 元行位置は同じスキャン内でだけ使います
+													std::to_wstring( match.rowIndex)) ;
+		candidate.version = row->deviceMatch.driverVersion ;
+		// 元計画にも存在する一件の検査だけを候補の詳細へ付けます
+		if( match.inspectionTarget && !match.inspectionClaimed &&
+		   *now >= match.inspectionPublishedAt &&
+		   std::ranges::find( plan.targets, *match.inspectionTarget) != plan.targets.end()) {
+			candidate.inspectionTargetIdentity = match.inspectionTarget->identity ;
+		}
+
+		references.push_back( std::move( candidate)) ;
+	}
+}
 
 //------------------------------------------------------------------------------
 /**
@@ -1109,6 +1424,209 @@ std::optional<std::size_t> SignedIndexCandidateBindingSession::findWixInspection
 			   : std::nullopt ;
 }
 
+namespace {
+/** @brief 認証済みCatalogの一つの候補と、その未変更の原観測を一時的に借用します */
+struct CatalogReferenceObservation {
+	/// 同じ呼出しで組み立てた元参照の位置です
+	std::size_t					   location ;
+	/// 元の署名索引が所有する配布レコードです
+	const IndexDistributionRecord &record ;
+	/// 元レコードの所属欄にある取得元です
+	const IndexRecordSource		  &source ;
+	/// 元取得対象に結び付いた全照合位置です
+	std::span<const std::size_t>   relations ;
+	/// 元署名と元確認を含む実効期限です
+	std::chrono::sys_seconds	   expiresAtUtc ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief この配布で更新可能なページ根拠を元取得元に独立に照合します
+ * @param[in] record 認証済み公開Catalog v3の元配布です
+ * @param[in] region 同じ元レコードの所属領域です
+ * @return 既知の単一静的CABに照合した元取得元です。その他はnullptrです
+ * @note 戻り値は元スキャンの不変索引の寿命内だけ借用できます
+ */
+//------------------------------------------------------------------------------
+const IndexRecordSource *catalogObservationSource( const IndexDistributionRecord	  &record,
+												  const IndexConsumerRecordRegion &region)
+{
+	// 公式CABの内容と成功時刻が未確認の行は比較対象にしません
+	if( !record.catalogHardwareScope || !record.acquisitionDescriptor ||
+	   record.architecture.value != IndexArchitecture::X64 || !record.targetOs.value ||
+	   record.driverKind.value != IndexDriverKind::NORMAL_DRIVER ||
+	   record.acquisition.value != IndexAcquisitionKind::STANDARD_INF_ARCHIVE ||
+	   record.inspectionStage != IndexInspectionStage::CONTENT_INSPECTED ||
+	   !record.lastSuccessfulObservationUtc.value || !record.version.value ||
+	   !record.packageEvidence.calculatedHash.sha256 || !record.packageEvidence.size.value ||
+	   record.publishedIdentityEvidence.kind != IndexIdentityEvidenceKind::INF ||
+	   !record.publishedIdentityEvidence.evidenceSha256) {
+		return nullptr ;
+	}
+
+	const auto &descriptor	  = *record.acquisitionDescriptor ;	// 同じ元配布の取得条件です
+	const auto &terms		  = descriptor.terms ;				// 元ページの同意不要根拠です
+	const auto &prerequisites = descriptor.prerequisites ;		// 明示された元取得前提です
+	// 同意を必要とせず、前提が明示空の単一静的導線だけを扱います
+	if( descriptor.state != IndexDescriptorState::KNOWN || descriptor.schemaVersion != 1U ||
+	   descriptor.format != IndexPayloadFormat::CABINET || descriptor.route.size() != 1U ||
+	   descriptor.anonymousCdn || descriptor.resourceContent || !descriptor.attestation ||
+	   terms.state != IndexTermsState::CONFIRMED_NO_CONSENT || !terms.reason.empty() ||
+	   terms.revisionKind != IndexTermsRevisionKind::NONE || !terms.revision.empty() ||
+	   terms.textDocument || terms.archiveNotice ||
+	   prerequisites.state != IndexDescriptorState::KNOWN || !prerequisites.reason.empty() ||
+	   !prerequisites.items.empty()) {
+		return nullptr ;
+	}
+
+	const auto source = std::ranges::find( region.sources, record.sourceId,
+										  &IndexRecordSource::sourceId) ;	// 同じ署名領域の元出典です
+	// 別領域の取得元からページ根拠を補いません
+	if( source == region.sources.end()) {
+		return nullptr ;
+	}
+
+	const auto &official	= source->officialEvidence ;		// 元掲載ページの出典です
+	const auto &hop			= descriptor.route.front() ;		// 公式ページが指した静的配布先です
+	const auto &attestation = *descriptor.attestation ;			// 同じページの元確認です
+	const auto &scope		= *record.catalogHardwareScope ;	// 同じ公式詳細の対象根拠です
+	// 各観測で、元配布ページと同意不要、公式根拠、配布導線が同じ原応答を指すと確認します
+	if( official.state != IndexEvidenceState::PUBLISHED || !official.evidenceSha256 ||
+	   (official.kind != IndexOfficialEvidenceKind::OFFICIAL_PAGE &&
+		official.kind != IndexOfficialEvidenceKind::OFFICIAL_CATALOG) ||
+	   official.evidenceUrl != source->distributionPage ||
+	   (hop.kind != IndexRouteKind::OFFICIAL_PAYLOAD_LINK &&
+		hop.kind != IndexRouteKind::OFFICIAL_CDN_LINK) ||
+	   hop.url != descriptor.payloadUrl || hop.evidenceUrl != official.evidenceUrl ||
+	   hop.evidenceSha256 != official.evidenceSha256 || terms.evidenceUrl != official.evidenceUrl ||
+	   terms.evidenceSha256 != official.evidenceSha256 || attestation.manualReview ||
+	   attestation.authorityEvidenceUrl != official.evidenceUrl ||
+	   attestation.authorityEvidenceSha256 != official.evidenceSha256 ||
+	   (scope.detailsUrl == official.evidenceUrl && scope.detailsSha256 != hop.evidenceSha256)) {
+		return nullptr ;
+	}
+
+	return &*source ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 配布物のハッシュとその元バイト根拠を完全一致で比較します
+ * @param[in] left 一方の配布物ハッシュの元申告です
+ * @param[in] right 他方の配布物ハッシュの元申告です
+ * @return 未確認理由を含む元申告の全項目が同じ場合だけtrueです
+ */
+//------------------------------------------------------------------------------
+bool sameCatalogPayloadHash( const IndexHashEvidence &left, const IndexHashEvidence &right)
+{
+	return std::tie( left.sha256, left.evidenceUrl, left.evidenceSha256, left.reason) ==
+		   std::tie( right.sha256, right.evidenceUrl, right.evidenceSha256, right.reason) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ公式Catalog配布に属する観測か、更新可能なページ根拠以外を比較します
+ * @param[in] left 公式掲載と同意不要根拠を個別に照合済みの一方の元観測です
+ * @param[in] right 公式掲載と同意不要根拠を個別に照合済みの他方の元観測です
+ * @return 発行元、取得形態、元バイト、元Models、適用範囲と条件が同じ場合だけtrueです
+ * @note いずれの元レコードや取得権限も変更しません
+ */
+//------------------------------------------------------------------------------
+bool sameCatalogDistribution( const CatalogReferenceObservation &left,
+							 const CatalogReferenceObservation &right)
+{
+	const auto &a		= left.record ;					// 一方の原内容です
+	const auto &b		= right.record ;				// 他方の原内容です
+	const auto &sourceA = left.source ;					// 一方の公式出典です
+	const auto &sourceB = right.source ;				// 他方の公式出典です
+	const auto &da		= *a.acquisitionDescriptor ;	// 一方の取得条件です
+	const auto &db		= *b.acquisitionDescriptor ;	// 他方の取得条件です
+	const auto &scopeA	= *a.catalogHardwareScope ;		// 一方の公式対象です
+	const auto &scopeB	= *b.catalogHardwareScope ;		// 他方の公式対象です
+	const auto &ia		= a.publishedIdentityEvidence ;	// 一方の元INFとModelsです
+	const auto &ib		= b.publishedIdentityEvidence ;	// 他方の元INFとModelsです
+	const auto &pa		= a.packageEvidence ;			// 一方の元配布バイトです
+	const auto &pb		= b.packageEvidence ;			// 他方の元配布バイトです
+
+	return a.recordId == b.recordId &&
+		   std::tie( sourceA.officialOrigin, sourceA.distributionPage, sourceA.officialEvidence.kind,
+					sourceA.officialEvidence.reason) ==
+			   std::tie( sourceB.officialOrigin, sourceB.distributionPage,
+						sourceB.officialEvidence.kind, sourceB.officialEvidence.reason) &&
+		   std::tie( a.product, a.targetOs.value, a.targetOs.reason, a.architecture.reason,
+					a.driverKind.reason, a.version.value, a.version.reason, a.publishedDate.value,
+					a.publishedDate.reason, a.acquisition.reason,
+					a.lastSuccessfulObservationUtc.reason) ==
+			   std::tie( b.product, b.targetOs.value, b.targetOs.reason, b.architecture.reason,
+						b.driverKind.reason, b.version.value, b.version.reason,
+						b.publishedDate.value, b.publishedDate.reason, b.acquisition.reason,
+						b.lastSuccessfulObservationUtc.reason) &&
+		   pa.size.value == pb.size.value && pa.size.reason == pb.size.reason &&
+		   sameCatalogPayloadHash( pa.publishedHash, pb.publishedHash) &&
+		   sameCatalogPayloadHash( pa.calculatedHash, pb.calculatedHash) &&
+		   std::tie( da.reason, da.payloadUrl, da.fileName, da.expectedContentType, da.maximumBytes,
+					da.route.front().kind, da.publisher.value, da.publisher.reason,
+					da.attestation->policyRevision, da.attestation->authorityMethod) ==
+			   std::tie( db.reason, db.payloadUrl, db.fileName, db.expectedContentType,
+						db.maximumBytes, db.route.front().kind, db.publisher.value,
+						db.publisher.reason, db.attestation->policyRevision,
+						db.attestation->authorityMethod) &&
+		   std::tie( scopeA.detailsUrl, scopeA.packageHardwareIds, scopeA.hardwareIds,
+					scopeA.hardwareIdIndices) ==
+			   std::tie( scopeB.detailsUrl, scopeB.packageHardwareIds, scopeB.hardwareIds,
+						scopeB.hardwareIdIndices) &&
+		   std::tie( ia.state, ia.classGuid, ia.infIdentity, ia.nestedArchiveIdentity,
+					ia.modelSection, ia.evidenceUrl, ia.evidenceSha256, ia.reason) ==
+			   std::tie( ib.state, ib.classGuid, ib.infIdentity, ib.nestedArchiveIdentity,
+						ib.modelSection, ib.evidenceUrl, ib.evidenceSha256, ib.reason) &&
+		   std::ranges::equal( ia.pnpIds, ib.pnpIds, []( const auto &first, const auto &second) {
+			   return first.kind == second.kind && first.value == second.value ;
+		   }) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同一端末で成立した元照合の条件と状態を比較します
+ * @param[in] first 同じ公式配布に対する一方の元照合です
+ * @param[in] second 同じ公式配布に対する他方の元照合です
+ * @return 同じ端末・公開ID位置・照合区分と元診断を保持するときだけtrueです
+ * @note 各元proofは比較前に個別検証します。アドレスの一致を要求しません
+ */
+//------------------------------------------------------------------------------
+bool sameCatalogRelation( const IndexRecordRelation &first, const IndexRecordRelation &second)
+{
+	return std::tie( first.context, first.publicIdIndex, first.deviceIdentity, first.relatedDevices,
+					first.state, first.reason, first.error, first.resolutionCompleted) ==
+			   std::tie( second.context, second.publicIdIndex, second.deviceIdentity,
+						second.relatedDevices, second.state, second.reason, second.error,
+						second.resolutionCompleted) &&
+		   static_cast<bool>( first.positiveProof) == static_cast<bool>( second.positiveProof) &&
+		   static_cast<bool>( first.deviceProof) == static_cast<bool>( second.deviceProof) &&
+		   (!first.deviceProof ||
+			first.deviceProof->catalogCompatible() == second.deviceProof->catalogCompatible()) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 新しい元観測が旧観測の実効期限を短くしないと確認します
+ * @param[in] newer 一組で最も新しい元確認の候補です
+ * @param[in] older 同じ端末と配布、条件に対する別の元観測です
+ * @return 元確認が厳密に新しく、元観測と現在の実効期限が後退しない場合だけtrueです
+ */
+//------------------------------------------------------------------------------
+bool supersedesCatalogObservation( const CatalogReferenceObservation &newer,
+								  const CatalogReferenceObservation &older)
+{
+	return newer.record.acquisitionDescriptor->attestation->checkedAtUtc >
+			   older.record.acquisitionDescriptor->attestation->checkedAtUtc &&
+		   newer.record.catalogHardwareScope->observedAtUtc >=
+			   older.record.catalogHardwareScope->observedAtUtc &&
+		   newer.record.lastSuccessfulObservationUtc.value >=
+			   older.record.lastSuccessfulObservationUtc.value &&
+		   newer.expiresAtUtc >= older.expiresAtUtc ;
+}
+} // namespace
+
 //------------------------------------------------------------------------------
 /**
  * @brief 照合済みの取得前参照を同じ端末の現在行へ結合します
@@ -1119,7 +1637,7 @@ std::optional<std::size_t> SignedIndexCandidateBindingSession::findWixInspection
  * @param[in] hints 同deviceの検証済みopaque hint
  * @param[in] nowUtc 表示直前の信頼UTCです。未確認の場合は索引の参照を発行しません
  * @return 元recordと同deviceへ結合した非導入参照行
- * @note WiX候補は元計画と同じ端末への私有参照を保持し、検査専用の表示を返します
+ * @note 同じ公式Catalog配布は期限が後退しない一件を表示します。WiX候補は検査専用です
  */
 //------------------------------------------------------------------------------
 std::vector<UpdateCandidate> SignedIndexCandidateBindingSession::makeReferences(
@@ -1132,8 +1650,8 @@ std::vector<UpdateCandidate> SignedIndexCandidateBindingSession::makeReferences(
 	std::vector<Reference>		 pending ;	// 原子的に反映する元target一対一対応
 	std::vector<UpdateCandidate> result ;	// 検証後だけ返す非導入行
 	// 別planを既存参照へ再利用しません
-	if( !lookup || !references_.empty() || plan.scanSessionId == 0U || plan.targets.size() > 256U ||
-	   candidates.size() > 65536U) {
+	if( !lookup || !references_.empty() || !suppressedCatalogTargets_.empty() ||
+	   plan.scanSessionId == 0U || plan.targets.size() > 256U || candidates.size() > 65536U) {
 		throw std::logic_error( "index reference context mismatch") ;
 	}
 
@@ -1194,8 +1712,13 @@ std::vector<UpdateCandidate> SignedIndexCandidateBindingSession::makeReferences(
 					if( hint != hints.end() &&
 					   std::ranges::count( hints, current->deviceIdentity,
 										  &OfficialDiscoveryDeviceHint::deviceIdentity) == 1) {
-						pending.push_back( {binding.relationIndex, binding.relationIndices,
-										   binding.target, candidate, *current, *hint}) ;
+						pending.push_back( {binding.relationIndex,
+										   binding.relationIndices,
+										   binding.target,
+										   candidate,
+										   *current,
+										   *hint,
+										   {}}) ;
 					}
 				}
 
@@ -1294,23 +1817,179 @@ std::vector<UpdateCandidate> SignedIndexCandidateBindingSession::makeReferences(
 			// 元の表示情報だけです
 			makeIndexReferenceCandidate( original, relationIndex, *current) ;
 		candidate.preparationTargetIdentity = target->identity ;
-		const auto displayTwin				= std::ranges::find_if( pending, [&]( const auto &value) {
-			 return value.target == *target &&
-					value.candidate.deviceIdentity == candidate.deviceIdentity &&
-					areIdenticalIndexDisplayChoices(
-						records[lookup->relations()[value.relationIndex].recordIndex], original) ;
-		 }) ; // 同payloadでも別INF/Modelsは共有しません
+		// メーカー候補の同じ公開前観測から元属性を取得します
+		const auto vendorMatch =
+			current->currentWindowsInboxDriver && binding->relationIndices.size() == 1U
+				? observeVendorInboxMatch( adapter, *lookup, relationIndex, *target, false)
+				: IndexInboxIdMatch::NONE ;
+		// 版と現用が置換確認に該当した場合だけメーカー属性を保存します
+		const bool vendorInbox =
+			vendorMatch != IndexInboxIdMatch::NONE &&
+			shouldReviewWindowsInboxReplacement( snapshot, relation, *current, candidate.version,
+												candidates, true) ;
+		// 数値版だけでは更新を決められない一件を、未検査の確認候補として残します
+		if( vendorInbox || shouldReviewWindowsInboxReplacement(
+							  snapshot, relation, *current, candidate.version, candidates, false)) {
+			candidate.windowsInboxReplacement = WindowsInboxReplacementState::PENDING_REVIEW ;
+		}
+
+		const auto displayTwin = std::ranges::find_if( pending, [&]( const auto &value) {
+			return value.target == *target &&
+				   value.candidate.deviceIdentity == candidate.deviceIdentity &&
+				   areIdenticalIndexDisplayChoices(
+					   records[lookup->relations()[value.relationIndex].recordIndex], original) ;
+		}) ; // 同payloadでも別INF/Modelsは共有しません
 		// 原candidate identityやrelation集合は変更しません
 		if( displayTwin != pending.end()) {
 			candidate.detailDisplayIdentity = displayTwin->candidate.detailDisplayIdentity ;
 		}
 
-		pending.push_back( {relationIndex, {relationIndex}, *target, candidate, *current, *hint}) ;
+		pending.push_back( {relationIndex,
+						   {relationIndex},
+						   *target,
+						   candidate,
+						   *current,
+						   *hint,
+						   vendorInbox ? std::optional{vendorMatch} : std::nullopt}) ;
 		result.push_back( std::move( candidate)) ;
 	}
 
+	auto suppressed = suppressRenewedCatalogReferences( lookup, adapter, plan, *nowUtc, pending,
+													   result) ;	// 同計画内の非表示対象です
 	references_.swap( pending) ;
+	suppressedCatalogTargets_.swap( suppressed) ;
 	return result ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 端末別の取得前参照を、同じ公式Catalog配布の一意な再観測へ絞ります
+ * @param[in] lookup 元スキャンの認証済み索引と照合関係です
+ * @param[in] adapter 同じ元取得計画の発行者です
+ * @param[in] plan 同じ元取得計画です。変更しません
+ * @param[in] nowUtc 表示直前の信頼UTCです
+ * @param[in,out] pending 元候補に対応する私有参照です
+ * @param[in,out] displayed 公開する候補です。集約対象を除き元順序を維持します
+ * @return 非表示にした同計画の元取得対象IDです
+ * @throws std::bad_alloc 有限な元参照の比較値または非表示集合を確保できません
+ */
+//------------------------------------------------------------------------------
+std::vector<std::wstring> SignedIndexCandidateBindingSession::suppressRenewedCatalogReferences(
+	const std::shared_ptr<const SignedIndexRecordLookup> &lookup,
+	const SignedIndexAcquisitionAdapter &adapter, const OfficialPreparationPlan &plan,
+	const std::chrono::sys_seconds nowUtc, std::vector<Reference> &pending,
+	std::vector<UpdateCandidate> &displayed)
+{
+	std::vector<std::wstring> suppressed ;	// 非表示にした取得対象のIDだけを所有します
+	// 同じ元取得issuerと同じ認証済みスキャンの参照だけを比較します
+	if( adapter.lookup_ != lookup || !adapter.acquisitionOpen_ || !*adapter.acquisitionOpen_) {
+		return suppressed ;
+	}
+
+	const auto &snapshot  = lookup->snapshot() ;					// 元の全公開領域を所有します
+	const auto	records	  = snapshot.consumerRecords() ;			// 同じスキャンの元配布行です
+	const auto &relations = lookup->relations() ;					// 端末と元配布の照合関係です
+	std::vector<std::vector<CatalogReferenceObservation>> groups ;	// 発行済み最大256対象を組にします
+	// 発行済みの一台・一配布の参照だけを、全元照合と期限を検証してから比較します
+	for( std::size_t index = 0U; index < pending.size(); ++index) {
+		const auto &reference = pending[index] ;						// 表示に対応する元私有参照です
+		const auto &target	  = reference.target ;						// 変更しない元計画の対象です
+		const auto &relation  = relations[reference.relationIndex] ;	// 同じ端末の元照合です
+		// 私有・未認証の元領域や、複数機器・配布・追加条件を持つ対象は元表示を保ちます
+		if( !snapshot.allowsCatalogCompatibleIds( relation.recordIndex) ||
+		   reference.relationIndices.size() != 1U || target.deviceCount != 1U ||
+		   target.terms != OfficialPreparationTerms::CONFIRMED_NO_CONSENT ||
+		   target.requiresPrerequisiteConfirmation || target.firmwareCondition ||
+		   !target.prerequisiteText.empty() || !target.eulaText.empty() ||
+		   !target.eulaRevision.empty() || target.sharedEulaToken != 0U ||
+		   std::ranges::count( plan.targets, target.identity,
+							  &OfficialPreparationTarget::identity) != 1) {
+			continue ;
+		}
+
+		// 同じ元検索が作った取得対象を再確認します
+		const auto binding = std::ranges::find(
+			adapter.bindings_, target, &SignedIndexAcquisitionAdapter::PreparedBinding::target) ;
+		// 同一端末・同一元配布の照合だけを束ねた既存対象に限定します
+		if( binding == adapter.bindings_.end() || binding->limits != plan.limits ||
+		   binding->claimedTask || binding->relationIndex != reference.relationIndex ||
+		   !std::ranges::all_of( binding->relationIndices, [&]( const auto location) {
+			   return location < relations.size() &&
+					  relations[location].recordIndex == relation.recordIndex &&
+					  relations[location].deviceIdentity == relation.deviceIdentity ;
+		   })) {
+			continue ;
+		}
+
+		const auto &record = records[relation.recordIndex] ;	// 同じ元配布行です
+		const auto	region =
+			// 同じ元署名領域です
+			snapshot.consumerRecordRegion( relation.recordIndex) ;
+		const auto *source = catalogObservationSource( record, region) ;	// 元掲載を確認します
+		std::string reason ;												// 独立した元取得の再検証診断を外部へ出しません
+		// 元規約や元取得が確定しない場合は、既存の表示判定から何も取り除きません
+		if( !source || adapter.validateBinding(
+						  *binding, adapter.context_, nowUtc, reason,
+						  SignedIndexAcquisitionAdapter::RecordValidation::PREPARATION) != 0U) {
+			continue ;
+		}
+
+		// 公式明細の表示上の集約に使う元端末と期限です
+		const CatalogReferenceObservation observation{
+			index, record, *source, binding->relationIndices, region.expiresAtUtc} ;
+		const auto group = std::ranges::find_if( groups, [&]( const auto &existing) {
+			const auto &representative = existing.front() ;			// 組の元条件を代表する先行観測です
+			const auto &other = pending[representative.location] ;	// 同端末の元参照を確認します
+			return other.candidate.deviceIdentity == reference.candidate.deviceIdentity &&
+				   other.target.resourceId == target.resourceId &&
+				   other.target.parserRevision == target.parserRevision &&
+				   other.target.maximumBytes == target.maximumBytes &&
+				   other.candidate.windowsInboxReplacement ==
+					   reference.candidate.windowsInboxReplacement &&
+				   other.vendorInboxMatch == reference.vendorInboxMatch &&
+				   sameCatalogDistribution( representative, observation) &&
+				   std::ranges::equal( representative.relations, observation.relations,
+									  [&]( const auto left, const auto right) {
+										  return sameCatalogRelation( relations[left],
+																	 relations[right]) ;
+									  }) ;
+		}) ; // 同期処理の間だけ元参照と照合を借用します
+		// 元条件が異なる配布や端末へ、別組の再観測を共有しません
+		if( group == groups.end()) {
+			groups.push_back( {observation}) ;
+		} else {
+			group->push_back( observation) ;
+		}
+	}
+
+	// 同じ配布条件の組ごとに、他の全観測より新しく期限を短くしない一件を探します
+	for( const auto &group : groups) {
+		const auto &newest = *std::ranges::max_element( group, {}, []( const auto &observation) {
+			return observation.record.acquisitionDescriptor->attestation->checkedAtUtc ;
+		}) ; // 同時刻または期限差で一意に決まらない場合は後段で元の全候補を保ちます
+		// 最新の一件が他の全元観測を置き換えられるときだけ非表示対象を記録します
+		if( std::ranges::all_of( group, [&]( const auto &observation) {
+			   return &observation == &newest || supersedesCatalogObservation( newest, observation) ;
+		   })) {
+			// 元候補と同じ対象IDを保持し、この同計画の取得も拒否できるようにします
+			for( const auto &observation : group) {
+				// 選ばれた元参照は全項目を保持し、別観測の根拠を取り込みません
+				if( &observation != &newest) {
+					suppressed.push_back( pending[observation.location].target.identity) ;
+				}
+			}
+		}
+	}
+
+	// 取得対象を一意に検証済みなので、同じIDから公開と私有の両参照だけを外します
+	std::erase_if( displayed, [&]( const auto &candidate) {
+		return std::ranges::find( suppressed, candidate.preparationTargetIdentity) !=
+			   suppressed.end() ;
+	}) ;
+	std::erase_if( pending, [&]( const auto &reference) {
+		return std::ranges::find( suppressed, reference.target.identity) != suppressed.end() ;
+	}) ;
+	return suppressed ;
 }
 //------------------------------------------------------------------------------
 /**
@@ -1648,7 +2327,7 @@ const IndexDistributionRecord *SignedIndexCandidateBindingSession::scopedRouteOr
 {
 	// 別の導入方式や元取得の範囲外から専用レコードを引きません
 	if( !record.scopedInspection || record.installerHandoff || pair.requiredPlan ||
-	   pair.declarativeQualification || pair.hardwareScoped || pair.infOrdinal != 0U ||
+	   pair.declarativeQualification || pair.publishedModelScoped || pair.infOrdinal != 0U ||
 	   pair.recordIndex >= records_.size() || &records_[pair.recordIndex] != &record ||
 	   !record.lookup || record.referenceIndex >= references_.size() ||
 	   pair.referenceIndex >= references_.size()) {
@@ -1684,11 +2363,25 @@ const IndexDistributionRecord *SignedIndexCandidateBindingSession::scopedRouteOr
 
 	// 取得代表と同じ位置で認証された専用レコードです
 	const auto &original = originals[relation.recordIndex] ;
-	return original.recordSchemaVersion == 6U && original.catalogHardwareScope &&
-				   original.scopedModelsEvidence && original.acquisitionDescriptor &&
-				   relation.recordSha256 == original.recordSha256
-			   ? &original
-			   : nullptr ;
+	// 元レコードにある署名ハッシュと同じ関係だけを認めます
+	if( relation.recordSha256 != original.recordSha256 || !original.catalogHardwareScope ||
+	   !original.acquisitionDescriptor) {
+		return nullptr ;
+	}
+
+	// Storeの作用通知を承認した一台の完全Hardware IDを、別の取得や互換IDへ転用しません
+	if( mayInspectIndexedStoreComponent( original)) {
+		return record.task.target.deviceCount == 1U &&
+					   record.task.target.requiresPrerequisiteConfirmation &&
+					   relation.publicIdIndex &&
+					   isIndexLookupIdEligible( original, *relation.publicIdIndex, true) &&
+					   (!relation.deviceProof || !relation.deviceProof->catalogCompatible())
+				   ? &original
+				   : nullptr ;
+	}
+
+	return original.recordSchemaVersion == 6U && original.scopedModelsEvidence ? &original
+																			   : nullptr ;
 }
 
 //------------------------------------------------------------------------------
@@ -1837,6 +2530,18 @@ NativeError SignedIndexCandidateBindingSession::reverifyRecord(
 	const auto &original =
 		record.lookup->snapshot().consumerRecords()
 			[record.lookup->relations()[reference.relationIndex].recordIndex] ;	// 元認証recordです
+	// 音声子の元取得と同じ署名済みv3作用を既存の元所有・seal照合へ結び直します
+	if( record.audioComponentInspection) {
+		// 保持した元CABと検査済み元作用を読み直した診断です
+		const auto contentError = reverifyIndexedAudioComponent(
+			record.task.scanSessionId, record.hint, record.input, original,
+			record.inspection.inspection, *record.audioComponentInspection) ;
+		// 別モデルまたは元媒体から得た作用を端末適合へ渡しません
+		if( contentError != 0U) {
+			return contentError ;
+		}
+	}
+
 	// 専用欄の原レコードだけは原証拠を受取側の閉包へ結び直します
 	if( original.recordSchemaVersion == 6U) {
 		// 署名済みの証拠か閉包が欠けたときは通常INFへ読み替えません
@@ -1857,9 +2562,14 @@ NativeError SignedIndexCandidateBindingSession::reverifyRecord(
 							   ? owner.adapter_.reobserveHost( record.context)
 							   : 0U ;	// 既存のOS条件です
 	// OSが一致した場合だけ同じ端末の機種と承認済みの条件を確認します
-	return hostError != 0U ? hostError
-						   : owner.adapter_.reobservePreparedDevice( original, record.task.target,
-																	record.context) ;
+	const auto deviceError =
+		hostError != 0U
+			? hostError
+			: owner.adapter_.reobservePreparedDevice( original, record.task.target, record.context) ;
+	// 音声の原作用を再読取りした後の失効も既存の所有確認で拒否します
+	return deviceError == 0U && record.audioComponentInspection
+			   ? reverifyRecordBinding( owner, record, services, false)
+			   : deviceError ;
 }
 //------------------------------------------------------------------------------
 /**
@@ -1904,17 +2614,21 @@ NativeError SignedIndexCandidateBindingSession::reverifyBoundScopedPair(
 		return static_cast<NativeError>( E_ACCESSDENIED) ;
 	}
 
-	const auto &original	   = originals[relation.recordIndex] ;	// 同relationの原recordだけです
-	const bool	hardwareScoped = isIndexHardwareScoped( original) ;	// 元署名の完全ID条件です
-	// 元レコードが持つ公式対象条件を候補の保持値から外さない
-	if( pair.hardwareScoped != hardwareScoped) {
+	const auto &original   = originals[relation.recordIndex] ;			// 同relationの原recordだけです
+	const bool vendorInbox = reference.vendorInboxMatch.has_value() ;	// 置換専用に確認した元選択です
+	// 元レコードの公式対象条件とメーカーの同じ元選択を保持します
+	if( pair.publishedModelScoped != (isIndexHardwareScoped( original) || vendorInbox) ||
+	   (vendorInbox &&
+		(reference.relationIndices.size() != 1U || reference.relationIndex != pair.relationIndex ||
+		 !pair.binding.replacesWindowsInboxDriver))) {
 		return static_cast<NativeError>( E_ACCESSDENIED) ;
 	}
 
-	const bool needsHost =
-		pair.declarativeQualification || requiresBoundIndexHost( original) ;	// 元候補のhost条件です
+	const bool needsHost = vendorInbox || pair.declarativeQualification ||
+						   // 元候補のhost条件です
+						   requiresBoundIndexHost( original) ;
 	// 元Modelsを再確認する条件のある候補だけ現在の節を読み直す
-	if( !pair.hardwareScoped && !needsHost) {
+	if( !pair.publishedModelScoped && !needsHost) {
 		return 0U ;
 	}
 
@@ -1989,7 +2703,7 @@ NativeError SignedIndexCandidateBindingSession::reverifyBoundScopedPair(
 	}
 
 	// 対象付き行の期限は全Modelsと元hostの検査中にも進みます
-	if( !pair.hardwareScoped) {
+	if( !pair.publishedModelScoped) {
 		return 0U ;
 	}
 
@@ -2004,9 +2718,14 @@ NativeError SignedIndexCandidateBindingSession::reverifyBoundScopedPair(
 
 	// 同じ元レコードに対する現在の型番と承認済みの群を、期限の最終照会より先に確認します
 	if( observeHost) {
+		// 同じ元端末への属性照会結果です
 		const auto deviceError =
-			adapter.reobservePreparedDevice( original, record.task.target,
-											record.context) ;	// 元端末への属性照会結果です
+			vendorInbox
+				? (observeVendorInboxMatch( adapter, *record.lookup, pair.relationIndex,
+										   record.task.target, true) == *reference.vendorInboxMatch
+					   ? 0U
+					   : static_cast<NativeError>( E_ACCESSDENIED))
+				: adapter.reobservePreparedDevice( original, record.task.target, record.context) ;
 		// 群や型番が変わった場合は最初の拒否を保持します
 		if( deviceError != 0U) {
 			return deviceError ;
@@ -2544,6 +3263,7 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 	bool observedStorageDelegation{} ;						// ストレージ委譲を端末ごとに照会したか
 	report.targetIdentity = targetIdentity ;
 	report.providerId	  = SIGNED_INDEX_PROVIDER_ID ;
+	AudioComponentAuditStatus audio ;	// 音声子では同じ元候補だけに付加する読取り結果です
 	// 取得が保持する元閉包の数を方式ごとに計数します
 	const auto infCount = record.scopedInspection ? record.scopedInspection->infs.size()
 												  : record.inspection.inspection.infs.size() ;
@@ -2565,7 +3285,13 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 		report.content = CandidateAuditGateState::FAILURE ;
 	} else {
 		// Installerの署名・原作用範囲はINFの内容合格件数へ混入させません
-		if( record.installerHandoff || record.scopedInspection) {
+		if( record.audioComponentInspection) {
+			report.acceptedInfCount = report.infCount ;
+			report.content			= CandidateAuditGateState::PASSED ;
+			report.applicability	= CandidateAuditGateState::PENDING ;
+		}
+		// 既存の目的別結果ではそれぞれの適合観測を後段で行います
+		else if( record.installerHandoff || record.scopedInspection) {
 			report.content = CandidateAuditGateState::PASSED ;
 		} else {
 			// 本体共通検査の個別拒否を独立保持します
@@ -2609,6 +3335,77 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 		}
 	}
 
+	// 音声作用の未確認は一般の単一INF候補に戻さず、元診断を同じ候補へ残します
+	if( record.audioComponentInspectionError != 0U ||
+	   (record.audioComponentInspection && report.content != CandidateAuditGateState::PASSED)) {
+		audio.stage = AudioComponentAuditStage::CONTENT ;
+		audio.diagnostic =
+			report.contentError != 0U ? report.contentError : record.audioComponentInspectionError ;
+		report.acceptedInfCount = 0U ;
+		// 元CAB全体の失敗と専用作用の不成立を別の段階として扱います
+		if( report.contentError == 0U) {
+			report.content				 = CandidateAuditGateState::REJECTED ;
+			report.firstContentRejection = audio.diagnostic ;
+		}
+	}
+	// 一台の元対象を共通取得承認と元署名へ再確認できた場合に限り、端末を読み取ります
+	else if( record.audioComponentInspection && report.applicabilityError == 0U) {
+		const auto &reference = references_[record.referenceIndex] ;	// 元取得が結ぶ同じ候補です
+		const auto &relation =
+			// 同じ元署名との関係です
+			record.lookup->relations()[reference.relationIndex] ;
+		const auto &original =
+			// 元署名行です
+			record.lookup->snapshot().consumerRecords()[relation.recordIndex] ;
+		audio.stage				 = AudioComponentAuditStage::CHILD ;
+		audio.diagnostic		 = E_ACCESSDENIED ;
+		report.examinedPairCount = 1U ;
+		// 公式Catalogの同じ主Hardware対象だけを使い、互換IDの候補を付け替えません
+		if( original.catalogHardwareScope && relation.publicIdIndex &&
+		   isIndexLookupIdEligible( original, *relation.publicIdIndex, true) &&
+		   (!relation.deviceProof || !relation.deviceProof->catalogCompatible())) {
+			// 同じ端末にだけ結び付いた元の公開Hardware IDです
+			const auto &id =
+				original.publishedIdentityEvidence.pnpIds[*relation.publicIdIndex].value ;
+			const auto &section =
+				original.publishedIdentityEvidence.modelSection ;		// 元署名のModels節です
+			DriverStoreProvider::AudioComponentObservation observed ;	// 同じ候補の非機密観測です
+			audio.diagnostic = store.observeIndexedAudioComponent(
+				record.context, reference.hint.deviceIdentity,
+				record.inspection.inspection.infs.front(), *record.audioComponentInspection,
+				std::wstring{id.begin(), id.end()}, std::wstring{section.begin(), section.end()},
+				observed) ;
+			audio.stage = observed.stage == AudioComponentAuditStage::NONE
+							  ? AudioComponentAuditStage::CHILD
+							  : observed.stage ;
+			// 機器を読み終えた後に、同じ選択と元取得の期限及び元作用をもう一度照合します
+			if( audio.diagnostic == 0U && observed.rank &&
+			   audio.stage == AudioComponentAuditStage::OBSERVED) {
+				audio.diagnostic = reverifyRecord( owner, record, services) ;
+				// すべて一致した場合に限り、導入を保留したまま適合結果と現在設定を示します
+				if( audio.diagnostic == 0U) {
+					audio.hasDependencies	   = observed.hasDependencies ;
+					audio.hasRecovery		   = observed.hasRecovery ;
+					report.applicability	   = CandidateAuditGateState::PASSED ;
+					report.applicablePairCount = 1U ;
+				} else {
+					audio.stage = AudioComponentAuditStage::RECHECK ;
+				}
+			}
+			// 何も観測できていない場合を適合の成功として返しません
+			else if( audio.diagnostic == 0U) {
+				audio.stage		 = AudioComponentAuditStage::SELECTION ;
+				audio.diagnostic = E_UNEXPECTED ;
+			}
+		}
+
+		// 端末側の不成立は、元署名付き配布物の内容検査結果と独立して保持します
+		if( audio.diagnostic != 0U) {
+			report.firstPairError  = audio.diagnostic ;
+			report.failedPairCount = 1U ;
+		}
+	}
+
 	// 専用Modelsは元内容とWindowsの実選択の両方を確認して候補を発行します
 	if( record.scopedInspection && report.content == CandidateAuditGateState::PASSED) {
 		report.acceptedInfCount = report.infCount ;
@@ -2621,7 +3418,8 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 
 	// 内容合格INFごとに全元deviceを照合し、別の非適用INFで正常pairを除外しません
 	if( report.content == CandidateAuditGateState::PASSED && report.applicabilityError == 0U &&
-	   !record.installerHandoff && !record.scopedInspection) {
+	   !record.installerHandoff && !record.scopedInspection &&
+	   audio.stage == AudioComponentAuditStage::NONE) {
 		std::vector<DelegatedOfficialDeviceApplicability> applicability ;	// 元observer集計
 		const auto										  pairBegin =
 			// この取得の原record候補pairも既存4096枠へ制限します
@@ -2636,9 +3434,19 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 			InfFailureDiagnostic failure ;	// 同INF/device observer一回だけの元失敗です
 			const NativeError	 observerError = [&]() -> NativeError {
 				   rank.reset() ;
-				   // Extension/SWCを独立した基本INF候補へ発行しません
-				   if( package.role != DriverPlanRole::BASE_DRIVER) {
-					   rank.reset() ;
+				   const bool component =
+					   // 検査で得た元INFの役割です
+					   package.role == DriverPlanRole::DRIVER_COMPONENT ;
+				   // Componentの独立更新は依存のない標準単一INFと承認済みの一台に限ります
+				   if( package.role != DriverPlanRole::BASE_DRIVER &&
+					  (!component ||
+					   package.inspectionPurpose != OfficialInfInspectionPurpose::STANDARD_DRIVER ||
+					   record.task.target.deviceCount != 1U ||
+					   record.inspection.inspection.infs.size() != 1U ||
+					   package.hasExternalDependencies || package.unresolvedIncludeNeeds ||
+					   package.hasUnassessedProgramReferences || !package.requiredInfPaths.empty() ||
+					   !package.unresolvedCopyInfPaths.empty() ||
+					   !package.requiredComponents.empty())) {
 					   return NativeError{} ;
 				   }
 
@@ -2654,6 +3462,11 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 					  inf->closure.packages.size() != 1U ||
 					  &inf->closure.packages.front() != &package) {
 					   return static_cast<NativeError>( E_UNEXPECTED) ;
+				   }
+
+				   // Componentの更新から必要子や付随INFを展開して発行しません
+				   if( component && !inf->requiredInfPackages.empty()) {
+					   return NativeError{} ;
 				   }
 
 				   OfficialInfPublishedIdentity actual ;	// 同owned INFの現HINFを再読取りします
@@ -2684,6 +3497,24 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 						   continue ;
 					   }
 
+					   // 現用版を観測した同じ機器だけで、Componentの初回・同版・旧版への切替を除きます
+					   if( component) {
+						   // 数値版だけを更新区分に使い、端末の適用性と順位は後段で確認します
+						   const auto current = numericVersion( reference.current.version) ;
+						   const auto proposed =
+							   // 検査済みINFの版です
+							   numericVersion( package.driverVersion) ;
+						   const auto &observation =
+							   reference.current.deviceObservation ;	// 同scanの現在観測です
+						   // 現用を既知の登録と版へ結べない場合は単一INFの更新として扱いません
+						   if( !observation ||
+							  observation->driverPresence != DeviceDriverPresence::REGISTERED ||
+							  !isDeviceObservationBound( *observation, session, device) || !current ||
+							  !proposed || *proposed <= *current || reference.vendorInboxMatch) {
+							   continue ;
+						   }
+					   }
+
 					   std::optional<std::size_t> soleRelation ;	// 当該選択集合内の唯一の完全tupleです
 					   // 元代表を含まない集合や原record数を超える集合を内部不整合として拒否します
 					   if( reference.relationIndices.empty() ||
@@ -2710,6 +3541,17 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 
 						   const auto &original =
 							   originals[relation.recordIndex] ;	// 同集合の元recordだけです
+						   // Componentは署名した同Classの完全Hardware IDで照合した機器だけへ固定します
+						   if( component &&
+							  (!relation.publicIdIndex ||
+							   !isIndexLookupIdEligible( original, *relation.publicIdIndex, true) ||
+							   (relation.deviceProof && relation.deviceProof->catalogCompatible()) ||
+							   !matchesPublishedText( original.publishedIdentityEvidence.classGuid,
+													 reference.current.deviceClassGuid) ||
+							   !original.platformFirmwareGroups.empty())) {
+							   continue ;
+						   }
+
 						   // 原record/hash/sourceと実INFの完全tupleが一致したものだけを数えます
 						   if( relation.recordSha256 == original.recordSha256 &&
 							  relation.sourceId == original.sourceId &&
@@ -2970,8 +3812,13 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 
 			// 全rank監査後、新tokenを発行する前にも同原hostを確認します
 			pair.bindingError = reverifyRecord( owner, record, services) ;
-			std::wstring requiredHardwareId ;				// 対象付き行の照合に使った元の公開ID
+			std::wstring requiredHardwareId ;				// 元Modelsの完全Hardware IDです
 			bool		 requiresFirmwareAuthorization{} ;	// 機器別の群を変更直前に確認する資格です
+			bool		 indexCompatible{} ;				// 端末のCompatibleIdsだけで実際に照合した場合trueです
+			std::wstring publishedModelsSection ;			// Windowsの実選択を限定する元署名節です
+			const bool	 vendorInbox =
+				// 置換確認の元選択です
+				pairReference.vendorInboxMatch.has_value() ;
 			// 指定導入に進む個別関係を、署名済みの元レコードと同じスキャンの証拠へ結ぶ
 			if( pair.bindingError == 0U) {
 				const auto &relation =
@@ -2981,20 +3828,46 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 					record.lookup->snapshot()
 						.consumerRecords()[relation.recordIndex] ;	// 当該候補の元レコード
 				// 元レコードが持つ単一ID又は公式群を導入の資格へ結びます
-				if( isIndexHardwareScoped( original)) {
-					pair.hardwareScoped			  = true ;
+				if( isIndexHardwareScoped( original) || vendorInbox) {
+					pair.publishedModelScoped = true ;
+					indexCompatible =
+						vendorInbox
+							? pairReference.vendorInboxMatch == IndexInboxIdMatch::COMPATIBLE
+							: relation.deviceProof && relation.deviceProof->catalogCompatible() ;
 					requiresFirmwareAuthorization = !original.platformFirmwareGroups.empty() ;
 					std::string reason ;	// 端末の生IDを含まない元関係の診断
 					pair.bindingError = owner.adapter_.validateRecord(
 						pair.relationIndex, record.context,
 						services.utc ? services.utc() : std::nullopt, reason) ;
+					// 取得前から同じ属性・元Models・ホストを保持した場合だけ置換tokenへ進みます
+					if( pair.bindingError == 0U && vendorInbox) {
+						pair.bindingError =
+							pair.relationIndex == pairReference.relationIndex
+								? reverifyVendorInboxTarget( owner.adapter_, record.task.target)
+								: static_cast<NativeError>( E_ACCESSDENIED) ;
+					}
+
 					// 従来の個別対象だけが元の一IDを必要とします。公式群は現在値全体で確認します
 					if( pair.bindingError == 0U && !requiresFirmwareAuthorization) {
 						const auto &id =
 							original.publishedIdentityEvidence.pnpIds[*relation.publicIdIndex]
 								.value ;	// 元Hardware ID
 						requiredHardwareId.assign( id.begin(), id.end()) ;
+						// 端末の実選択を署名された現OSの同じModels節へ限定します
+						if( indexCompatible || vendorInbox) {
+							const auto &section = original.publishedIdentityEvidence
+													  .modelSection ;	// 元レコードの表記です
+							publishedModelsSection.assign( section.begin(), section.end()) ;
+						}
 					}
+				}
+
+				// Componentも元の完全IDを通常bindingへ渡し、導入前に現在属性と再照合します
+				if( package.role == DriverPlanRole::DRIVER_COMPONENT && requiredHardwareId.empty()) {
+					const auto &id =
+						original.publishedIdentityEvidence.pnpIds[*relation.publicIdIndex]
+							.value ;	// observerで照合した元署名のHardware IDです
+					requiredHardwareId.assign( id.begin(), id.end()) ;
 				}
 			}
 
@@ -3016,8 +3889,15 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 			}
 
 			RequiredInfBindingDiagnostic bindingDiagnostic ;	// 同pairだけの元拒否位置です
+			// ストレージと独自クラスの指定導入には従来の完全Hardware IDを要求します
+			if( (indexCompatible || vendorInbox) &&
+			   (declarative || package.inspectionPurpose ==
+								   OfficialInfInspectionPurpose::DEVICE_STORAGE_CANDIDATE)) {
+				pair.bindingError =
+					static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED)) ;
+			}
 			// 独自クラスは元一行と作用の私有計画がある場合だけ候補を発行します
-			if( declarative) {
+			else if( declarative) {
 				pair.bindingError =
 					pair.declarativeQualification && inf.requiredInfPackages.empty()
 						? store.createOfficialInfInstallBindingImpl(
@@ -3045,13 +3925,15 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 					record.task.scanSessionId, pair.deviceIdentity, inf, pair.requiredPlan,
 					pairReference.current.provider, pairReference.current.version,
 					pairReference.current.driverDate, pair.rankAudit, pair.binding,
-					&bindingDiagnostic, requiredHardwareId, requiresFirmwareAuthorization) ;
+					&bindingDiagnostic, requiredHardwareId, requiresFirmwareAuthorization,
+					indexCompatible, publishedModelsSection, vendorInbox) ;
 			} else {
 				pair.bindingError = store.createOfficialInfInstallBinding(
 					record.task.scanSessionId, pair.deviceIdentity, *inf.workspace, package,
 					pairReference.current.provider, pairReference.current.version,
 					pairReference.current.driverDate, pair.rankAudit, pair.binding,
-					&bindingDiagnostic, requiredHardwareId, requiresFirmwareAuthorization) ;
+					&bindingDiagnostic, requiredHardwareId, requiresFirmwareAuthorization,
+					indexCompatible, publishedModelsSection, vendorInbox) ;
 			}
 
 			// 一pairの普通拒否は元診断と除外へ保持し、他Provider結果を捨てません
@@ -3088,10 +3970,36 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 			UpdateCandidate candidate = makeBoundInfCandidate(
 				pairReference.candidate, pair.binding, contentOwner.acquisition.acquisitionId,
 				pair.infOrdinal, pair.referenceIndex, record.task.target.terms) ;
+			const auto requestedVersion =
+				// 元参照の版です
+				numericVersion( pairReference.candidate.version) ;
+			// 同版の日付による更新意図を、内容検査に失敗した再導入へ置き換えません
+			if( requestedVersion == numericVersion( pairReference.current.version) &&
+			   classifyPendingReferenceVersion(
+				   pairReference.candidate, std::span{&pairReference.current, 1U},
+				   record.task.scanSessionId) == PendingReferenceVersion::NEWER &&
+			   (candidate.action != DriverAction::UPDATE ||
+				requestedVersion != numericVersion( candidate.version))) {
+				++report.publication.excludedPairCount ;
+				// 個別の元日付不一致を他の取得根拠と分け、最初の診断として残します
+				if( report.publication.firstError == 0U) {
+					report.publication.firstError = ERROR_INVALID_DATA ;
+				}
+
+				continue ;
+			}
+
+			// Windowsが版のゼロ埋めを省いた場合も、同じ数値版なら検査済みの元表記を表示します
+			if( const auto version = numericVersion( candidate.version) ;
+			   version && version == numericVersion( package.driverVersion)) {
+				candidate.version = package.driverVersion ;
+			}
+
 			// 元配布内で不在を確認した付随INFを伴う場合は、現在使用中の基本ドライバーの更新に限ります
 			if( pair.requiredPlan && pair.requiredPlan->defersRootCopyInf_) {
 				// 在庫の初回導入、同バージョン、旧バージョンにこの判断を継承しません
-				if( candidate.action != DriverAction::UPDATE) {
+				if( candidate.action != DriverAction::UPDATE ||
+				   candidate.windowsInboxReplacement == WindowsInboxReplacementState::VERIFIED) {
 					++report.publication.excludedPairCount ;
 					continue ;
 				}
@@ -3523,7 +4431,16 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 		const auto &value = references_[index] ;	// 同取得に照合する一台の元参照
 		// 同じ未変更targetの参照だけをこのreportで更新します
 		if( value.target == record.task.target) {
-			auto applicability = report.applicability ;	// この参照へ表示する適合状態
+			auto	   applicability = report.applicability ;	// この参照へ表示する適合状態
+			// 元候補への対応を取得単位から一件に限定します
+			const bool audioReference =
+				audio.stage != AudioComponentAuditStage::NONE && index == record.referenceIndex ;
+			// 同じCABを選べる別の表示行に、この音声子の適合確認を転用しません
+			if( audio.stage != AudioComponentAuditStage::NONE && !audioReference &&
+			   applicability == CandidateAuditGateState::PASSED) {
+				applicability = CandidateAuditGateState::PENDING ;
+			}
+
 			// 確認済みの委譲は同じ配布の別端末の判定と分けて表示する
 			if( report.applicabilityError == 0U && inboxNullReferences.contains( index) &&
 			   !applicableReferences.contains( index)) {
@@ -3542,7 +4459,8 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 			report.candidates.push_back(
 				{value.candidate.identity,
 				 {CandidateAuditGateState::PASSED, CandidateAuditGateState::PASSED, report.content,
-				  applicability, CandidateInstallReadiness::BLOCKED}}) ;
+				  applicability, CandidateInstallReadiness::BLOCKED,
+				  audioReference ? audio : AudioComponentAuditStatus{}}}) ;
 		}
 	}
 
@@ -3553,7 +4471,7 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 		report.candidatePublicationAttempted = true ;
 	}
 	// 適合観測があっても公開可能なbindingがなければ候補なしを明示します
-	else if( report.applicablePairCount != 0U &&
+	else if( audio.stage == AudioComponentAuditStage::NONE && report.applicablePairCount != 0U &&
 			report.publication.state != OfficialPreparationCandidatePublicationState::FAILURE) {
 		report.publication.state =
 			OfficialPreparationCandidatePublicationState::NO_ELIGIBLE_CANDIDATES ;
@@ -3653,7 +4571,7 @@ NativeError SignedIndexCandidateBindingSession::preflightRequiredInstall(
 
 	std::set<std::wstring> devices ;	// 元選択親の一意性です
 	const bool			   required = std::ranges::any_of( routes_, [&]( const auto &route) {
-		return (route.requiredPlan || route.hardwareScoped || route.scopedQualification ||
+		return (route.requiredPlan || route.publishedModelScoped || route.scopedQualification ||
 				(route.recordIndex < records_.size() &&
 				 records_[route.recordIndex].scopedInspection)) &&
 			   std::ranges::find( identities, route.candidate.identity) != identities.end() ;
@@ -3709,7 +4627,7 @@ NativeError SignedIndexCandidateBindingSession::preflightRequiredInstall(
 		}
 
 		// 通常候補も全選択の所有を観測前に確認します
-		auto error = route->hardwareScoped
+		auto error = route->publishedModelScoped
 						 ? reverifyBoundScopedPair( owner, record, *route, services, false)
 						 : reverifyRecordBinding( owner, record, services, false) ;
 		// 元取得未確認では現在状態を導入権限へ使用しません
@@ -3734,7 +4652,7 @@ NativeError SignedIndexCandidateBindingSession::preflightRequiredInstall(
 					session, route->deviceIdentity, inf, route->requiredPlan, route->binding) ;
 			}
 			// 対象付きの行はここまでに同じINFの内容検査を済ませています
-			else if( !route->hardwareScoped) {
+			else if( !route->publishedModelScoped) {
 				error = route->declarativeQualification ? reverifyCommonDriverInfContent( inf)
 														: reverifyCommonDriverInf( inf) ;
 			}
@@ -4102,7 +5020,7 @@ InstallResult SignedIndexCandidateBindingSession::executeBoundInstall(
 					route.requiredPlan && route.requiredPlan->delayedRegistration_ ;
 				const auto &package = inf.closure.packages.front() ;	// 元署名recordに結合した同じINF
 				// 元署名を直前にも検査する単一INFと、独自クラスの原閉包を渡します
-				if( declarative || (route.hardwareScoped && !route.requiredPlan &&
+				if( declarative || (route.publishedModelScoped && !route.requiredPlan &&
 								   !package.hasExternalDependencies)) {
 					const std::function<NativeError()> authorization = [&]() {
 						return reverifyBoundScopedPair( owner, record, route, services) ;

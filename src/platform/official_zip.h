@@ -2,7 +2,7 @@
 /**
  * @file official_zip.h
  * @brief 公式ZIP package安全展開定義
- * @version 01.02.00
+ * @version 01.03.00
  * @date 2026/09/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -34,6 +34,7 @@
  * Ver.01.01.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.01.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.02.00 Shunji Ogawa  2026/11/22  規約メンバーの原バイトと指定文を共通ZIPで照合
+ * Ver.01.03.00 Shunji Ogawa  2026/11/30  指定EXE一件の有界ストリーム展開を追加
  * </pre>
  *
  * @note 未信頼ZIPのpath traversal、重複名、reparse表現、暗号化、展開量超過を拒否して保護workspaceへ展開します。内容の真正性は呼出側が検証します
@@ -46,6 +47,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -199,5 +201,24 @@ struct OfficialZipNoticeExpectation {
 												  std::span<const std::wstring_view> selectedFiles,
 												  OfficialDownloadWorkspace			&workspace,
 												  std::vector<OfficialZipEntry>		&entries) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief ZIP全体を事前検証し、指定相対名と完全一致する通常EXE一件を保護領域へ展開する
+ * @param[in] archive 呼出し中だけ借用する検証済みZIPの原byte
+ * @param[in] policy ZIP全体と指定外の通常fileに適用する有限上限
+ * @param[in] selectedFile 大文字小文字を保持したASCIIの`\\`区切り相対EXE名
+ * @param[in,out] workspace 初期化済みの保護領域。展開先と途中失敗時の回収を所有する
+ * @param[out] entry 成功時の相対名、展開長、SHA-256。失敗時は空の値
+ * @param[in] cancellation 同期中だけ借用する任意の非blocking取消し照会。空は照会なし
+ * @return 成功0、取消し、形式・上限違反、CRCまたは入出力失敗はHRESULT
+ * @pre selectedFileはentryが所有する文字列へのviewでないこと
+ * @note 指定EXEの個別上限は2 GiB。原ZIPと展開EXEの真正性は呼出し側が別途確認する
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError extractOfficialZipSelectedExecutable(
+	std::span<const std::byte> archive, const OfficialZipExtractionPolicy &policy,
+	std::wstring_view selectedFile, OfficialDownloadWorkspace &workspace, OfficialZipEntry &entry,
+	const std::function<bool()> &cancellation = {}) ;
 
 } // namespace drivercrate

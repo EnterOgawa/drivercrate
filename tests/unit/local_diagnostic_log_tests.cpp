@@ -2,7 +2,7 @@
 /**
  * @file local_diagnostic_log_tests.cpp
  * @brief 匿名診断の保存先/秘密非出力/有界保存/非阻害を実fileで確認します
- * @version 01.04.07
+ * @version 01.06.00
  * @date 2026/11/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -31,6 +31,8 @@
  * Ver.01.04.05 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.04.06 Shunji Ogawa  2026/11/14  両slotの版更新追記と旧版・不正header拒否を確認
  * Ver.01.04.07 Shunji Ogawa  2026/11/21  現在の製品バージョンへの追記と未来バージョンの拒否を確認
+ * Ver.01.05.00 Shunji Ogawa  2026/11/29  機種別索引の通信失敗を通常索引と別に保存することを確認
+ * Ver.01.06.00 Shunji Ogawa  2026/11/29  機種別索引の照合件数と元文字列の非出力を確認
  * </pre>
  * @note 実device/通信/導入/製品UIを使いません。Fixtureを削除せず検査結果として保持します
  * @see docs/adr/0427-local-anonymous-scan-diagnostics.md
@@ -269,7 +271,7 @@ void versionUpgrade( const std::filesystem::path &root)
 
 //------------------------------------------------------------------------------
 /**
- * @brief 元snapshotの秘密非出力と0/不明/関係/計画の区別を確認します
+ * @brief 元snapshotの秘密非出力と、通常・機種別索引の通信および照合件数を確認します
  * @param[in] root 新規自己所有fixture
  */
 //------------------------------------------------------------------------------
@@ -279,7 +281,31 @@ void privacy( const std::filesystem::path &root)
 	const auto		   folder = directory( root / L"privacy") ;	// 専用fixtureです
 	LocalDiagnosticLog log ;									// 同じ製品writerを使います
 	local_diagnostic_detail::Access::start( log, folder.native()) ;
-	recordScanDiagnostics( sample(), 2, false, &log) ;
+	auto event = sample() ;	// 通常の索引成功に専用入口の失敗を添えます
+	event.indexSummary.asusModelZip =
+		AsusModelZipScanObservation{.eligible	   = true,
+									.refreshStatus = IndexRefreshStatus::HTTP_FAILED,
+									.error		   = HRESULT_FROM_WIN32( ERROR_NOT_FOUND),
+									.httpStatus	   = 404U,
+									.sends		   = 1U} ;
+	recordScanDiagnostics( event, 2, false, &log) ;
+	// 機種別索引の各件数を通常索引と異なる値にし、取り違えを検出します
+	event.operationId						  = 8U ;
+	event.scanResult.candidates.front().title = L"PRIVATE_SENTINEL_ASUS_MODEL" ;
+	event.scanResult.candidates.front().sourceLocation =
+		L"https://example.invalid/ASUS_RAW_SENTINEL" ;
+	event.indexSummary.asusModelZip =
+		AsusModelZipScanObservation{.eligible			  = true,
+									.refreshStatus		  = IndexRefreshStatus::REFRESHED,
+									.httpStatus			  = 200U,
+									.sends				  = 2U,
+									.authenticatedRecords = 20U,
+									.scopedRecords		  = 14U,
+									.expiredRecords		  = 1U,
+									.matchedRecords		  = 3U,
+									.nonUniqueRecords	  = 4U,
+									.unconfirmedRecords	  = 5U} ;
+	recordScanDiagnostics( event, 2, false, &log) ;
 	DiagnosticRecord unknown ;	// 不正Provider文字列は固定unknownになります
 	unknown.provider = DiagnosticProvider::fromId( L"PRIVATE_SENTINEL_CREDENTIAL") ;
 	log.append( unknown) ;
@@ -287,10 +313,21 @@ void privacy( const std::filesystem::path &root)
 	log.stop() ;
 	const auto bytes = logs( folder) ;	// 自己所有2fileだけです
 	expect( !bytes.empty() && bytes.find( "PRIVATE_SENTINEL") == std::string::npos) ;
+	expect( bytes.find( "ASUS_RAW_SENTINEL") == std::string::npos) ;
 	expect( bytes.find( "event=index_refresh") != std::string::npos &&
 		   bytes.find( "attemptedGeneration=12") != std::string::npos) ;
 	expect( bytes.find( "persistedGeneration=11") != std::string::npos &&
 		   bytes.find( "httpStatus=200") != std::string::npos) ;
+	expect(
+		bytes.find(
+			"event=index_asus_model_zip provider=signed-index-acquisition operation=7 status=2 error=-2147023728 "
+			"known=1 eligible=1 httpStatus=404 sends=1 total=0 scoped=0 expired=0 matched=0 nonUnique=0 undetermined=0\n") !=
+		std::string::npos) ;
+	expect(
+		bytes.find(
+			"event=index_asus_model_zip provider=signed-index-acquisition operation=8 status=0 error=0 "
+			"known=1 eligible=1 httpStatus=200 sends=2 total=20 scoped=14 expired=1 matched=3 nonUnique=4 undetermined=5\n") !=
+		std::string::npos) ;
 	expect( bytes.find( "matched=2") != std::string::npos &&
 		   bytes.find( "undetermined=7") != std::string::npos) ;
 	expect( bytes.find( "planPresent=1 targets=1 indexTargets=0") != std::string::npos) ;

@@ -2,7 +2,7 @@
 /**
  * @file provider_worker.cpp
  * @brief Provider worker実装
- * @version 01.19.00
+ * @version 01.25.01
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -63,6 +63,13 @@
  * Ver.01.17.00 Shunji Ogawa  2026/11/23  検査専用候補を終端後に残る元計画へ限定
  * Ver.01.18.00 Shunji Ogawa  2026/11/23  検査終了時の取消しを監査と候補発行へ渡す
  * Ver.01.19.00 Shunji Ogawa  2026/11/23  WiXの元規約同意を導入と一回の復元なし続行へ渡す
+ * Ver.01.20.00 Shunji Ogawa  2026/11/29  通常索引と独立したASUS機種別索引の製品入口を設定
+ * Ver.01.21.00 Shunji Ogawa  2026/11/29  機種別の単独明示検査と未選択対象の保持を接続
+ * Ver.01.22.00 Shunji Ogawa  2026/11/29  機種別の指定ZIPを同じ準備要求の実タスクに結合
+ * Ver.01.23.00 Shunji Ogawa  2026/11/29  通常の索引検索から二段規約の専用取得へ接続
+ * Ver.01.24.00 Shunji Ogawa  2026/11/29  通常の索引検索から公式Catalog別配布の固定取得へ接続
+ * Ver.01.25.00 Shunji Ogawa  2026/12/02  通常検索に配置付きSFX専用索引を追加
+ * Ver.01.25.01 Shunji Ogawa  2026/12/02  取得と検査の後は元表示に結んだ未選択対象へ続行
  * </pre>
  *
  * @note COM MTA worker threadと有限command/result queueを実装します。UIへの通知はPostMessageを使用し、COM objectをUI
@@ -72,6 +79,7 @@
 
 #include "platform/provider_worker.h"
 #include "platform/provider_worker_index_internal.h"
+#include "platform/asus_system_identity.h"
 #include "platform/signed_index_acquisition_adapter_internal.h"
 #include "platform/driver_store_inf_transport_internal.h"
 #include "platform/driver_package_signature_internal.h"
@@ -269,8 +277,14 @@ void bindPublishedScanMeasurement( const OperationId operationId, const ScanSess
 				[]( const ProviderScanCancellation &cancel) {
 					return refreshFixedSignedIndex( cancel) ;
 				}}) ; // 従来の索引依存を維持します
-	services->hardwareRefresh = std::move( hardwareRefresh) ;
-	services->platformMachine = provider_worker_index_detail::observeIndexPlatformMachine ;
+	services->hardwareRefresh		 = std::move( hardwareRefresh) ;
+	services->platformMachine		 = provider_worker_index_detail::observeIndexPlatformMachine ;
+	services->asusBoard				 = readLocalAsusBoardSupportPageRequest ;
+	services->refreshAsusModelZip	 = refreshFixedAsusModelZipIndex ;
+	services->refreshLinkedTerms	 = refreshFixedLinkedTermsIndex ;
+	services->refreshCatalogOverflow = refreshFixedCatalogOverflowIndex ;
+	services->refreshCopyInf		 = refreshFixedCopyInfIndex ;
+	services->asusLocalZipInspection = true ;
 	return services ;
 }
 
@@ -1202,10 +1216,13 @@ void ProviderWorker::run() noexcept
 						auto *intentProvider = dynamic_cast<CompositeUpdateProvider *>(
 							// 同scanの私有参照ownerです
 							provider.get()) ;
-						// Install意図を伴う取得は元選択device/recordと完全照合し、任意target追加を拒否します
-						if( !typedCommand.approval.installIntentIdentities.empty() &&
-						   (!intentProvider || !intentProvider->validatePreparationInstallIntent(
-												   typedCommand.approval))) {
+						// 機種別検査の混在と、導入意図を伴う取得への任意対象追加を通信前に拒否します
+						if( !indexSession.acceptsAsusInspectionSelection(
+							   typedCommand.approval, typedCommand.localArchivePath,
+							   indexServices_ && indexServices_->asusLocalZipInspection) ||
+						   (!typedCommand.approval.installIntentIdentities.empty() &&
+							(!intentProvider || !intentProvider->validatePreparationInstallIntent(
+													typedCommand.approval)))) {
 							publishEvent(
 								{.kind				= WorkerEventKind::PREPARATION_COMPLETED,
 								 .operationId		= typedCommand.approval.operationId,
@@ -1239,14 +1256,15 @@ void ProviderWorker::run() noexcept
 						const PreparationCancellation cancellation =
 							[signal = typedCommand.cancellation]() { return signal->load() ; } ;
 						const PreparationAcquireFunction acquire =
-							[this, &provider, &indexSession,
-							 &preparation]( const OfficialPreparationTask &task,
-										   const PreparationCancellation &cancelled) {
+							[this, &provider, &indexSession, &preparation,
+							 &typedCommand]( const OfficialPreparationTask &task,
+											const PreparationCancellation &cancelled) {
 								// 共通索引IDだけを同scan adapterへ送り、他のProvider routingを維持します
 								if( task.target.providerId == SIGNED_INDEX_PROVIDER_ID) {
 									try {
 										return indexSession.acquireForInspection(
-											preparation, task, *indexServices_, cancelled) ;
+											preparation, task, *indexServices_, cancelled,
+											typedCommand.localArchivePath) ;
 									} catch( ...) {
 										// 項目失敗へ吸収される前に能力だけを失効し、確定内容と後続callbackの所有を保持します
 										indexSession.invalidateAcquisition() ;
@@ -1310,9 +1328,9 @@ void ProviderWorker::run() noexcept
 
 						std::optional<OfficialPreparationPlan>
 							remainingPlan ;	// 未選択の原記述だけです
-						// 不正承認/制御異常を新しいplanへ補完しません。取消しは原結果のままです
+						// 正常な承認後に限り、独立した未選択対象を残し各取得元の期限を再照合します
 						if( result.approvalError == OfficialPreparationError::NONE &&
-						   result.controlError == 0U && indexResult.authorityError == 0U &&
+						   result.controlError == 0U &&
 						   nextPreparationPlanId_ != std::numeric_limits<std::uint64_t>::max()) {
 							OfficialPreparationPlan plan{typedCommand.approval.scanSessionId,
 														 nextPreparationPlanId_++,
@@ -1324,6 +1342,11 @@ void ProviderWorker::run() noexcept
 								if( !decision.acquire) {
 									plan.targets.push_back( decision.target) ;
 								}
+							}
+
+							// 表示に結び付かない署名索引の通常取得が他の未選択対象を妨げないようにします
+							if( intentProvider) {
+								intentProvider->pruneUnpublishedIndexPreparationTargets( plan) ;
 							}
 
 							// 同scanの未消費adapter/原期限と既累積予約を再照合します
@@ -1511,13 +1534,16 @@ bool ProviderWorker::allocateScanSessionId( ScanSessionId &scanSessionId) noexce
 /**
  * @brief 表示した全対象の取得可否を有限queueへコピーする。UIの判断を取得許可として信用せず、workerで固定計画へ再照合する
  * @param[in] approval 利用者の判断。承認自体はworker内で再照合する。 全対象のsnapshotと取得判断
+ * @param[in] localArchivePath 機種別の検査一件で選んだローカルZIPです。通常は空で、要求だけが所有します
  * @return 有界な新操作を登録した場合true。0／古い操作IDと停止中は拒否する。 有界な新操作をqueueへコピーした場合true
  */
 //------------------------------------------------------------------------------
-bool ProviderWorker::requestPreparation( const OfficialPreparationApproval &approval)
+bool ProviderWorker::requestPreparation( const OfficialPreparationApproval &approval,
+										std::wstring					   localArchivePath)
 {
 	// Queueへ保持するpacketの対象数を有限にする
-	if( approval.decisions.empty() || approval.decisions.size() > 256U) {
+	if( approval.decisions.empty() || approval.decisions.size() > 256U ||
+	   localArchivePath.size() > 32767U || localArchivePath.find( L'\0') != std::wstring::npos) {
 		return false ;
 	}
 
@@ -1544,7 +1570,8 @@ bool ProviderWorker::requestPreparation( const OfficialPreparationApproval &appr
 		return false ;
 	}
 
-	commands_.push_back( PreparationCommand{approval, std::make_shared<std::atomic_bool>( false)}) ;
+	commands_.push_back( PreparationCommand{approval, std::make_shared<std::atomic_bool>( false),
+										   std::move( localArchivePath)}) ;
 	latestRequestedOperationId_ = approval.operationId ;
 	commandReady_.notify_one() ;
 	return true ;

@@ -2,7 +2,7 @@
 /**
  * @file unsigned_index_candidate.h
  * @brief 共通codecを使う未署名配布候補の検査receiptを定義します
- * @version 01.01.00
+ * @version 01.02.00
  * @date 2026/10/23
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -23,6 +23,7 @@
  * Ver.01.00.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.00.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.01.00 Shunji Ogawa  2026/11/28  公開方式を明示した未署名候補の期限検査を追加
+ * Ver.01.02.00 Shunji Ogawa  2026/11/28  公式Catalog追加行を扱う公開用検査を宣言
  * </pre>
  * @note 鍵照会・署名・通信・high-water変更を行いません
  * @see docs/adr/0396-collector-distribution-pipeline-connection.md
@@ -97,4 +98,19 @@ struct UnsignedIndexCandidateResult {
 [[nodiscard]] UnsignedIndexCandidateResult validateUnsignedIndexCandidate(
 	std::string_view manifest, std::span<const std::byte> gzip,
 	std::optional<std::chrono::sys_seconds> nowUtc, std::uint32_t schemaVersion = 1U) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 自動公開用の原本文と公式Catalog追加欄を、固定配布pinと指定版の期限で検査します
+ * @param[in] manifest 最大64KiBの署名前の原マニフェストです
+ * @param[in] gzip 同原マニフェストに結合した最大32MiBの圧縮byteです
+ * @param[in] nowUtc 発行前には現在UTC、署名の読戻し時には認証済みの原発行UTCです
+ * @param[in] schemaVersion 検査を許可する署名形式です
+ * @return 元診断と、全検査成功時だけ両欄の最長元期限を含む未署名receiptです
+ * @note 収集の完了・公開権限・鍵・署名を検証する前段又は組合せ用途です
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] UnsignedIndexCandidateResult validateUnsignedPublicationCandidate(
+	std::string_view manifest, std::span<const std::byte> gzip,
+	std::optional<std::chrono::sys_seconds> nowUtc, std::uint32_t schemaVersion) noexcept ;
 } // namespace drivercrate

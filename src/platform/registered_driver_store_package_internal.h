@@ -2,7 +2,7 @@
 /**
  * @file registered_driver_store_package_internal.h
  * @brief 現用INFに対応するDriver Store内の元パッケージを固定する
- * @version 01.16.00
+ * @version 01.19.00
  * @date 2026/11/19
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -36,6 +36,9 @@
  * Ver.01.14.00 Shunji Ogawa  2026/11/27  現用親の必要子と署名付き子登録を照合
  * Ver.01.15.00 Shunji Ogawa  2026/11/27  複数INFの閉包から指定INFの登録内容を確認
  * Ver.01.16.00 Shunji Ogawa  2026/11/27  同じStore元INFの保持済みファイル位置を照合
+ * Ver.01.17.00 Shunji Ogawa  2026/12/03  音声子機器の旧署名に全コピーと元作用を結合
+ * Ver.01.18.00 Shunji Ogawa  2026/12/03  音声子の正式な旧基本節を現在ノード照合用に保持
+ * Ver.01.19.00 Shunji Ogawa  2026/12/04  無媒体Store関連付けの登録先照合を宣言
  * </pre>
  * @note 証拠の読取りはworker内で同期実行し、導入許可や共有構成の所有は呼出し側で別に判断する
  */
@@ -123,15 +126,21 @@ struct RegisteredDisplayAuxiliaryPackage {
 /** @brief 現用SoftwareComponentの主IDと実選択を確認した署名元 */
 struct RegisteredSoftwareComponentPackage {
 	/// 公開INFの正逆対応と同一ハッシュを確認したStore INF
-	std::wstring				storeInf ;
+	std::wstring							   storeInf ;
 	/// 現用デバイスがWindowsから得た実DDInstall節
-	std::wstring				installedSection ;
+	std::wstring							   installedSection ;
+	/// 旧署名のModelsが主Hardware IDに指定する正式な基本節です
+	std::wstring							   basicSection ;
 	/// 正規公開INFの全ハッシュと保護
-	ProtectedExecutableSnapshot publishedFile ;
+	ProtectedExecutableSnapshot				   publishedFile ;
 	/// 同じStoreの署名済みINF実体の全ハッシュと保護
-	ProtectedExecutableSnapshot storeFile ;
+	ProtectedExecutableSnapshot				   storeFile ;
 	/// 元INFに結び付いたCATの全ハッシュと保護
-	ProtectedExecutableSnapshot catalogFile ;
+	ProtectedExecutableSnapshot				   catalogFile ;
+	/// 選択作用検査を要求し、旧CATと全媒体を照合した場合だけ保持する旧作用
+	std::optional<SelectedComponentInfEffects> selectedEffects ;
+	/// 旧作用のコピーと同じ順で保持したStore各媒体の元ハッシュ・保護・ファイル識別
+	std::vector<ProtectedExecutableSnapshot>   copiedFiles ;
 } ;
 
 //------------------------------------------------------------------------------
@@ -142,13 +151,15 @@ struct RegisteredSoftwareComponentPackage {
  * @param[in] extension 当該現用の装飾。未指定は空
  * @param[in] hardwareId 現用子から観測した唯一の主Hardware ID
  * @param[out] evidence 全照合に成功した元署名・実節。失敗時は空
+ * @param[in] audioWorkspace 音声作用と媒体を検査する場合の管理者保護領域。従来の読取りはnullptr
  * @return 公開名の正逆、同じバイト、現在Modelsと署名の照合成功で0、その他HRESULT
  * @note 読取専用。候補との共用判定、ソフトウェア実行、導入は行わない
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] NativeError readRegisteredSoftwareComponentPackage(
 	std::wstring_view publishedInf, std::wstring_view basicSection, std::wstring_view extension,
-	std::wstring_view hardwareId, RegisteredSoftwareComponentPackage &evidence) ;
+	std::wstring_view hardwareId, RegisteredSoftwareComponentPackage &evidence,
+	const OfficialDownloadWorkspace *audioWorkspace = nullptr) ;
 
 //------------------------------------------------------------------------------
 /**
@@ -542,13 +553,15 @@ public:
 	 * @param[in] original 署名確認済みの選択元INFとCAT、必要ファイルの元位置
 	 * @param[in] entries 同じ閉包の展開済みファイルの長さとSHA-256
 	 * @param[in] lookup 登録先を照会する完全なAPI表
+	 * @param[in] allowFilelessStoreComponent 同じStore関連付けの専用導入資格を保持する場合だけtrue
 	 * @return すべての原ファイルと配置先が同じ場合0、未知や不一致はHRESULT
 	 * @note 閉包の署名確認と導入権限は呼出し側が確認する
 	 */
 	[[nodiscard]] NativeError pin( const std::wstring			   &registeredInf,
 								  const OfficialInfPackage		   &original,
 								  std::span<const OfficialZipEntry> entries,
-								  const DriverStorePackageLookup   &lookup) ;
+								  const DriverStorePackageLookup   &lookup,
+								  bool allowFilelessStoreComponent = false) ;
 	/**
 	 * @brief 複数INFの閉包から同じ登録パッケージが所有する元ファイルを選んで保持する
 	 * @param[in] registeredInf 登録結果で確認したWindows INF直下のOEM INF

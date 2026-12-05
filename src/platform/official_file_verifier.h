@@ -2,7 +2,7 @@
 /**
  * @file official_file_verifier.h
  * @brief 公式配布file共通検証定義
- * @version 01.20.00
+ * @version 01.22.00
  * @date 2026/09/23
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -52,6 +52,8 @@
  * Ver.01.18.00 Shunji Ogawa  2026/11/23  選択済み登録配布のINF・CAT・SYSを保護付きで読取る
  * Ver.01.19.00 Shunji Ogawa  2026/11/27  登録補助EXEを同パッケージのサブディレクトリまで照合
  * Ver.01.20.00 Shunji Ogawa  2026/11/27  Windowsの共有ドライバーファイル配置を保護付きで読む
+ * Ver.01.21.00 Shunji Ogawa  2026/11/30  展開時に保持した同一handleのSHA-256計算を追加
+ * Ver.01.22.00 Shunji Ogawa  2026/12/03  旧音声子機器が参照するStoreのDLLとEXEを保護付きで読む
  * </pre>
  *
  * @note 公式catalogとpayloadのsize、SHA-256、Authenticode publisherを共通のfail-closed規則で検証します。URLや端末識別情報は保持し
@@ -62,6 +64,8 @@
 #pragma once
 
 #include "core/update_types.h"
+
+#include <Windows.h>
 
 #include <array>
 #include <cstdint>
@@ -219,12 +223,14 @@ using System32ExecutableSnapshot = ProtectedExecutableSnapshot ;
  * @param[in] path 呼出側でWindowsの公開INF又は同じFileRepository配布直下と確認した絶対位置
  * @param[in] store trueはStore側。falseは公開INFだけ
  * @param[out] snapshot 元ファイルと親の保護付き観測。失敗時は空
+ * @param[in] componentBinary trueは選択済み子機器のStoreのDLLまたはEXEに限定する
  * @return 通常の元ファイルの内容と保護を確認して0、位置、形式や読取りの失敗はHRESULT
  * @note 拡張子ごとの上限を適用する。元位置の登録対応と元CATの署名は呼出側で独立に確認する
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] NativeError readProtectedRegisteredPackageSnapshot(
-	std::wstring_view path, bool store, ProtectedExecutableSnapshot &snapshot) ;
+	std::wstring_view path, bool store, ProtectedExecutableSnapshot &snapshot,
+	bool componentBinary = false) ;
 
 //------------------------------------------------------------------------------
 /**
@@ -247,6 +253,20 @@ using System32ExecutableSnapshot = ProtectedExecutableSnapshot ;
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] NativeError computeFileSha256( std::wstring_view path, std::wstring &sha256) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 呼出し側が固定した通常fileの同じhandleから、先頭からEOFまでのSHA-256を計算する
+ * @param[in] file 同期読み取り可能なfile handle。所有権は呼出し側に残る
+ * @param[out] sha256 成功時の64桁小文字SHA-256。失敗時は空
+ * @param[in] cancellation 読取り中に同期で呼ぶ非blockingな取消し照会。空は省略し、例外を送出しない
+ * @return 成功0、取消し、fileまたはCNG処理失敗はHRESULT
+ * @pre 呼出し中は他からの書換え、削除、同じhandleへの並行操作を許可しないこと
+ * @post 読取り位置を先頭へ移して計算する。終了後の読取り位置は保持しない
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError computeOpenedFileSha256( HANDLE file, std::wstring &sha256,
+												  const std::function<bool()> &cancellation) ;
 
 //------------------------------------------------------------------------------
 /**

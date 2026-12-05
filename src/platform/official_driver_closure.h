@@ -2,7 +2,7 @@
 /**
  * @file official_driver_closure.h
  * @brief 公式archiveの選択的driver閉包抽出定義
- * @version 01.13.00
+ * @version 01.14.00
  * @date 2026/09/04
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -42,6 +42,9 @@
  * Ver.01.11.00 Shunji Ogawa  2026/11/24  元ZIPに結んだ混在シリアル媒体を私有閉包へ接続
  * Ver.01.12.00 Shunji Ogawa  2026/11/27  基本Displayの付随INFに元配布で確認した不在を保持
  * Ver.01.13.00 Shunji Ogawa  2026/11/27  付随INFの不在を確認した元媒体の範囲を保持
+ * Ver.01.13.01 Shunji Ogawa  2026/11/29  solid展開回数の説明を実測値に整合
+ * Ver.01.13.02 Shunji Ogawa  2026/11/29  圧縮参照に単一MSZipの方式値を記載
+ * Ver.01.14.00 Shunji Ogawa  2026/12/02  原SFXに固定した補助INFの収集用配置を追加
  * </pre>
  *
  * @note G11-Bで固定した公式ZIP／CABから、選択INF、CATおよびINFが参照するfileだけを保護workspaceへ分離し、任意codeは実行しません
@@ -105,13 +108,38 @@ struct DriverArchiveExtractionCache {
 	 */
 	[[nodiscard]] std::uint64_t mappedPeakBytes() const noexcept ;
 	/**
-	 * @brief 実decodeした一意solid block数を返す
-	 * @return 未使用なら0
+	 * @brief 共有readerで完了したsolid展開の回数を返す
+	 * @return 再展開を含む成功回数。未使用なら0
 	 */
 	[[nodiscard]] std::size_t	decodedBlockCount() const noexcept ;
 } ;
 
 class OfficialDownloadWorkspace ;
+
+/**
+ * @brief 原SFXの一ファイルを基本INFと同じ親へ配置する収集用指定
+ */
+struct OfficialCopyInfSourceMember {
+	/// 原SFXで検査する完全相対名
+	std::wstring originalPath ;
+	/// 基本INFと同じ親で使用する完全相対名
+	std::wstring targetPath ;
+	/// 展開した原ファイルの小文字SHA-256
+	std::wstring sha256 ;
+} ;
+
+/**
+ * @brief 一つの原SFXと基本INFに結び付けたCopyINFの配置
+ * @note 非実行の収集内容検査に使用し、公式性と導入許可を表さない
+ */
+struct OfficialCopyInfPlacement {
+	/// 原SFX全体の小文字SHA-256
+	std::wstring							 archiveSha256 ;
+	/// 原SFX内で選択する基本INFの完全相対名
+	std::wstring							 rootInf ;
+	/// 原と配置先を一対一に固定する24件以下の展開ファイル
+	std::vector<OfficialCopyInfSourceMember> members ;
+} ;
 
 /**
  * @brief 内容検査だけに使う固定済みarchiveのworker内入力である
@@ -130,6 +158,8 @@ struct DriverArchiveInput {
 	std::shared_ptr<const OfficialResourceContentPlan> resourceContent ;
 	/// 取得ownerから引き継ぐ非永続の保護用途です。本人検査は導入へ渡せません
 	OfficialWorkspaceMode workspaceMode{OfficialWorkspaceMode::ADMINISTRATOR} ;
+	/// 収集内容検査に限る原SFXの配置。同じ取得元の明示指定がない場合は空
+	std::shared_ptr<const OfficialCopyInfPlacement> copyInfPlacement ;
 } ;
 
 /** @brief 検査済みの元archiveに含まれる通常fileの借用範囲 */
@@ -309,7 +339,7 @@ struct OfficialCompressedDriverSource {
 	OfficialZipEntry compressedEntry ;
 	/// 同INFが宣言する名へ非実行解凍し、実hash/sizeを確認したentryです
 	OfficialZipEntry expandedEntry ;
-	/// Windows SetupAPIが確認した圧縮形式です。現在はWINLZAの1だけです
+	/// 元headerとWindowsの展開検査で確認したWINLZAまたは単一MSZipの方式値
 	std::uint32_t	 compressionType{} ;
 } ;
 

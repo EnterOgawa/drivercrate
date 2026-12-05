@@ -2,7 +2,7 @@
 /**
  * @file official_driver_package.cpp
  * @brief 公式標準INF driver package検証実装
- * @version 02.18.00
+ * @version 02.30.00
  * @date 2026/09/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -173,6 +173,18 @@
  * Ver.02.16.00 Shunji Ogawa  2026/11/27  必須SoftwareComponentのType 1元宣言と元実行物を読取り照合
  * Ver.02.17.00 Shunji Ogawa  2026/11/27  選択SoftwareComponentの共有コピーを元のWindows解決と署名閉包に結合
  * Ver.02.18.00 Shunji Ogawa  2026/11/27  確認済みDisplayの必須子に独立したソフトウェア版を接続
+ * Ver.02.19.00 Shunji Ogawa  2026/11/29  Catalog互換IDの実選択を現在OSの署名済み元Modelsへ照合
+ * Ver.02.20.00 Shunji Ogawa  2026/11/29  INF作用検査の全行読取り上限と個別フィールド上限を分離
+ * Ver.02.21.00 Shunji Ogawa  2026/11/29  選択Netの元INF内KMDFと関連SYSを照合
+ * Ver.02.22.00 Shunji Ogawa  2026/11/29  同梱依存の種別を収集作用と端末照合で区別
+ * Ver.02.23.00 Shunji Ogawa  2026/11/29  PCI無線の複数コピーとクラシックログの元媒体を照合
+ * Ver.02.24.00 Shunji Ogawa  2026/11/29  PCI無線のETW登録を同じ署名済みSYSの資源へ結合
+ * Ver.02.25.00 Shunji Ogawa  2026/12/03  音声子機器の元INF・共有登録・標準INF参照を照合
+ * Ver.02.26.00 Shunji Ogawa  2026/12/03  音声子機器の元作用を候補と登録済み配布で共用
+ * Ver.02.27.00 Shunji Ogawa  2026/12/03  音声子の元基本節からWindowsの実節を確定
+ * Ver.02.28.00 Shunji Ogawa  2026/12/03  音声子のWindows互換ノードを元Modelsへ照合
+ * Ver.02.29.00 Shunji Ogawa  2026/12/04  無媒体のStore関連付けを収集内容として検査
+ * Ver.02.30.00 Shunji Ogawa  2026/12/04  無媒体Store関連付けの署名済みModels照合を追加
  * </pre>
  *
  * @note SetupAPIをINF構文と現在platformの選択規則の正本とし、外部文字列からpathを直接生成せず、ZIP検証済みentryとの完全一致だけを受理します
@@ -180,6 +192,7 @@
 //------------------------------------------------------------------------------
 
 #include "platform/official_driver_package.h"
+#include "platform/inf_dependency_plan.h"
 #include "platform/official_inf_models_native_internal.h"
 #include "platform/inf_dependency_native_internal.h"
 #include "platform/common_driver_package.h"
@@ -332,9 +345,11 @@ namespace {
 // 定数定義
 //------------------------------------------------------------------------------
 
-constexpr std::size_t MAXIMUM_INF_FIELD_CHARACTERS	   = 4096U ;	// 一INF fieldの文字数上限
-constexpr std::size_t MAXIMUM_MODEL_SECTION_CHARACTERS = 256U ;		// Models section名上限
-constexpr std::size_t MAXIMUM_HARDWARE_ID_CHARACTERS   = 256U ;		// 一PnP IDの文字数上限
+constexpr std::size_t MAXIMUM_INF_FIELD_CHARACTERS = 4096U ;	// 一INF fieldの文字数上限
+constexpr std::size_t MAXIMUM_INF_ACTION_LINE_CHARACTERS =
+	8192U ;														// 作用検査が読む全行の終端込み上限
+constexpr std::size_t MAXIMUM_MODEL_SECTION_CHARACTERS = 256U ;	// Models section名上限
+constexpr std::size_t MAXIMUM_HARDWARE_ID_CHARACTERS   = 256U ;	// 一PnP IDの文字数上限
 
 // Archive内に未参照でも存在を許可しない従来のprogram拡張子群
 constexpr std::array<std::wstring_view, 31> REJECTED_UNREFERENCED_PROGRAM_EXTENSIONS{
@@ -946,8 +961,8 @@ private:
 		// Directive key受信領域
 		new( std::nothrow) wchar_t[MAXIMUM_INF_FIELD_CHARACTERS]) ;
 	const std::unique_ptr<wchar_t[]> lineBuffer(
-		// 展開後line受信領域
-		new( std::nothrow) wchar_t[MAXIMUM_INF_FIELD_CHARACTERS]) ;
+		// 展開後の全行を切り詰めずに受ける領域
+		new( std::nothrow) wchar_t[MAXIMUM_INF_ACTION_LINE_CHARACTERS]) ;
 	// directive検査bufferを確保できなければ検証を開始しない
 	if( !keyBuffer || !lineBuffer) {
 		return static_cast<NativeError>( E_OUTOFMEMORY) ;
@@ -1056,13 +1071,13 @@ private:
 				valueCharacters == 1U && emptyValue[0U] == L'\0' ;
 			// 空metadataと既空依存以外の欠損行・上限超過は従来どおり拒否します
 			if( (lineCharacters <= 1U && !emptyStorageDependencies && !emptyStringsValue) ||
-			   lineCharacters > MAXIMUM_INF_FIELD_CHARACTERS) {
+			   lineCharacters > MAXIMUM_INF_ACTION_LINE_CHARACTERS) {
 				return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
 			}
 
 			// INF行本文を取得できなければ実行経路検査を中止する
 			if( SetupGetLineTextW( &line, nullptr, nullptr, nullptr, lineBuffer.get(),
-								 static_cast<DWORD>( MAXIMUM_INF_FIELD_CHARACTERS),
+								 static_cast<DWORD>( MAXIMUM_INF_ACTION_LINE_CHARACTERS),
 								 nullptr) == FALSE) {
 				return nativeErrorFromWin32( GetLastError()) ;
 			}
@@ -2479,6 +2494,8 @@ struct MaintenanceRawSection {
 	MaintenanceRawSpan name ;
 	/// merge後の非空entry数
 	std::size_t		   count{} ;
+	/// Windowsにより同名の元見出しを統合する節ならtrue
+	bool			   duplicate{} ;
 } ;
 
 /** @brief 同section・ordinalの原keyと全fieldの一意結合 */
@@ -2517,6 +2534,20 @@ struct MaintenanceRegistryDataProof {
 	bool		caller{} ;
 	/// 全target／sourceが成立した元source用途index。最後まで公開位置へ反映しない
 	std::size_t sourceFile{NO_MAINTENANCE_RAW_ROW} ;
+} ;
+
+/**
+ * @brief 選択済みcomponentでDriver Storeを参照する元INF行の照合条件
+ */
+struct ScopedComponentStoreField {
+	/// SetupAPIが返した節の完全名
+	std::wstring section ;
+	/// 節内のSetupAPI行番号。0始まり
+	DWORD		 ordinal{} ;
+	/// 照合する単独ファイル名。空はDIRID 13のディレクトリ自体
+	std::wstring leaf ;
+	/// CopyFiles節の原同名コピーを照合するときtrueです
+	bool		 copy{} ;
 } ;
 
 /**
@@ -2596,10 +2627,10 @@ public:
 	 * @param[out] wifiDependency 元INFで同梱Wi-Fiバスを参照するかを成功時に返します
 	 * @return 全値の照合と逆参照の不存在を確認できた場合trueです
 	 */
-	[[nodiscard]] bool		  proveScopedMediaIsolation( HINF inf, std::span<const std::byte> bytes,
-														std::wstring_view	  leaf,
-														ScopedMediaIsolation &isolation, bool inbox,
-														bool &wifiDependency) ;
+	[[nodiscard]] bool proveScopedMediaIsolation( HINF inf, std::span<const std::byte> bytes,
+												 std::wstring_view	   leaf,
+												 ScopedMediaIsolation &isolation, bool inbox,
+												 bool &wifiDependency) ;
 	/**
 	 * @brief 同じ元サービス節の引用符付きDIRID 13宣言を元コピー名に照合します
 	 * @param[in] bytes 読取専用HINFと同時に保持する元INFです
@@ -2607,9 +2638,27 @@ public:
 	 * @param[in] leaf 元コピーの単独EXE名です
 	 * @return 元節の一意なリテラル宣言が同じEXE名を指定した場合trueです
 	 */
-	[[nodiscard]] bool		  matchesScopedUsbStoreService( std::span<const std::byte> bytes,
-														   std::wstring_view		  service,
-														   std::wstring_view		  leaf) ;
+	[[nodiscard]] bool matchesScopedUsbStoreService( std::span<const std::byte> bytes,
+													std::wstring_view		   service,
+													std::wstring_view		   leaf) ;
+	/**
+	 * @brief 選択済みcomponentのサービスと登録の元DIRID 13参照を照合する
+	 * @param[in] bytes 同じ読取専用HINFに対応する元INFの全バイト
+	 * @param[in] fields 照合する元節、行番号、単独ファイル名の非空集合。同期中だけ借用する
+	 * @return 指定した元節と行が一意で、全値が同じDIRID 13参照の場合だけtrue
+	 * @throws std::bad_alloc 元バイトまたは構文の保持領域を確保できない場合
+	 * @pre この照合用に新規構築した証明器を使用する
+	 */
+	[[nodiscard]] bool matchesScopedComponentStoreFields(
+		std::span<const std::byte> bytes, std::span<const ScopedComponentStoreField> fields) ;
+	/**
+	 * @brief Windowsが同名の元見出しを統合した節を選択NetのKMDF検査から除外する
+	 * @param[in] bytes 固定中の元INFの全バイト
+	 * @param[in] names 同じ実選択から読んだ元節名。任意付随節の不在は許容する
+	 * @return 原構文を読めて指定節に重複見出しや別のsecurity節が存在しない場合true
+	 */
+	[[nodiscard]] bool		  uniqueScopedKmdfSections( std::span<const std::byte>		  bytes,
+													   std::span<const std::wstring_view> names) ;
 	/**
 	 * @brief 同原byteの全潜在節を限定registry-only System形式へ照合します
 	 * @param[in] inf 同snapshot取得後に開いた読取専用HINFです。同期中だけ借用します
@@ -3850,12 +3899,13 @@ private:
 	 * @param[in] allowRegistryContinuation 署名済みNetでAddRegのコンマ後だけを論理行として照合する場合trueです
 	 * @param[in] allowQuotedStoreService 元CABの不在媒体証明で単一ServiceBinaryの引用を読取る場合trueです
 	 * @param[in] classRegistrationProof trueは独自クラス証明側が高位バイトを文字列定義の値に限定します
+	 * @param[in] sectionEnvelopesOnly trueは元節見出しの構造と重複だけを保持し、元値の照合は同じHINFで行う
 	 * @return 最小形式内かつ全共同上限内ならtrue
 	 */
 	[[nodiscard]] bool scan( bool allowFullLineCommentBytes, bool inactiveCoInstallerProof = false,
 							bool allowRegistryContinuation = false,
 							bool allowQuotedStoreService   = false,
-							bool classRegistrationProof	   = false)
+							bool classRegistrationProof = false, bool sectionEnvelopesOnly = false)
 	{
 		width_ = bytes_.size() >= 2U && static_cast<unsigned char>( bytes_[0]) == 0xffU &&
 						 static_cast<unsigned char>( bytes_[1]) == 0xfeU
@@ -4055,9 +4105,17 @@ private:
 				// 最初の原envelopeだけを名前offsetとして保持する
 				if( section == sections_.size()) {
 					sections_.push_back( {span}) ;
+				} else {
+					// 同名節はWindowsの位置にまとめ、元見出しの重複を保持する
+					sections_[section].duplicate = true ;
 				}
 
 				stringsValue = inactiveCoInstallerProof && isStrings( name) ;
+				continue ;
+			}
+
+			// 見出しだけの証明に他の元値の構文を流用せず、元節外の行は引き続き拒否する
+			if( sectionEnvelopesOnly && section != NO_MAINTENANCE_RAW_ROW) {
 				continue ;
 			}
 
@@ -6397,13 +6455,26 @@ NativeError inspectMaintenanceInfStructure(
 
 			// missing Needsが同じ元選択から検査済みWindows INFへ解決することを一度確認する
 			if( requiresInboxProof) {
-				error = (*inboxNeeds)( install.inventory) ;
+				ScopedNetInboxDependency kind{} ;	// 成功して検査した正確なNet同梱作用
+				error = (*inboxNeeds)( install.inventory, kind) ;
 				// 同梱側の署名、作用又は参照不成立を局所棚卸しで補わない
 				if( error != 0U) {
 					return error ;
 				}
 
-				install.wifiBusNeedsVerified = stringsEqual( inspected.className, NET_CLASS.front()) ;
+				const bool net =
+					// 同じ元選択のクラス
+					stringsEqual( inspected.className, NET_CLASS.front()) ;
+				const bool knownNet = kind == ScopedNetInboxDependency::WIFI_BUS ||
+									  // 確認したNet依存の型
+									  kind == ScopedNetInboxDependency::PCI_ASPM ;
+				// Net固有の証拠を他クラスや未知の依存へ流用しない
+				if( net ? !knownNet : kind != ScopedNetInboxDependency::NONE) {
+					return nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;
+				}
+
+				install.wifiBusNeedsVerified	= kind == ScopedNetInboxDependency::WIFI_BUS ;
+				install.netPciAspmNeedsVerified = kind == ScopedNetInboxDependency::PCI_ASPM ;
 			}
 
 			inspected.installs.push_back( std::move( install)) ;
@@ -10164,6 +10235,99 @@ enum class CollectorInboxKind {
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 公式SoftwareComponentの無媒体Store関連付けを収集内容に限り確認します
+ * @param[in] inf 同期借用する読取り専用の元INFです
+ * @return 全Modelsが同じ空サービスとStore参照を持ち、媒体と他の作用がない場合trueです
+ * @note 元INFとCATの署名は呼出し側の閉包検査で確認します。Store取得や導入許可へは進みません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool isFilelessStoreComponentContent( HINF inf)
+{
+	constexpr std::array<std::wstring_view, 2U> COMPONENT{
+		L"SoftwareComponent", L"{5c4c3332-344d-483c-8739-259e934c9cc8}"} ;			// 正式クラスの組
+	const auto commonMedia = SetupGetLineCountW( inf, L"SourceDisksFiles") ;		// 共通の媒体宣言
+	const auto amd64Media  = SetupGetLineCountW( inf, L"SourceDisksFiles.amd64") ;	// AMD64の媒体宣言
+	std::vector<std::wstring> models ;												// 全Manufacturerが指定した元Models
+	std::vector<std::wstring> bases ;												// 全Modelsが指定した基本導入節
+	std::size_t				  rows{} ;												// 元Modelsの共有読取予算
+	// 明示空の媒体表を一つ以上持ち、収録されたすべての用途が同じ基本節を指定する場合に限ります
+	if( validateSetupClassPair( inf, COMPONENT) != 0U || commonMedia > 0L || amd64Media > 0L ||
+	   (commonMedia != 0L && amd64Media != 0L) ||
+	   !collectDeclaredModelBases( inf, false, models, bases, rows) || bases.size() != 1U) {
+		return false ;
+	}
+
+	const auto	&base		  = bases.front() ;								// 全元Modelsが明示する共通の導入節
+	const auto	 services	  = base + L".Services" ;						// 同じ基本節の関連サービス宣言
+	const auto	 software	  = base + L".Software" ;						// 同じ基本節のStore関連付け宣言
+	const auto	 installLines = SetupGetLineCountW( inf, base.c_str()) ;	// 元基本節の全行数
+	std::wstring include ;													// 空か既知の標準音声INFを指す値
+	INFCONTEXT	 row{} ;													// 元の単独サービスとソフトウェア宣言の読取位置
+	// 空の基本節か、Needsを伴わない標準音声INF一件だけを認めます
+	if( installLines != 0L &&
+	   (installLines != 1L || readRequiredServiceField( inf, base, L"Include", include) != 0U ||
+		!stringsEqual( include, L"wdmaudio.inf"))) {
+		return false ;
+	}
+
+	// 機能ドライバーなしの関連サービスと一つのStore宣言を同じ基本節から読みます
+	if( SetupGetLineCountW( inf, services.c_str()) != 1L ||
+	   !SetupFindFirstLineW( inf, services.c_str(), L"AddService", &row) ||
+	   !isAssociatedNullService( row) || SetupGetLineCountW( inf, software.c_str()) != 1L ||
+	   !SetupFindFirstLineW( inf, software.c_str(), L"AddSoftware", &row)) {
+		return false ;
+	}
+
+	std::wstring  settings ;	// 同じStore宣言に結び付いたソフトウェア設定節
+	std::uint32_t type{} ;		// 元のSoftwareType数値
+	// Type 2の二つの既知項目だけを認め、元PFNは既存のWindows検証へ渡します
+	if( readInfField( row, 3U, settings) != 0U || SetupGetLineCountW( inf, settings.c_str()) != 2L ||
+	   readRequiredServiceScalar( inf, settings, L"SoftwareType", type) != 0U || type != 2U ||
+	   validateRequiredSoftwareDeclaration( inf, software, row, true, nullptr, nullptr) != 0U ||
+	   SetupFindFirstLineW( inf, L"Version", L"LayoutFile", &row)) {
+		return false ;
+	}
+
+	// 代替装飾、別の導入作用、または空でない媒体表を同じ結果に含めません
+	for( UINT index = 0U; index < MAXIMUM_INF_SECTIONS; ++index) {
+		std::array<wchar_t, MAXIMUM_MODEL_SECTION_CHARACTERS + 1U> buffer{} ;	// 元節の有限名
+		// 正常な全節終端を確認できた場合に限り検査を完了します
+		if( !SetupEnumInfSectionsW( inf, index, buffer.data(), static_cast<UINT>( buffer.size()),
+								  nullptr)) {
+			return GetLastError() == ERROR_NO_MORE_ITEMS ;
+		}
+
+		const std::wstring_view name{buffer.data()} ;	// 比較中だけ借用する元節名
+		// 媒体と宛先、署名属性の元一覧はすべて空であることを確認します
+		if( stringsEqual( name, L"SourceDisksFiles") ||
+		   stringsEqual( name, L"SourceDisksFiles.amd64") ||
+		   stringsEqual( name, L"DestinationDirs") || stringsEqual( name, L"SignatureAttributes")) {
+			// Windowsから読み取れない表を空として扱いません
+			if( SetupGetLineCountW( inf, buffer.data()) != 0L) {
+				return false ;
+			}
+
+			continue ;
+		}
+
+		constexpr std::array<std::wstring_view, 5U> metadata{
+			L"Version", L"Manufacturer", L"SourceDisksNames", L"SignatureAttributes.DRM",
+			L"SignatureAttributes.PETrust"} ;	// 選択枝やファイルコピーを定義しない節
+		// 検査した元Models、選択節、既知のメタデータ以外があれば媒体なしの判定を保留します
+		if( !isAllowedValue( name, metadata) && !matchesInfSectionFamily( name, L"Strings") &&
+		   !stringsEqual( name, base) && !stringsEqual( name, services) &&
+		   !stringsEqual( name, software) && !stringsEqual( name, settings) &&
+		   std::ranges::none_of( models,
+								[&]( const auto &model) { return stringsEqual( name, model) ; })) {
+			return false ;
+		}
+	}
+
+	return false ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief Modelsの基本導入名が同じModelsを処理節または付随節として参照するか調べる
  * @param[in] modelName 署名と全行証拠を確認した保護対象の節名
  * @param[in] installBase Manufacturerが宣言したModels行の導入基本名
@@ -11150,17 +11314,22 @@ struct WindowsDriverCopy {
  * @param[in] inf 同元の読取専用HINFです
  * @param[in] selected 私有native基本名に結合する元選択です
  * @param[out] inventory 成功時だけ必要関係を保持します。完全棚卸しではありません
+ * @param[in] compareAppended 元INFでModelsを確認済みで、連結後の同じ節だけを比較するときtrueです
  * @return 正式関係読取成功0、元節/参照/有限容量の診断です
  * @note registry本文の未知vendor dataを処理許可へ変換せず、全内容の既知禁止作用検査を別に維持します
  */
 //------------------------------------------------------------------------------
 NativeError readWindowsDriverScopeReferences( HINF inf, const OfficialInfPackage &selected,
-											 OfficialInfInstallInventory &inventory)
+											 OfficialInfInstallInventory &inventory,
+											 bool						  compareAppended = false)
 {
 	OfficialInfInstallInventory made ;	// 全成功まで外へ出さない元関係です
 	const auto					error =
-		selectInstallInventorySection( inf, selected.selectedBasicSection,
-									  made.selectedInstallSection) ;	// Windowsの実装飾選択です
+		 compareAppended
+							 ? resolveActualInstallInventorySection( inf, selected.selectedBasicSection,
+																	made.selectedInstallSection)
+							 : selectInstallInventorySection( inf, selected.selectedBasicSection,
+															 made.selectedInstallSection) ;	// Windowsの実装飾選択です
 	// 任意節や別Modelsへ選択を補完しません
 	if( error != 0 || !stringsEqual( made.selectedInstallSection, selected.selectedInstallSection)) {
 		return error != 0 ? error : nativeErrorFromWin32( ERROR_RETRY) ;
@@ -13916,6 +14085,7 @@ bool checkSystemDriverEventLog( HINF inf, const std::wstring &eventSection,
 	// 一件のAddRegを別ログや追加の登録指示で置換しない
 	if( !validInstallInventorySectionName( eventSection) ||
 	   SetupGetLineCountW( inf, eventSection.c_str()) != 1L ||
+	   SetupGetLineCountW( inf, (eventSection + L".Security").c_str()) >= 0L ||
 	   readRequiredServiceField( inf, eventSection, L"AddReg", registry) != 0 ||
 	   !validInstallInventorySectionName( registry) ||
 	   SetupGetLineCountW( inf, registry.c_str()) != 2L ||
@@ -13932,10 +14102,12 @@ bool checkSystemDriverEventLog( HINF inf, const std::wstring &eventSection,
 		int			 flags{} ;					// SetupAPIが解析した元レジストリ型
 		// 現イベントソースの名前付き値以外への作用を拒否する
 		if( !SetupGetLineByIndexW( inf, registry.c_str(), index, &row) ||
-		   SetupGetFieldCount( &row) != 5U || readInfField( row, 1U, root) != 0 ||
-		   !stringsEqual( root, L"HKR") || readInstallInventoryField( row, 2U, key) != 0 ||
-		   !key.empty() || readInfField( row, 3U, value) != 0 ||
-		   !SetupGetIntField( &row, 4U, &flags) || readInfField( row, 5U, data) != 0) {
+		   SetupGetFieldCount( &row) != 5U ||
+		   readInfField( row, 0U, key) != nativeErrorFromWin32( ERROR_INVALID_PARAMETER) ||
+		   readInfField( row, 1U, root) != 0 || !stringsEqual( root, L"HKR") ||
+		   readInstallInventoryField( row, 2U, key) != 0 || !key.empty() ||
+		   readInfField( row, 3U, value) != 0 || !SetupGetIntField( &row, 4U, &flags) ||
+		   readInfField( row, 5U, data) != 0) {
 			return false ;
 		}
 
@@ -14325,6 +14497,45 @@ bool bindScopedUsbWirelessServices( HINF inf, const MaintenanceInfInstallStructu
 
 //------------------------------------------------------------------------------
 /**
+ * @brief Windowsが同名の元見出しを統合した節を選択NetのKMDF検査から除外する
+ * @param[in] bytes 固定中の元INFの全バイト
+ * @param[in] names 同じ実選択から読んだ元節名。任意付随節の不在は許容する
+ * @return 原構文を読めて指定節に重複見出しや別のsecurity節が存在しない場合true
+ */
+//------------------------------------------------------------------------------
+bool MaintenanceInfByteProof::uniqueScopedKmdfSections( std::span<const std::byte>		  bytes,
+													   std::span<const std::wstring_view> names)
+{
+	// 有限の元構文を読取れなければSetupAPIの統合済み節だけでは判定しない
+	if( bytes.empty() || bytes.size() > MAXIMUM_INACTIVE_CO_INSTALLER_BYTES) {
+		return false ;
+	}
+
+	bytes_.resize( bytes.size()) ;
+	std::ranges::copy( bytes, std::as_writable_bytes( std::span{bytes_}).begin()) ;
+	// 物理見出しだけを照合し、他節の表示文字列を導入指示として分類しない
+	if( !scan( true, true, true, true, false, true)) {
+		return false ;
+	}
+
+	// 同じ選択で読んだ関連節だけを確認し、別選択からの子節共有は許容する
+	for( const auto name : names) {
+		const auto security = std::wstring( name) + L".security" ;	// 追加の権限作用の元節
+		// 元見出し照合中だけ指定名とsecurity名を借用する
+		if( std::ranges::any_of( sections_, [&]( const auto &section) {
+			   const auto original = text( section.name) ;	// 同原見出しの比較値
+			   return (section.duplicate && stringsEqual( original, name)) ||
+					  stringsEqual( original, security) ;
+		   })) {
+			return false ;
+		}
+	}
+
+	return true ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 同じ元サービス節の引用符付きDIRID 13宣言を元コピー名に照合します
  * @param[in] bytes 読取専用HINFと同時に保持する元INFです
  * @param[in] service 元の補助サービス構成節です
@@ -14373,6 +14584,111 @@ bool MaintenanceInfByteProof::matchesScopedUsbStoreService( std::span<const std:
 	}
 
 	return found ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 選択済みcomponentのサービスと登録の元DIRID 13参照を照合する
+ * @param[in] bytes 同じ読取専用HINFに対応する元INFの全バイト
+ * @param[in] fields 照合する元節、行番号、単独ファイル名の非空集合。同期中だけ借用する
+ * @return 指定した元節と行が一意で、全値が同じDIRID 13参照の場合だけtrue
+ * @throws std::bad_alloc 元バイトまたは構文の保持領域を確保できない場合
+ * @pre この照合用に新規構築した証明器を使用する
+ */
+//------------------------------------------------------------------------------
+bool MaintenanceInfByteProof::matchesScopedComponentStoreFields(
+	std::span<const std::byte> bytes, std::span<const ScopedComponentStoreField> fields)
+{
+	// 空の証明や別の元INFを読んだ証明器の再利用を認めない
+	if( bytes.empty() || bytes.size() > MAXIMUM_INACTIVE_CO_INSTALLER_BYTES || fields.empty() ||
+	   !bytes_.empty() || file_ != INVALID_HANDLE_VALUE) {
+		return false ;
+	}
+
+	bytes_.resize( bytes.size()) ;
+	std::ranges::copy( bytes, std::as_writable_bytes( std::span{bytes_}).begin()) ;
+	// ASCIIとBOM付きUTF-16LEを既存の有限構文で読み、元行が足りない場合を除く
+	if( !scan( false, true) || fields.size() > rows_.size()) {
+		return false ;
+	}
+
+	std::vector<bool> checked( rows_.size()) ;	// 同じ元行の再指定を検出する
+	// 全指定を同じ元INFに照合し、別節や別行の参照で補完しない
+	for( const auto &field : fields) {
+		const auto section = std::ranges::find_if( sections_, [&]( const auto &item) {
+			return stringsEqual( text( item.name), field.section) ;
+		}) ; // SetupAPIの節名を借用し、同名の元見出しを探す
+		const auto ordinal = static_cast<std::size_t>( field.ordinal) ;	// 節内の0始まり位置
+		// Windowsが統合した見出しから元行を決めず、範囲外の行も拒否する
+		if( section == sections_.end() || section->duplicate || ordinal >= section->count) {
+			return false ;
+		}
+
+		const auto index = static_cast<std::size_t>( section - sections_.begin()) ;	// 元節の位置
+		const auto row =
+			std::ranges::lower_bound( rows_, std::pair{index, ordinal}, {}, []( const auto &item) {
+				return std::pair{item.section, item.ordinal} ;
+			}) ; // 元の節と行番号で特定する行
+		// 行が欠ける場合を次の行で埋めない
+		if( row == rows_.end() || row->section != index || row->ordinal != ordinal) {
+			return false ;
+		}
+
+		const auto rowIndex = static_cast<std::size_t>( row - rows_.begin()) ;	// 元行配列の位置
+		// 同じ元行の再指定と、引数や別パスに解釈できる元媒体名を拒否する
+		if( checked[rowIndex] ||
+		   (!field.leaf.empty() &&
+			(!inactiveIdentifier( field.leaf) || !isSafeOfficialArchiveMember( field.leaf, L'\\')))) {
+			return false ;
+		}
+
+		checked[rowIndex] = true ;
+		// SetupAPIでは単一fieldのキーなし行もキー相当を返すため、物理行でコピーを確認します
+		if( field.copy) {
+			// 一つのリテラル葉名以外の指示を、同包の通常コピーに読み替えません
+			if( row->key.size != 0U || row->fields != 1U || field.leaf.empty() ||
+			   !stringsEqual( text( fields_[row->firstField]), field.leaf)) {
+				return false ;
+			}
+
+			continue ;
+		}
+
+		// キー付き行は一意なServiceBinaryだけを許可し、ファイル名を必須にする
+		if( row->key.size != 0U) {
+			// 他キー、引数付きサービス、ディレクトリだけの指定を対象にしない
+			if( row->fields != 1U || field.leaf.empty() ||
+			   !stringsEqual( text( row->key), L"ServiceBinary")) {
+				return false ;
+			}
+
+			// 連続する元節の行だけを同期借用する
+			const auto serviceRows = std::span{rows_}.subspan( rowIndex - ordinal, section->count) ;
+			// 元サービス節だけを確認し、別行の同名キーに作用を追加させない
+			if( std::ranges::count_if( serviceRows, [&]( const auto &item) {
+				   return stringsEqual( text( item.key), L"ServiceBinary") ;
+			   }) != 1) {
+				return false ;
+			}
+		}
+		// キーなしの登録では第5フィールドが値であり、追加の値を受理しない
+		else if( row->fields != 5U) {
+			return false ;
+		}
+
+		std::wstring expected{L"%13%"} ;	// 展開前に必要なDIRID 13の表記
+		// ファイルを指定する行では固定の区切りと元の単独名を要求する
+		if( !field.leaf.empty()) {
+			expected.append( L"\\").append( field.leaf) ;
+		}
+
+		// 元の全値を照合し、相対パス、文字列別名、末尾の引数を受理しない
+		if( !stringsEqual( text( fields_[row->firstField + row->fields - 1U]), expected)) {
+			return false ;
+		}
+	}
+
+	return true ;
 }
 
 //------------------------------------------------------------------------------
@@ -15484,13 +15800,458 @@ NativeError verifyScopedUsbWirelessPe( const OfficialDownloadWorkspace	&workspac
 	return error != 0U ? error : inspectScopedUsbWirelessPeImports( files) ;
 }
 
-/** @brief 同じ選択の検査済み元コピー用途です */
+/**
+ * @brief 同じ選択の検査済み元コピー用途です
+ */
 struct ScopedNetworkSource {
 	/// 実バイトと元CATを確認するワークスペース内の元位置です
-	std::wstring relativePath ;
+	std::wstring		relativePath ;
 	/// SYSまたはDLLのため同じ実体にAMD64形式も求める場合trueです
-	bool		 requiresAmd64{} ;
+	bool				requiresAmd64{} ;
+	/// 同じ選択のイベント登録でこの元SYSに確認する発行元。通常媒体では空
+	std::optional<GUID> etwProvider{} ;
 } ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 管理コンソールと拡張子を共有する媒体を無線ログ辞書の原形式へ照合する
+ * @param[in] workspace 同CATの元媒体を保持する保護領域
+ * @param[in] entries 同じ署名閉包の元ファイル一覧
+ * @param[in] source 同じコピー節が指定した元の辞書ファイル位置
+ * @return 元バイトと辞書ヘッダーを確認した場合true
+ * @note ファイルを起動せず、後段でも同じ元ハッシュとサイズを照合する
+ */
+//------------------------------------------------------------------------------
+bool matchesScopedWirelessLogDictionary( const OfficialDownloadWorkspace	 &workspace,
+										std::span<const OfficialZipEntry> entries,
+										std::wstring_view				  source)
+{
+	const auto entry = std::ranges::find_if( entries, [source]( const auto &item) {
+		return stringsEqual( item.relativePath, source) ;
+	}) ; // 元閉包のこの辞書だけを使う
+	// 別媒体や実サイズの分からないファイルに形式を帰属させない
+	if( entry == entries.end() || entry->uncompressedSize == 0U || entry->sha256.size() != 64U) {
+		return false ;
+	}
+
+	const auto		   path = workspace.path( source) ;	// 同じ元ファイルの読み取り位置
+	OfficialMappedFile pinned ;							// ヘッダーを読み終えるまで同じ元ファイルを保持する
+	// コピー前に固定された元バイトと一致してから形式を読む
+	if( pinned.open( path, entry->uncompressedSize) != 0U ||
+	   verifyOfficialFileMetadata( path, {entry->uncompressedSize, entry->sha256}) != 0U) {
+		return false ;
+	}
+
+	constexpr std::string_view VERSION = "VERSION:" ;	// 原ログ辞書の先頭行
+	std::array<char, 128U>	   prefix{} ;				// データの先頭行と最初のメッセージ欄だけを読む
+	const auto				   raw =
+		// 固定領域内
+		pinned.bytes().first( std::min( pinned.bytes().size(), prefix.size())) ;
+	std::ranges::transform( raw, prefix.begin(), []( std::byte value) {
+		return static_cast<char>( std::to_integer<unsigned char>( value)) ;
+	}) ;
+	const std::string_view header( prefix.data(), raw.size()) ;	// 数字と区切りをASCIIで比較する
+	const auto			   lineEnd = header.find( '\n') ;		// 元ファイルに実在する先頭改行
+	// XMLや実行形式、先頭から切れた値はログ辞書として扱わない
+	if( !header.starts_with( VERSION) || lineEnd == header.npos || lineEnd <= VERSION.size()) {
+		return false ;
+	}
+
+	auto version = header.substr( VERSION.size(), lineEnd - VERSION.size()) ;	// 先頭行の数値
+	// 元ファイルはLFとCRLFのどちらでも比較できる
+	if( version.ends_with( '\r')) {
+		version.remove_suffix( 1U) ;
+	}
+
+	const auto number = []( std::string_view value) {
+		return !value.empty() && std::ranges::all_of( value, []( const char digit) {
+			return digit >= '0' && digit <= '9' ;
+		}) ;
+	} ; // ロケールの影響なく元数値だけを確認する
+	const auto firstRecord =
+		// 元の空行の後にある最初のレコード
+		header.find_first_not_of( " \t\r\n", lineEnd + 1U) ;
+	// レコードが見えない短い入力は辞書として受理しない
+	if( firstRecord == header.npos) {
+		return false ;
+	}
+
+	const auto first = header.substr( firstRecord) ;	// 最初のメッセージの有限先頭
+	const auto comma = first.find( ',') ;				// メッセージ番号と形式欄の境界
+	// 元番号や先頭の版を文字列の見かけだけで認定しない
+	if( comma == first.npos || !number( version) || !number( first.substr( 0U, comma))) {
+		return false ;
+	}
+
+	const auto format = first.substr( comma + 1U) ;	// メッセージ形式と本文の先頭
+	const auto end	  = format.find( ",[") ;		// 引数形式から元メッセージ本文に移る境界
+	return end != format.npos && std::ranges::all_of( format.substr( 0U, end), []( const char c) {
+			   return c == 'i' || c == 'I' ;
+		   }) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元の発行元節を同じ関連SYSと既存のログチャネルに照合する
+ * @param[in] inf 同じ署名済みINFの読取り専用ハンドル
+ * @param[in] section 元の発行元節名
+ * @param[in] binary コピー先に結び付いた同じ関連SYSの完全パス
+ * @return 三つの既存チャネルと同じ資源に閉じる場合true
+ */
+//------------------------------------------------------------------------------
+bool matchScopedPciEventPublisher( HINF inf, const std::wstring &section, std::wstring_view binary)
+{
+	std::wstring				providerName ;	// 元の表示名
+	std::wstring				resourceFile ;	// SetupAPIが展開した元の資源ファイル
+	std::wstring				messageFile ;	// SetupAPIが展開した元のメッセージファイル
+	constexpr std::wstring_view CHANNELS[]{L"System", L"Application",
+										   L"TraceClassic"} ;	// 既存のWindowsチャネル
+	// 資源の別指定、新チャネル、追加のログ設定をこの発行元へ持ち込まない
+	if( SetupGetLineCountW( inf, section.c_str()) != 6L ||
+	   readRequiredServiceField( inf, section, L"ProviderName", providerName) != 0U ||
+	   !stringsEqual( providerName, L"WlanLogger") ||
+	   readRequiredServiceField( inf, section, L"ResourceFile", resourceFile) != 0U ||
+	   !stringsEqual( resourceFile, binary) ||
+	   readRequiredServiceField( inf, section, L"MessageFile", messageFile) != 0U ||
+	   !stringsEqual( messageFile, binary)) {
+		return false ;
+	}
+
+	// 同じチャネルの反復で他の元チャネルの欠損を補わない
+	for( const auto channel : CHANNELS) {
+		INFCONTEXT	line{} ;	// 同じ発行元節のチャネル行を同期中だけ借用する
+		std::size_t matches{} ;	// 今回の既存チャネルの出現数
+		// 必須行が欠けた発行元は完全な既存チャネル設定としない
+		if( !SetupFindFirstLineW( inf, section.c_str(), L"ImportChannel", &line)) {
+			return false ;
+		}
+
+		// 同じ元節の後続チャネル行だけをSetupAPIで列挙する
+		do {
+			std::wstring name ;	// 読取り済みの一つの元チャネル名
+			// 複数欄による別パラメーターを既存チャネルと同じ扱いにしない
+			if( SetupGetFieldCount( &line) != 1U || readInfField( line, 1U, name) != 0U) {
+				return false ;
+			}
+
+			// 元の一つずつの登録を数える
+			if( stringsEqual( name, channel)) {
+				++matches ;
+			}
+		} while( SetupFindNextMatchLineW( &line, L"ImportChannel", &line)) ;
+		// 欠損と重複を同じ正常例へまとめない
+		if( matches != 1U) {
+			return false ;
+		}
+	}
+
+	return true ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元AutoLoggerのプロバイダー設定を確認した二つのセッションの作用に限定する
+ * @param[in] inf 同じ元INFの読取り専用ハンドル
+ * @param[in] section 元セッションが発行元に対して参照する設定節
+ * @param[in] system WindowsのSystemログセッションを確認する場合true
+ * @return セッションに対応する全設定値が一意に揃う場合true
+ * @note 元のEnablePropety表記を照合する。Windowsによる当該値の適用結果は推定しない
+ */
+//------------------------------------------------------------------------------
+bool matchScopedPciAutoLoggerValues( HINF inf, const std::wstring &section, bool system)
+{
+	using LoggerValue = std::pair<const wchar_t *, std::uint32_t> ;	// 元の設定名と要求する数値
+	constexpr LoggerValue			   SYSTEM_VALUES[]{{L"Enabled", 0U},
+													   {L"EnableLevel", 0U},
+													   {L"EnablePropety", 1U},
+													   {L"MatchAnyKeyword", 0x5f0U},
+													   {L"MatchAllKeyword", 0U}} ;	// Systemログの元5値
+	constexpr LoggerValue			   IHV_VALUES[]{{L"Enabled", 1U},
+													{L"EnableLevel", 0xffU}} ;	// IHVセッションの元2値
+	const std::span<const LoggerValue> values =
+		system ? std::span<const LoggerValue>{SYSTEM_VALUES}
+			   : std::span<const LoggerValue>{IHV_VALUES} ;	// 同じ元セッションの作用全体
+	return SetupGetLineCountW( inf, section.c_str()) == static_cast<LONG>( values.size()) &&
+		   std::ranges::all_of( values, [&]( const auto &entry) {
+			   std::uint32_t value{} ;	// 既存readerが検証した一つの元数値
+			   return readRequiredServiceScalar( inf, section, entry.first, value) == 0U &&
+					  value == entry.second ;
+		   }) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ選択のETW発行元、元SYSと既存セッションへの全到達行を照合する
+ * @param[in] inf 同じ署名済みINFの読取り専用ハンドル
+ * @param[in] inventory ほかの元作用への兼用を確認する同じ選択の棚卸し
+ * @param[in] binary 同じ元コピーに照合済みの関連SYSの宛先
+ * @param[out] provider ETWの形を検査した元発行元。ETW不在または失敗時は空
+ * @return ETW不在または全行の一致時true。資源の実バイトは後段で検証する
+ */
+//------------------------------------------------------------------------------
+bool bindScopedPciEventProvider( HINF inf, const OfficialInfInstallInventory &inventory,
+								std::wstring_view binary, std::optional<GUID> &provider)
+{
+	provider.reset() ;
+	const auto events	  = inventory.selectedInstallSection + L".Events" ;	// 同じ元選択の付随節
+	const auto eventCount = SetupGetLineCountW( inf, events.c_str()) ;		// 付随節の全行数
+	// ETWを持たない既存の構成は従来通り媒体とクラシックログだけを処理する
+	if( eventCount < 0L) {
+		return std::ranges::none_of( inventory.visitedSections, [&]( const auto &section) {
+			return stringsEqual( section, events) ;
+		}) ;
+	}
+
+	std::array<std::wstring, 5U> sections ;	// 発行元、両セッション、両発行元設定の元節名
+	GUID						 id{} ;		// 発行元宣言から一度だけ読み取る元GUID
+	const auto					 distinct = [&]( const std::wstring &target) {
+		  return validInstallInventorySectionName( target) &&
+				 std::ranges::count_if(
+					 sections, [&]( const auto &section) { return stringsEqual( section, target) ; }) ==
+					 1 &&
+				 std::ranges::none_of( inventory.visitedSections, [&]( const auto &section) {
+					 return stringsEqual( section, target) ;
+				 }) ;
+	} ; // 同じ選択の借用範囲だけを使い、別用途へ兼用する節を拒む
+	const auto readGuid = []( const std::wstring &text, GUID &parsed) {
+		return text.size() == 38U && text.front() == L'{' && text.back() == L'}' &&
+			   CLSIDFromString( text.c_str(), &parsed) == S_OK && !IsEqualGUID( parsed, GUID_NULL) ;
+	} ; // 元の一値を括弧付きの非NULL GUIDとして読む
+	// 新規セッション、他INF、重複した親作用を既知の三行から除外しない
+	if( eventCount != 3L) {
+		return false ;
+	}
+
+	// 同じEvents節の三行を、順序によらず異なる元役割へ照合する
+	for( LONG index = 0L; index < eventCount; ++index) {
+		INFCONTEXT	 line{} ;		// 同じEvents節の元行
+		std::wstring directive ;	// 元の宣言名
+		std::wstring identity ;		// 発行元GUIDまたは既存セッション名
+		std::wstring target ;		// 元の局所参照節名
+		// 一つの識別子と局所参照だけを持つ元行から判定する
+		if( maintenanceLineAt( inf, events, index, line) != 0U || SetupGetFieldCount( &line) != 2U ||
+		   readInfField( line, 0U, directive) != 0U || readInfField( line, 1U, identity) != 0U ||
+		   readInfField( line, 2U, target) != 0U) {
+			return false ;
+		}
+
+		std::size_t slot{} ;	// 発行元を0、既存セッションを1と2へ分ける
+		// 発行元を最初の役割に結び、非NULLのGUIDを必須にする
+		if( stringsEqual( directive, L"AddEventProvider")) {
+			// 元GUIDの欠損を既存の発行元で補わない
+			if( !readGuid( identity, id)) {
+				return false ;
+			}
+		} else {
+			// 既存セッションの名前に一致するUpdateAutoLoggerだけを受理する
+			if( !stringsEqual( directive, L"UpdateAutoLogger")) {
+				return false ;
+			}
+
+			// Systemログを機器診断用セッションの設定として処理しない
+			if( stringsEqual( identity, L"EventLog-System")) {
+				slot = 1U ;
+			}
+			// IHVの既存セッションはSystemログとは異なる設定節に結ぶ
+			else if( stringsEqual( identity, L"WiFiDriverIHVSession")) {
+				slot = 2U ;
+			} else {
+				return false ;
+			}
+		}
+
+		// 同じ元役割を二度指定した構成を既存の三役割としない
+		if( !sections[slot].empty()) {
+			return false ;
+		}
+
+		sections[slot] = std::move( target) ;
+		// 別役割との同名や、他の起点の処理節への流用を拒む
+		if( !distinct( sections[slot])) {
+			return false ;
+		}
+	}
+
+	// 発行元自体の資源とチャネルの照合後だけセッションへの結合を確認する
+	if( !matchScopedPciEventPublisher( inf, sections.front(), binary)) {
+		return false ;
+	}
+
+	// 同じ発行元を既存の両セッションに結合し、各設定の一意性を確認する
+	for( std::size_t slot = 1U; slot <= 2U; ++slot) {
+		INFCONTEXT	 line{} ;							// 同じセッションの唯一の元宣言
+		std::wstring identity ;							// セッションが要求する発行元GUIDの元文字列
+		GUID		 sessionProvider{} ;				// 同じ元行から読み取った発行元
+		auto		&target	 = sections[slot + 2U] ;	// 同じセッションに属する発行元設定節
+		const auto	&session = sections[slot] ;			// 元の既存セッション更新節名
+		// 別発行元、追加セッション作用や発行元設定の流用を認めない
+		if( SetupGetLineCountW( inf, session.c_str()) != 1L ||
+		   !SetupFindFirstLineW( inf, session.c_str(), L"AddAutoLoggerProvider", &line) ||
+		   SetupGetFieldCount( &line) != 2U || readInfField( line, 1U, identity) != 0U ||
+		   !readGuid( identity, sessionProvider) || !IsEqualGUID( sessionProvider, id) ||
+		   readInfField( line, 2U, target) != 0U || !distinct( target) ||
+		   !matchScopedPciAutoLoggerValues( inf, target, slot == 1U)) {
+			return false ;
+		}
+	}
+
+	provider = id ;
+	return true ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief PCI ASPMと同じ元選択の複数コピー、関連サービス、イベントログを照合する
+ * @param[in] inf 同じ元INFを固定した読取り専用ハンドル
+ * @param[in] workspace 同じ元署名と媒体の保護領域
+ * @param[in] entries 元ハッシュを確認した閉包の実一覧
+ * @param[in] package 同じ元INFとCATの閉包情報
+ * @param[in] install PCI ASPMと同じ元選択の作用棚卸し
+ * @param[in] systemDirectory 現Windowsの正規システムディレクトリ
+ * @param[out] sources 媒体の元位置と形式。成功時だけ返す
+ * @return 元コピーとイベント資源の照合成功は0、その他はHRESULT
+ * @note 収集用の部分証拠。ETWの元資源とレジストリの他用途は後段の検査に残す
+ */
+//------------------------------------------------------------------------------
+NativeError bindScopedNetPciMedia( HINF inf, const OfficialDownloadWorkspace &workspace,
+								  std::span<const OfficialZipEntry>		entries,
+								  const OfficialInfPackage			   &package,
+								  const MaintenanceInfInstallStructure &install,
+								  const std::wstring				   &systemDirectory,
+								  std::vector<ScopedNetworkSource>	   &sources)
+{
+	const auto &inventory	= install.inventory ;							// 同じ元選択の作用だけを借用する
+	const auto	unsupported = nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;	// 分類できない元作用
+	// コピーの削除・名前変更や端末側にこの収集用の媒体検査を拡張しない
+	if( !install.netPciAspmNeedsVerified || install.wifiBusNeedsVerified ||
+	   workspace.protectionMode() != OfficialWorkspaceMode::CURRENT_USER_INSPECTION ||
+	   install.services.size() != 1U ||
+	   std::ranges::any_of( inventory.effects, []( const auto &effect) {
+		   return stringsEqual( effect.directive, L"DelFiles") ||
+				  stringsEqual( effect.directive, L"RenFiles") ;
+	   })) {
+		return unsupported ;
+	}
+
+	std::vector<WindowsDriverCopy>	   copies ;		// 元媒体と同名のWindows宛先
+	std::vector<MaintenanceInfFileUse> covered ;	// 棚卸しと照合したCopyFilesと各元行
+	// 同じ根の既存のコピー検査を元グループごとに上限内で使う
+	for( const auto &reference : inventory.references) {
+		// ほかの作用の参照は元順のまま後段に残す
+		if( !stringsEqual( reference.directive, L"CopyFiles")) {
+			continue ;
+		}
+
+		const auto count = SetupGetLineCountW( inf, reference.target.c_str()) ;	// 原グループの全行
+		// 付随節の別作用、空グループ、有限行数超過を同じ選択のコピーとして補完しない
+		if( !stringsEqual( reference.section, inventory.selectedInstallSection) || count <= 0L ||
+		   static_cast<std::size_t>( count) > MAXIMUM_INSTALL_INVENTORY_LINES - copies.size()) {
+			return unsupported ;
+		}
+
+		const ScopedNetworkCopyListRule rule{count, 12U, COPYFLG_NOSKIP, true,
+											 true} ;	// 同名で元の明示先だけ
+		const auto error = bindScopedNetworkCopyList( inf, workspace, entries, package, reference,
+													 rule, copies, covered) ;	// 元閉包との照合結果
+		// 一つのグループの不足を別グループの成功で覆わない
+		if( error != 0U) {
+			return error ;
+		}
+	}
+
+	const auto isCopyUse = []( const auto &use) {
+		return stringsEqual( use.directive, L"CopyFiles") ||
+			   stringsEqual( use.directive, L"CopyFileSource") ;
+	} ; // 同じ元選択のコピー用途だけを比べる
+	// すべてのコピー用途が同じ起点の元参照に結び付く場合だけ先へ進む
+	if( copies.empty() ||
+	   std::ranges::count_if( install.fileUses, isCopyUse) !=
+		   static_cast<std::ptrdiff_t>( covered.size()) ||
+	   !std::ranges::all_of( covered, [&]( const auto &use) {
+		   return std::ranges::count_if( install.fileUses, [&]( const auto &record) {
+					  return stringsEqual( use.section, record.section) &&
+							 stringsEqual( use.directive, record.directive) &&
+							 stringsEqual( use.target, record.target) ;
+				  }) == 1 ;
+	   })) {
+		return unsupported ;
+	}
+
+	const auto	 &service  = install.services.front() ;							// 同じ選択の唯一の関連サービス
+	const auto	  services = inventory.selectedInstallSection + L".Services" ;	// サービスの元所有節
+	const auto	  driver   = std::ranges::find_if( copies, []( const auto &copy) {
+		 return lowerExtension( copy.target) == L".sys" ;
+	 }) ;					 // 元サービスと照合するドライバーの全配置先
+	std::wstring  binary ;			// SetupAPIが展開したサービスの完全パス
+	std::wstring  eventRegistry ;	// 元イベント節から唯一到達する登録節
+	std::uint32_t type{} ;			// 元サービスのカーネル種別
+	std::uint32_t start{} ;			// 元サービスの要求時起動
+	constexpr std::wstring_view EVENT_DLL =
+		L"%SystemRoot%\\System32\\netevent.dll" ;	// 同Windowsの標準資源
+	// 同じ一つのSYSの関連サービスとイベントログだけを同じ選択の証拠にする
+	if( driver == copies.end() || !stringsEqual( service.section, services) ||
+	   service.fieldCount != 4U ||
+	   service.flags != static_cast<std::uint32_t>( SPSVCINST_ASSOCSERVICE) ||
+	   service.serviceName.empty() || service.eventLogSection.empty() ||
+	   service.parser.state != MaintenanceInspectionState::PASSED ||
+	   SetupGetLineCountW( inf, services.c_str()) != 1L ||
+	   readRequiredServiceScalar( inf, service.serviceInstallSection, L"ServiceType", type) != 0U ||
+	   type != SERVICE_KERNEL_DRIVER ||
+	   readRequiredServiceScalar( inf, service.serviceInstallSection, L"StartType", start) != 0U ||
+	   start != SERVICE_DEMAND_START ||
+	   readRequiredServiceField( inf, service.serviceInstallSection, L"ServiceBinary", binary) !=
+		   0U ||
+	   !boundWindowsServiceBinary( binary, std::span{&*driver, 1U}, true) ||
+	   !checkSystemDriverEventLog( inf, service.eventLogSection, EVENT_DLL, &eventRegistry) ||
+	   std::ranges::count_if( inventory.references, [&]( const auto &reference) {
+		   return reference.kind == OfficialInfInstallReferenceKind::LOCAL_SECTION &&
+				  (stringsEqual( reference.target, service.eventLogSection) ||
+				   stringsEqual( reference.target, eventRegistry)) ;
+	   }) != 2) {
+		return unsupported ;
+	}
+
+	std::optional<GUID> provider ;	// 同じ関連SYSの資源に照合する発行元
+	// 元のETW宣言がある場合は、別資源や別セッションの作用を受理しない
+	if( !bindScopedPciEventProvider( inf, inventory, driver->target, provider)) {
+		return unsupported ;
+	}
+
+	std::vector<ScopedNetworkSource> verified{
+		{driver->source, true, provider}} ;					// 元カーネルSYSとETWの元発行元
+	const auto drivers = systemDirectory + L"\\drivers\\" ;	// DIRID 12直下の正規の配置先
+	// 元の全宛先を確認し、既知の補助データ以外の実行物を追加しない
+	for( const auto &copy : copies) {
+		const auto leaf =
+			// 元名
+			std::wstring_view( copy.source).substr( copy.source.find_last_of( L'\\') + 1U) ;
+		// 同名でも別の場所や別DIRIDへ配置するコピーは対象外とする
+		if( copy.dirid != 12 || !stringsEqual( copy.target, drivers + std::wstring( leaf))) {
+			return unsupported ;
+		}
+
+		// 先に関連サービスへ結んだ唯一のSYSは補助データに数えない
+		if( &copy == &*driver) {
+			continue ;
+		}
+
+		constexpr std::array<std::wstring_view, 11U> DATA{
+			L".mbn", L".elf", L".bin", L".cfg", L".e02", L".e04",
+			L".e06", L".e08", L".e0e", L".e12", L".e1e"} ;	// 元の非実行コピーで確認した無線補助媒体の形式
+		const auto extension = lowerExtension( leaf) ;		// 元ファイル名の媒体種別
+		// コンソールや追加SYSなどを補助媒体として扱わない
+		if( std::ranges::find( DATA, extension) == DATA.end() &&
+		   !(extension == L".msc" &&
+			 matchesScopedWirelessLogDictionary( workspace, entries, copy.source))) {
+			return unsupported ;
+		}
+
+		verified.push_back( {copy.source, false}) ;
+	}
+
+	sources = std::move( verified) ;
+	return 0U ;
+}
 
 //------------------------------------------------------------------------------
 /**
@@ -15517,6 +16278,12 @@ NativeError bindScopedNetworkEventSources( HINF inf, const OfficialDownloadWorks
 {
 	complete = false ;
 	sources.clear() ;
+	// PCI ASPMを照合した物理無線は、媒体とクラシックログを仮想バスの形式と区別する
+	if( install.netPciAspmNeedsVerified) {
+		return bindScopedNetPciMedia( inf, workspace, entries, package, install, systemDirectory,
+									 sources) ;
+	}
+
 	const auto &inventory	= install.inventory ;							// 同一元起点の作用・用途を保持する
 	const auto	unsupported = nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;	// 未確認構成の元診断
 	const bool	scopedUsb =
@@ -15993,6 +16760,65 @@ NativeError verifyOfficialStorageInfModelSelection( const OfficialDownloadWorksp
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 公式CatalogのWindows実選択を元INFの現在OS用Modelsの一行へ照合します
+ * @param[in] workspace 元配布物を持つ管理者保護領域です
+ * @param[in] package 同領域で内容検査した基本INFです
+ * @param[in] modelsSection 元署名レコードのModels節です
+ * @param[in] basicSection Windowsが返した未修飾DDInstallです
+ * @param[in] nodeIds Windowsが返した主IDと原順の全互換IDです。同期読取り中だけ借用します
+ * @return 元の一行と一意に一致すれば0、観測失敗や不一致はHRESULTです
+ * @pre 呼出し側で同じ保護領域の元バイトとCAT署名を確認します
+ * @note 読取りに限ります。順位や導入の許可は発行しません
+ */
+//------------------------------------------------------------------------------
+NativeError verifyOfficialCatalogInfModelSelection( const OfficialDownloadWorkspace &workspace,
+												   const OfficialInfPackage		   &package,
+												   const std::wstring_view			modelsSection,
+												   const std::wstring_view			basicSection,
+												   const std::span<const std::wstring> nodeIds)
+{
+	// 検査済みの通常基本INFと元行の実選択だけを再読します
+	if( workspace.protectionMode() != OfficialWorkspaceMode::ADMINISTRATOR ||
+	   package.inspectionPurpose != OfficialInfInspectionPurpose::STANDARD_DRIVER ||
+	   package.role != DriverPlanRole::BASE_DRIVER || package.requiredNullCompanion ||
+	   package.requiredRegistryOnlyCompanion || !validInstallInventorySectionName( modelsSection) ||
+	   !validInstallInventorySectionName( basicSection) || nodeIds.empty() || nodeIds.size() > 63U ||
+	   !std::ranges::all_of( nodeIds, validNativeModelsId)) {
+		return E_INVALIDARG ;
+	}
+
+	try {
+		const auto path = workspace.path( package.infRelativePath) ;	// 検査済みの同じ保護INFです
+		// 保護領域で解決できないファイルをWindowsの探索に委ねません
+		if( path.empty()) {
+			return E_INVALIDARG ;
+		}
+
+		OfficialMappedFile pin ;											// 同じファイルと各親の置換を解析完了まで防ぎます
+		const auto		   error = pin.open( path, 4U * 1024U * 1024U) ;	// 通常INFの元読取り診断です
+		// 固定できない元INFを現在OSの照合へ渡しません
+		if( error != 0U) {
+			return error ;
+		}
+
+		const UniqueInf inf( SetupOpenInfFileW( path.c_str(), nullptr,
+											  INF_STYLE_WIN4 | INF_STYLE_CACHE_DISABLE,
+											  nullptr)) ;	// 同じ元INFの読取りhandleです
+		// 署名済みModelsに結べない元SetupAPI失敗を保持します
+		if( inf.get() == INVALID_HANDLE_VALUE) {
+			const auto openError = GetLastError() ;	// SetupAPIから直後に得た元診断です
+			return nativeErrorFromWin32( openError ? openError : ERROR_INVALID_DATA) ;
+		}
+
+		return verifyCurrentInfModelsRow( inf.get(), package, std::wstring{modelsSection},
+										 basicSection, nodeIds) ;
+	} catch( const std::bad_alloc &) {
+		return E_OUTOFMEMORY ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 元INFの現在OS用Modelsと互換nodeの基本節・全IDを照合し、必要時は初回クラス登録を読む
  * @param[in] workspace 検査済みの元ファイルを所有する保護領域
  * @param[in] package 端末の独自クラス内容検査で得た元閉包のmetadata
@@ -16302,6 +17128,7 @@ NativeError readRegisteredDisplayAuxiliaryDeclaration(
  * @param[in] hardwareId 同じpresent子から正式に観測した唯一のSWC Hardware ID
  * @param[in] basicSection 現用デバイスのDriverInfSection。記録によっては装飾込み
  * @param[in] installedSection 現用デバイスが保持する装飾込みの実節
+ * @param[out] canonicalBasic 指定時は元Modelsの基本節を返す。入力の文字列と共有しない。失敗時は空
  * @return 署名元候補の正式クラス、現在OSの主Modelsと現用実節が一致して0、その他はHRESULT
  * @note 互換IDだけで結び付けない。INFの元署名と現在属性の前後一致は呼出側で確認する
  */
@@ -16309,8 +17136,14 @@ NativeError readRegisteredDisplayAuxiliaryDeclaration(
 NativeError verifyRegisteredSoftwareComponentModel( const std::wstring	  &storeInf,
 												   const std::wstring_view hardwareId,
 												   const std::wstring_view basicSection,
-												   const std::wstring_view installedSection)
+												   const std::wstring_view installedSection,
+												   std::wstring			  *canonicalBasic)
 {
+	// 失敗した照合で前回の実選択を保持しません
+	if( canonicalBasic) {
+		canonicalBasic->clear() ;
+	}
+
 	// 公式SWCの同じ元IDと現在節だけを照合し、相対位置で別INFを開かない
 	if( storeInf.size() < 8U || storeInf[1U] != L':' || storeInf[2U] != L'\\' ||
 	   storeInf.find( L'\0') != storeInf.npos || lowerExtension( storeInf) != L".inf" ||
@@ -16361,6 +17194,11 @@ NativeError verifyRegisteredSoftwareComponentModel( const std::wstring	  &storeI
 			return error != 0U ? error : nativeErrorFromWin32( ERROR_RETRY) ;
 		}
 
+		// 同じ元Modelsで確定した基本節だけを追加の作用読取りへ渡します
+		if( canonicalBasic) {
+			*canonicalBasic = std::move( selectedBasic) ;
+		}
+
 		return 0U ;
 	} catch( const std::bad_alloc &) {
 		return E_OUTOFMEMORY ;
@@ -16380,10 +17218,10 @@ namespace {
  * @return 元ファイルの固定と全バイト照合が成功すれば0、その他はHRESULT
  */
 //------------------------------------------------------------------------------
-NativeError pinType1RegistrationMember( const OfficialDownloadWorkspace	&workspace,
-									   std::span<const OfficialZipEntry> entries,
-									   std::wstring_view relativePath, std::uint64_t maximumBytes,
-									   OfficialMappedFile &pinned, const OfficialZipEntry *&member)
+NativeError pinClosedInfPackageMember( const OfficialDownloadWorkspace  &workspace,
+									  std::span<const OfficialZipEntry> entries,
+									  std::wstring_view relativePath, std::uint64_t maximumBytes,
+									  OfficialMappedFile &pinned, const OfficialZipEntry *&member)
 {
 	member				= nullptr ;
 	const auto path		= workspace.path( relativePath) ;	// 保護領域で解決した元ファイル位置
@@ -16544,8 +17382,8 @@ NativeError readSelectedOfficialType1Registration( const OfficialDownloadWorkspa
 		OfficialMappedFile		pinnedInf ;		// 元INFを読み終わるまで変更や置換を防ぐ
 		const OfficialZipEntry *infMember{} ;	// 元INFの閉包メンバー
 		auto					error =
-			pinType1RegistrationMember( workspace, entries, selected.infRelativePath,
-									   MAXIMUM_INF_BYTES, pinnedInf, infMember) ;	// 元INFの固定診断
+			pinClosedInfPackageMember( workspace, entries, selected.infRelativePath,
+									  MAXIMUM_INF_BYTES, pinnedInf, infMember) ;	// 元INFの固定診断
 		// 元INFの完全バイトが閉包と一致してからSetupAPIで開く
 		if( error != 0U) {
 			return error ;
@@ -16618,8 +17456,8 @@ NativeError readSelectedOfficialType1Registration( const OfficialDownloadWorkspa
 
 		OfficialMappedFile		pinnedBinary ;		// 元EXEの全バイトを固定したまま照合する
 		const OfficialZipEntry *binaryMember{} ;	// 同元CAT閉包の元EXEメンバー
-		error = pinType1RegistrationMember( workspace, entries, made.binarySource, MAXIMUM_EXE_BYTES,
-										   pinnedBinary, binaryMember) ;
+		error = pinClosedInfPackageMember( workspace, entries, made.binarySource, MAXIMUM_EXE_BYTES,
+										  pinnedBinary, binaryMember) ;
 		// 元EXEのサイズ又はSHA-256に差があれば部分証拠を残さない
 		if( error != 0U) {
 			return error ;
@@ -16656,8 +17494,8 @@ NativeError readSelectedOfficialType1Registration( const OfficialDownloadWorkspa
 			OfficialMappedFile		pinnedShared ;		// 照合中だけ保持する同じ元ファイル
 			const OfficialZipEntry *sharedMember{} ;	// 同じ閉包にある一意な元メンバー
 			error =
-				pinType1RegistrationMember( workspace, entries, copy.source,
-										   MAXIMUM_SHARED_FILE_BYTES, pinnedShared, sharedMember) ;
+				pinClosedInfPackageMember( workspace, entries, copy.source,
+										  MAXIMUM_SHARED_FILE_BYTES, pinnedShared, sharedMember) ;
 			// 別元ファイルや部分読取りを共有配置の証拠に混ぜない
 			if( error != 0U) {
 				return error ;
@@ -19025,6 +19863,73 @@ NativeError verifyOfficialInfScopedModelSelection( const OfficialDownloadWorkspa
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 音声子のWindows互換ノードを同じ元Modelsの一意な行へ照合します
+ * @param[in] workspace 元署名のINFを保持する保護領域です
+ * @param[in] package 同じ音声子の検査済み元INF情報です
+ * @param[in] infSha256 元索引と照合したINFの小文字SHA-256です
+ * @param[in] modelsSection 元署名行が指定した現OSのModels節です
+ * @param[in] basicSection Windows互換ノードが選んだ同じ基本導入節です
+ * @param[in] nodeIds ノードの主Hardware IDと元順の全Compatible IDです
+ * @return 元INFの全バイトと一意な型付き行が一致した場合0、その他はHRESULTです
+ * @pre 呼出し側でノードの先頭が元公式対象と現存子の同じ主Hardware IDであることを確認します
+ * @note 元INFを固定して同じOS向け全節を読み、端末適合や導入資格は発行しません
+ */
+//------------------------------------------------------------------------------
+NativeError verifyOfficialAudioComponentModelSelection( const OfficialDownloadWorkspace &workspace,
+													   const OfficialInfPackage		   &package,
+													   const std::wstring_view			infSha256,
+													   const std::wstring_view modelsSection,
+													   const std::wstring_view basicSection,
+													   const std::span<const std::wstring> nodeIds)
+{
+	// 音声子の元署名と一意なノードの元基本節に対応する読取りだけを扱います
+	if( package.role != DriverPlanRole::DRIVER_COMPONENT ||
+	   !((package.inspectionPurpose == OfficialInfInspectionPurpose::STANDARD_DRIVER &&
+		  package.unresolvedIncludeNeeds) ||
+		 (package.inspectionPurpose == OfficialInfInspectionPurpose::COLLECTOR_CONTENT &&
+		  package.filelessStoreAssociation && package.sourceFiles.empty())) ||
+	   workspace.protectionMode() != OfficialWorkspaceMode::ADMINISTRATOR ||
+	   !validInstallInventorySectionName( modelsSection) ||
+	   !validInstallInventorySectionName( basicSection) || nodeIds.empty() ||
+	   nodeIds.size() >= MAXIMUM_INSTALL_INVENTORY_FIELDS ||
+	   !std::ranges::all_of( nodeIds, validNativeModelsId)) {
+		return E_INVALIDARG ;
+	}
+
+	try {
+		OfficialMappedFile pinned ;										// 元INFを書換えから固定した間だけ元Modelsを読みます
+		const auto path	 = workspace.path( package.infRelativePath) ;	// 同じ保護領域の元INFです
+		auto	   error = pinned.open( path, 4U * 1024U * 1024U) ;		// 固定した元ファイルの診断です
+		// 元ファイルを保持できない状態ではWindowsの節を読みません
+		if( error != 0U) {
+			return error ;
+		}
+
+		const OfficialFileMetadataPolicy expected{pinned.bytes().size(),
+												  infSha256} ;	// 署名行の元バイトです
+		error = verifyOfficialFileMetadata( path, expected) ;
+		// 元索引のハッシュと一致するバイトだけをWindowsへ渡します
+		if( error != 0U) {
+			return error ;
+		}
+
+		// キャッシュを借りず、保護している元INFだけを開きます
+		const UniqueInf inf{SetupOpenInfFileW( path.c_str(), nullptr,
+											  INF_STYLE_WIN4 | INF_STYLE_CACHE_DISABLE, nullptr)} ;
+		// 元INFの実節を開けない場合は別のINFを選びません
+		if( inf.get() == INVALID_HANDLE_VALUE) {
+			return nativeErrorFromWin32( GetLastError()) ;
+		}
+
+		return verifyCurrentInfModelsRow( inf.get(), package, std::wstring{modelsSection},
+										 basicSection, nodeIds) ;
+	} catch( const std::bad_alloc &) {
+		return E_OUTOFMEMORY ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 元INFを固定して公式Modelsの同じ行とWindows導入節の関係を読み取ります
  * @param[in] workspace 元INFと全参照を保持する管理者保護領域です
  * @param[in] entries 元署名を確認した閉包の全ファイルと全潜在importです
@@ -19839,18 +20744,37 @@ bool official_inf_models_native_detail::Access::inspectInactiveRegistration( std
 
 //------------------------------------------------------------------------------
 /**
- * @brief 架空INFで既存の棚卸しと新しいコピー構成だけを照合します
+ * @brief 元媒体を閉包のハッシュと用途別のファイル形式へ照合する
+ * @param[in] workspace 同じ元CATを検査した閉包を保持する領域
+ * @param[in] entries 実バイトから得た元ファイルの一覧
+ * @param[in] source 一実選択でコピーを結んだ元ファイルの相対位置
+ * @param[out] member 成功時だけ一覧内の元媒体を借用する
+ * @param[in] executable 元媒体にAMD64形式を要求する場合true
+ * @param[in] etwProvider 同じ固定SYSに照合する元ETW発行元。照合不要なら空
+ * @return 元サイズ、全ハッシュと用途別の形式が成立した場合0、その他はHRESULT
+ */
+//------------------------------------------------------------------------------
+static NativeError verifyScopedArchiveSource( const OfficialDownloadWorkspace  &workspace,
+											 std::span<const OfficialZipEntry> entries,
+											 std::wstring_view				   source,
+											 const OfficialZipEntry *&member, bool executable,
+											 const std::optional<GUID> &etwProvider) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 架空INFで既存の棚卸し、コピー構成、ETWがある場合は元SYSの資源を照合します
  * @param[in] workspace 架空fixtureの元INFを持つ保護領域です
  * @param[in] entries 架空の同梱元媒体だけの一覧です
  * @param[in] inboxVerified 試験上の同梱依存確認結果です
  * @param[out] complete 元の全用途を照合した場合true、失敗時はfalseです
+ * @param[in] pciAspmVerified 収集限定のPCI ASPMの確認結果を模す場合true
  * @return 作用とコピー構成が成立した場合0、最初の失敗はHRESULTです
  * @note 現Windowsの既存INF解析だけを使い、由来・署名・導入資格を作りません
  */
 //------------------------------------------------------------------------------
-NativeError official_inf_models_native_detail::Access::inspectScopedWirelessProfile(
-	const OfficialDownloadWorkspace &workspace, std::span<const OfficialZipEntry> entries,
-	bool inboxVerified, bool &complete)
+NativeError		   official_inf_models_native_detail::Access::inspectScopedWirelessProfile(
+	   const OfficialDownloadWorkspace &workspace, std::span<const OfficialZipEntry> entries,
+	   bool inboxVerified, bool &complete, bool pciAspmVerified)
 {
 	complete				 = false ;
 	const auto		absolute = workspace.path( L"fixture.inf") ;	// 試験領域が所有する唯一の元INFです
@@ -19882,7 +20806,8 @@ NativeError official_inf_models_native_detail::Access::inspectScopedWirelessProf
 		return error ;
 	}
 
-	install.wifiBusNeedsVerified = inboxVerified ;
+	install.wifiBusNeedsVerified	= inboxVerified ;
+	install.netPciAspmNeedsVerified = pciAspmVerified ;
 	OfficialInfPackage package ;	// 照合対象の元媒体位置だけを持つ架空の構造です
 	// 試験ごとの固定媒体を照合分母へ保持します
 	for( const auto &entry : entries) {
@@ -19897,9 +20822,47 @@ NativeError official_inf_models_native_detail::Access::inspectScopedWirelessProf
 		return nativeErrorFromWin32( ERROR_PATH_NOT_FOUND) ;
 	}
 
-	std::vector<ScopedNetworkSource> sources ;	// 元コピーの用途型だけを確認します
-	return bindScopedNetworkEventSources( inf.get(), workspace, entries, package, install,
-										 std::wstring( system.data(), length), sources, complete) ;
+	std::vector<ScopedNetworkSource> sources ;	// 元コピーの用途型と元発行元を確認します
+	error = bindScopedNetworkEventSources( inf.get(), workspace, entries, package, install,
+										  std::wstring( system.data(), length), sources, complete) ;
+	// コピーまたは元INFの設定を確認できない場合、別資源から成功を補わない
+	if( error != 0U) {
+		return error ;
+	}
+
+	// 架空ETWの元SYSには、本番と同じ固定元ハッシュと資源の検査を通す
+	for( const auto &source : sources | std::views::filter( []( const auto &entry) {
+								 return entry.etwProvider.has_value() ;
+							 })) {
+		const OfficialZipEntry *member{} ;	// 元ハッシュと資源を確認した架空の元媒体
+		error = verifyScopedArchiveSource( workspace, entries, source.relativePath, member,
+										  source.requiresAmd64, source.etwProvider) ;
+		// 照合した元INFが正しくても、元資源の不成立はその診断を返す
+		if( error != 0U) {
+			return error ;
+		}
+	}
+
+	return 0U ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 架空PCI無線INFの元コピー群と同じサービスのイベントログを検査する
+ * @param[in] workspace 架空fixture.infとログ辞書の媒体を保持する保護領域
+ * @param[in] entries 同じ選択の元媒体一覧
+ * @return 元媒体とログ、存在する場合はETWの元INFとPE資源が一致すれば0、その他はHRESULT
+ * @note 実CATと同梱文書は別の検査対象。完全な候補や導入資格を発行しない
+ */
+//------------------------------------------------------------------------------
+NativeError official_inf_models_native_detail::Access::inspectScopedPciNetworkMedia(
+	const OfficialDownloadWorkspace &workspace, std::span<const OfficialZipEntry> entries)
+{
+	bool	   complete{} ;	// 部分証拠から全作用の完了を返さないことも確認する
+	const auto error =
+		// 元の媒体診断
+		inspectScopedWirelessProfile( workspace, entries, false, complete, true) ;
+	return complete ? static_cast<NativeError>( E_UNEXPECTED) : error ;
 }
 
 //------------------------------------------------------------------------------
@@ -20568,6 +21531,15 @@ NativeError inspectOfficialInfPackage( const OfficialDownloadWorkspace		 &worksp
 		result = (noOwnSourceFiles || !inspected.collectorInboxInstallGroups.empty())
 					 ? 0
 					 : checkSources( {}) ;
+		// 明示空の媒体を持つStore関連付けだけを、収集専用の元INFとCAT閉包へ渡します
+		if( result == nativeErrorFromWin32( ERROR_LINE_NOT_FOUND) && collectorInbox &&
+		   !policy.requireDriverBinary && unassessedActions &&
+		   stringsEqual( inspected.className, L"SoftwareComponent") &&
+		   isFilelessStoreComponentContent( inf.get())) {
+			inspected.filelessStoreAssociation = true ;
+			result							   = 0U ;
+		}
+
 		// 元USB対象を署名で確認した直CABだけを、自己媒体なしの同梱依存検査へ送る
 		if( result == nativeErrorFromWin32( ERROR_LINE_NOT_FOUND) && scopedModels &&
 		   scopedModels->sameDirectCabinet && collectorInbox &&
@@ -20990,6 +21962,7 @@ NativeError verifyWindowsInfPackageIntegrity( const OfficialDownloadWorkspace &w
  * @param[in] source 一実選択でコピーを結んだ元ファイルの相対位置です
  * @param[out] member 元バイトが一致した場合だけの一覧内エントリです
  * @param[in] executable SYSまたは無線LAN拡張DLLにAMD64形式を要求する場合trueです
+ * @param[in] etwProvider 同じ固定SYSに照合する元ETW発行元。照合不要なら空です
  * @return 同じ媒体のサイズ、ハッシュ、必要なAMD64形式が成立した場合0、それ以外はHRESULTです
  */
 //------------------------------------------------------------------------------
@@ -20997,7 +21970,8 @@ static NativeError verifyScopedArchiveSource( const OfficialDownloadWorkspace		&
 											 const std::span<const OfficialZipEntry> entries,
 											 const std::wstring_view				 source,
 											 const OfficialZipEntry				   *&member,
-											 const bool executable = true)
+											 const bool					executable	= true,
+											 const std::optional<GUID> &etwProvider = {})
 {
 	member = nullptr ;
 	// 元媒体が閉包内の全ハッシュ付きエントリを指すことを確認する
@@ -21008,12 +21982,29 @@ static NativeError verifyScopedArchiveSource( const OfficialDownloadWorkspace		&
 		return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
 	}
 
-	const auto path	 = workspace.path( found->relativePath) ;	// 閉包で保護された元位置
-	auto	   error = verifyOfficialFileMetadata(
-		  path, {found->uncompressedSize, found->sha256}) ;	// 元バイトの照合結果
+	const auto		   path = workspace.path( found->relativePath) ;	// 閉包で保護された元位置
+	OfficialMappedFile fixed ;											// ETW資源の検査中に元SYSの更新を防ぐ読取り専用所有者
+	// ETWは同じロック済み元ファイルの全ハッシュと資源に結び付ける
+	if( etwProvider) {
+		constexpr std::uint64_t MAXIMUM_EVENT_IMAGE_BYTES =
+			64ULL * 1024ULL * 1024ULL ;											// 共通PE資源検査の入力上限
+		const auto fixedError = fixed.open( path, MAXIMUM_EVENT_IMAGE_BYTES) ;	// 元SYSの固定結果
+		// 固定できなかった媒体からイベント資源を推測しない
+		if( fixedError != 0U) {
+			return fixedError ;
+		}
+	}
+
+	auto error = verifyOfficialFileMetadata(
+		path, {found->uncompressedSize, found->sha256}) ;	// 元バイトの照合結果
 	// 補助データの元バイトは照合するが、実行形式の判定はSYSとDLLに適用する
 	if( error == 0U && executable) {
 		error = verifyAmd64PeFile( path) ;
+	}
+
+	// 同じ元SYSでGUIDとメッセージ資源が成立したものだけをETWの媒体とする
+	if( error == 0U && etwProvider) {
+		error = verifyOfficialEtwProviderResources( fixed.bytes(), *etwProvider) ;
 	}
 
 	// すべての元媒体検査後にだけ閉包の一覧項目を借用して返す
@@ -21022,6 +22013,278 @@ static NativeError verifyScopedArchiveSource( const OfficialDownloadWorkspace		&
 	}
 
 	return error ;
+}
+
+namespace {
+//------------------------------------------------------------------------------
+/**
+ * @brief Microsoftが公開しているKMDF版を収集ホストと元Modelsの対象OSへ照合する
+ * @param[in] version 元INFの一つの正規KMDF版文字列
+ * @param[in] host 開始時のOS文脈
+ * @param[in] target 明示した元Modelsの対象OS。空なら現在OS
+ * @return 同梱版を使ってAMD64で両方の条件を満たす場合true
+ */
+//------------------------------------------------------------------------------
+bool supportsScopedNetKmdf( std::wstring_view version, const InfDependencyContext &host,
+						   const std::optional<OfficialInfModelsPlatform> &target)
+{
+	// MicrosoftのKMDF版履歴で公開された各版を、現在の対象Windowsに結ぶ
+	constexpr std::array<std::pair<std::wstring_view, std::uint32_t>, 16U> clientBuilds{
+		{{L"1.0", 10240U},
+		 {L"1.1", 10240U},
+		 {L"1.5", 10240U},
+		 {L"1.7", 10240U},
+		 {L"1.9", 10240U},
+		 {L"1.11", 10240U},
+		 {L"1.13", 10240U},
+		 {L"1.15", 10240U},
+		 {L"1.17", 10586U},
+		 {L"1.19", 14393U},
+		 {L"1.21", 15063U},
+		 {L"1.23", 16299U},
+		 {L"1.25", 17134U},
+		 {L"1.27", 17763U},
+		 {L"1.29", 18362U},
+		 {L"1.31", 19041U}}} ;
+	const auto found	  = std::ranges::find_if( clientBuilds, [version]( const auto &entry) {
+		 return entry.first == version ;
+	 }) ;									// 未公表版や追加要素を受理しない元版の完全照合
+	const bool version133 = version == L"1.33" ;	// Windows 11とServer 2022の同梱版
+	// 未知のFramework版と不明または非AMD64の実OSを同梱成功にしない
+	if( (!version133 && found == clientBuilds.end()) || host.major != 10U || host.minor != 0U ||
+	   host.machine != IMAGE_FILE_MACHINE_AMD64 || host.observationId == 0U) {
+		return false ;
+	}
+
+	const auto clientMinimum = version133 ? 22000U : found->second ;	// 公式client下限
+	// 旧版もServer 2016・2019・2022の同梱版に結合してから許可する
+	const auto serverMinimum = clientMinimum <= 14393U	 ? 14393U
+							   : clientMinimum <= 17763U ? 17763U
+														 : 20348U ;
+	// 明示対象だけが対応しても実収集ホストに読み替えない
+	if( host.build < (host.windowsServer ? serverMinimum : clientMinimum)) {
+		return false ;
+	}
+
+	return !target ||
+		   (target->majorVersion == 10U && target->minorVersion == 0U &&
+			target->processorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 &&
+			target->productType >= VER_NT_WORKSTATION && target->productType <= VER_NT_SERVER &&
+			target->buildNumber >=
+				(target->productType == VER_NT_WORKSTATION ? clientMinimum : serverMinimum)) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じServices節からKMDFの機能ドライバーを設定する一つの元節を読む
+ * @param[in] inf 固定した元INFの読取りハンドル
+ * @param[in] services 実選択のServices節
+ * @param[in] expectedName 同選択のKMDF宣言が指定したサービス名
+ * @param[out] service 成功時の唯一の関連サービスの構成節
+ * @return 同じ名前と一意の関連フラグを確認できた場合true
+ * @note クラシックイベントログや他サービスの作用は後続の全作用検査へ残す
+ */
+//------------------------------------------------------------------------------
+bool readAssociatedScopedKmdfService( HINF inf, const std::wstring &services,
+									 std::wstring_view expectedName, std::wstring &service)
+{
+	INFCONTEXT row{} ;	// 同じ元節のAddServiceを順に読むSetupAPIの状態
+	// 別の選択節やWindows同梱側のサービスを関連付けない
+	if( !SetupFindFirstLineW( inf, services.c_str(), L"AddService", &row)) {
+		return false ;
+	}
+
+	std::size_t count{} ;	// 同じ選択にあるすべての元AddService行の有限件数
+	// 機能ドライバーの重複と同じ名前の再宣言をすべて確認する
+	do {
+		const auto	 fields = SetupGetFieldCount( &row) ;	// 元AddServiceの全フィールド数
+		std::wstring name ;									// 元のWindowsサービス名
+		int			 flags{} ;								// 元のサービス登録フラグ
+		// 不明な関連フラグや空名で元のサービスを補わない
+		if( ++count > 32U || fields < 3U || fields > 6U || fields == 5U ||
+		   readInfField( row, 1U, name) != 0U || !SetupGetIntField( &row, 2U, &flags) || flags < 0) {
+			return false ;
+		}
+
+		const bool associated = (flags & SPSVCINST_ASSOCSERVICE) != 0 ;	// 機能ドライバーの関連
+		const bool sameName	  = stringsEqual( name, expectedName) ;		// 同KMDFのサービス名
+		// 無関係な補助サービスの効果は個別検査に残す
+		if( !associated && !sameName) {
+			continue ;
+		}
+
+		// 同じサービスは一回だけ関連付け、他の関連サービスや追加フラグに拡張しない
+		if( !associated || !sameName || !service.empty() || flags != SPSVCINST_ASSOCSERVICE ||
+		   readInfField( row, 3U, service) != 0U || !validInstallInventorySectionName( service)) {
+			return false ;
+		}
+	} while( SetupFindNextMatchLineW( &row, L"AddService", &row)) ;
+
+	return !service.empty() ;
+}
+} // namespace
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 公式Netの選択INF内のKMDFと関連サービス、元SYSを結び付ける
+ * @param[in] workspace 元の署名閉包を保持する保護領域
+ * @param[in] entries 同じ閉包の元サイズと元ハッシュの一覧
+ * @param[in] selected 元Models、SHA-256、実基本節を照合した選択INF
+ * @param[in] host 開始時のWindowsとAMD64の読取り結果
+ * @param[out] binary 同じ元SYSの位置・サイズ・SHA-256。失敗時は空
+ * @return KMDFの元宣言と同じ関連SYSに一意に結び付く場合0、その他はHRESULT
+ * @pre 呼出し側で同じ元INFと全参照ファイルに対するCAT署名を確認する
+ * @note 読取り専用。Windows同梱の転送、他のサービス作用、イベント、導入許可は別途検査する
+ */
+//------------------------------------------------------------------------------
+NativeError verifyScopedNetKmdfService( const OfficialDownloadWorkspace	&workspace,
+									   std::span<const OfficialZipEntry> entries,
+									   const OfficialInfPackage			&selected,
+									   const InfDependencyContext		&host,
+									   OfficialScopedNetworkSourceFile	&binary)
+{
+	binary				   = {} ;
+	const auto unsupported = nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;	// 照合範囲外の診断
+	// 当該公式配布で照合したNet基本の同じModels節だけにKMDFの元宣言を認める
+	if( !selected.scopedModels || selected.role != DriverPlanRole::BASE_DRIVER ||
+	   !stringsEqual( selected.className, NET_CLASS.front()) ||
+	   !stringsEqual( selected.classGuid, NET_CLASS.back()) ||
+	   !std::ranges::any_of( selected.scopedModels->sections, [&]( const auto &section) {
+		   return std::ranges::any_of( section.matches, [&]( const auto &match) {
+			   return stringsEqual( match.installBase, selected.selectedBasicSection) ;
+		   }) ;
+	   })) {
+		return unsupported ;
+	}
+
+	try {
+		OfficialMappedFile		pinnedInf ;		// HINFを閉じるまで同じ元ファイルを保持する
+		const OfficialZipEntry *infMember{} ;	// 当該元INFの一意な閉包一覧項目
+		auto error = pinClosedInfPackageMember( workspace, entries, selected.infRelativePath,
+											   MAXIMUM_INACTIVE_CO_INSTALLER_BYTES, pinnedInf,
+											   infMember) ;	// 元の読み取り結果
+		// 別の元バイトへ選択済みのModelsと実節を移さない
+		if( error != 0U || infMember->sha256 != selected.scopedModels->infSha256) {
+			return error != 0U ? error : static_cast<NativeError>( TRUST_E_BAD_DIGEST) ;
+		}
+
+		const UniqueInf inf( SetupOpenInfFileW( workspace.path( infMember->relativePath).c_str(),
+											  nullptr, INF_STYLE_WIN4 | INF_STYLE_CACHE_DISABLE,
+											  nullptr)) ;	// 同じ元バイトを読取するSetupAPI所有者
+		// Windowsが解析できなければ別のパーサーの結果で続けない
+		if( inf.get() == INVALID_HANDLE_VALUE) {
+			return nativeErrorFromWin32( GetLastError()) ;
+		}
+
+		error = validateSetupClassPair( inf.get(), NET_CLASS) ;
+		// 元クラスの不一致で他の基本INFを貸し出さない
+		if( error != 0U) {
+			return error ;
+		}
+
+		OfficialInfInstallInventory inventory ;	// 元選択に限ったWindowsのコピーとサービス参照
+		error = readWindowsDriverScopeReferences( inf.get(), selected, inventory) ;
+		// 同じ実装飾の選択を再現できない場合はKMDFを確認しない
+		if( error != 0U) {
+			return error ;
+		}
+
+		const auto wdf = selected.selectedInstallSection + L".Wdf" ;	// 同選択の元KMDF節
+		const auto services =
+			selected.selectedInstallSection + L".Services" ;	// 同選択の元機能サービス節
+		const auto coinstallers =
+			selected.selectedInstallSection + L".CoInstallers" ;	// 同選択の任意付随節
+		INFCONTEXT	 row{} ;										// 元WDF一行のSetupAPIの位置
+		std::wstring name ;											// 機能ドライバーに関連する元サービス名
+		std::wstring library ;										// 同じ元INF内の版宣言節
+		std::wstring version ;										// 同梱版と比較する一つの正規版
+		std::wstring service ;										// 同選択の唯一の関連サービス構成節
+		// 元WDFからの転送や他のWDF指示を許可せず、同じINF内の版と関連サービスを要求する
+		if( SetupGetLineCountW( inf.get(), wdf.c_str()) != 1L ||
+		   !SetupFindFirstLineW( inf.get(), wdf.c_str(), L"KmdfService", &row) ||
+		   SetupGetFieldCount( &row) != 2U || readInfField( row, 1U, name) != 0U ||
+		   !validRequiredServiceSubdirectory( name) || name.find( L'\\') != name.npos ||
+		   readInfField( row, 2U, library) != 0U || !validInstallInventorySectionName( library) ||
+		   SetupGetLineCountW( inf.get(), library.c_str()) != 1L ||
+		   readRequiredServiceField( inf.get(), library, L"KmdfLibraryVersion", version) != 0U ||
+		   !supportsScopedNetKmdf( version, host, selected.scopedModels->platform) ||
+		   !readAssociatedScopedKmdfService( inf.get(), services, name, service)) {
+			return unsupported ;
+		}
+
+		SetLastError( ERROR_SUCCESS) ;
+		const auto coRows  = SetupGetLineCountW( inf.get(), coinstallers.c_str()) ;	// 付随節の有無
+		const auto coError = GetLastError() ;										// 正常な不在と読取り失敗を区別する
+		// 旧共同インストーラーを元KMDFの許可に含めない
+		if( (coRows < 0L && coError != ERROR_SUCCESS && coError != ERROR_SECTION_NOT_FOUND) ||
+		   (coRows >= 0L && validateEmptyCoInstallers( inf.get(), coinstallers.c_str()) != 0U)) {
+			return unsupported ;
+		}
+
+		MaintenanceInfByteProof raw ;	// 同じ元バイトにある節見出しをSetupAPIとは別に確認する
+		const std::array<std::wstring_view, 6U> sections{selected.selectedInstallSection,
+														 wdf,
+														 services,
+														 library,
+														 service,
+														 coinstallers} ;	// 元選択の節境界
+		// Windowsが統合した同名の元節や権限を変える付随節を含む場合は保留する
+		if( !raw.uniqueScopedKmdfSections( pinnedInf.bytes(), sections)) {
+			return unsupported ;
+		}
+
+		std::uint32_t type{} ;		// 元のカーネルサービス種別
+		std::uint32_t start{} ;		// Windowsの元開始設定
+		std::uint32_t control{} ;	// 元の障害時の扱い
+		std::wstring  servicePath ;	// 同INFの元ServiceBinaryをWindowsが展開した値
+		// 要求時起動の機能ドライバーとして必要な四値を同じ元サービス節から読取る
+		if( readRequiredServiceScalar( inf.get(), service, L"ServiceType", type) != 0U ||
+		   type != SERVICE_KERNEL_DRIVER ||
+		   readRequiredServiceScalar( inf.get(), service, L"StartType", start) != 0U ||
+		   start != SERVICE_DEMAND_START ||
+		   readRequiredServiceScalar( inf.get(), service, L"ErrorControl", control) != 0U ||
+		   control > SERVICE_ERROR_CRITICAL ||
+		   readRequiredServiceField( inf.get(), service, L"ServiceBinary", servicePath) != 0U) {
+			return unsupported ;
+		}
+
+		std::vector<WindowsDriverCopy> copies ;	// 同じ選択の全署名コピー元とWindows宛先
+		error = collectWindowsDriverScopeCopies( inf.get(), workspace, entries, selected, inventory,
+												copies, nullptr, true) ;
+		// 不明なcopy sourceや宛先の衝突を同名SYSの存在だけで補わない
+		if( error != 0U) {
+			return error ;
+		}
+
+		const auto copy = std::ranges::find_if( copies, [&]( const auto &item) {
+			return boundWindowsServiceBinary( servicePath, std::span{&item, 1U}, true) ;
+		}) ; // Windowsの元サービスパスと完全一致するコピー
+		// 元SYSはWindowsのドライバーまたはDriver Store宛先だけに結ぶ
+		if( copy == copies.end() || (copy->dirid != 12 && copy->dirid != 13) ||
+		   lowerExtension( copy->source) != L".sys") {
+			return unsupported ;
+		}
+
+		constexpr std::uint64_t MAXIMUM_SYS_BYTES =
+			128ULL * 1024U * 1024U ;			// native依存の元固定上限
+		OfficialMappedFile		pinnedSys ;		// ハッシュとPEの照合中に同じSYSを固定する
+		const OfficialZipEntry *sysMember{} ;	// 元閉包で同じCATに結合したメンバー
+		error = pinClosedInfPackageMember( workspace, entries, copy->source, MAXIMUM_SYS_BYTES,
+										  pinnedSys, sysMember) ;
+		// 元ハッシュが成立した同じファイルだけをAMD64実行形式へ照合する
+		if( error == 0U) {
+			error = verifyAmd64PeFile( workspace.path( sysMember->relativePath)) ;
+		}
+
+		// 元作用を全て照合したときだけ後続の固定とCAT再検査へ渡す
+		if( error == 0U) {
+			binary = {sysMember->relativePath, sysMember->sha256, sysMember->uncompressedSize} ;
+		}
+
+		return error ;
+	} catch( const std::bad_alloc &) {
+		return static_cast<NativeError>( E_OUTOFMEMORY) ;
+	}
 }
 
 //------------------------------------------------------------------------------
@@ -21305,11 +22568,10 @@ NativeError verifyScopedNetworkEventFiles( const OfficialDownloadWorkspace  &wor
 		}
 
 		// 現在のWindowsシステムディレクトリ。元の標準資源を照合するときに借用します
-		const std::wstring		  systemDirectory( system.data(), length) ;
-		std::vector<std::wstring> executableSources ;	// 元SYSと追加DLLの照合位置
-		std::vector<std::wstring> dataSources ;			// 元補助データの照合位置
-		std::size_t				  installCount{} ;		// 元イベントと媒体を照合した起点数
-		bool					  complete =
+		const std::wstring				 systemDirectory( system.data(), length) ;
+		std::vector<ScopedNetworkSource> verifiedSources ;	// 複数選択で共有する元媒体と同じ用途
+		std::size_t						 installCount{} ;	// 元イベントと媒体を照合した起点数
+		bool							 complete =
 			// 全起点と共通部に未検査用途が残らない場合だけ有効
 			effects.fileUses.empty() ;
 		// 同じ元起点ごとに全ファイル用途を照合する
@@ -21324,11 +22586,26 @@ NativeError verifyScopedNetworkEventFiles( const OfficialDownloadWorkspace  &wor
 				return error ;
 			}
 
-			// 元の用途型だけで媒体を再検査し、未確認形式を配列位置から推測しません
+			// 同じ元ファイルと用途を再検査する。発行元が選択によって相反する場合は拒む
 			for( auto &source : sources) {
-				static_cast<void>(
-					appendUnique( source.requiresAmd64 ? executableSources : dataSources,
-								 std::move( source.relativePath))) ;
+				const auto known = std::ranges::find_if( verifiedSources, [&]( const auto &entry) {
+					return entry.requiresAmd64 == source.requiresAmd64 &&
+						   stringsEqual( entry.relativePath, source.relativePath) ;
+				}) ; // 同じ元媒体かつ同じ用途の既観測位置
+				// 新しい元媒体と用途は一度だけ閉包の照合へ渡す
+				if( known == verifiedSources.end()) {
+					verifiedSources.push_back( std::move( source)) ;
+				}
+				// 新たな選択に同じ媒体へのETW登録がある場合だけ結合条件を増やす
+				else if( source.etwProvider) {
+					// 別発行元への登録を一件の資源照合で代替しない
+					if( known->etwProvider &&
+					   !IsEqualGUID( *source.etwProvider, *known->etwProvider)) {
+						return nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;
+					}
+
+					known->etwProvider = source.etwProvider ;
+				}
 			}
 
 			const bool hasDependencies =
@@ -21337,20 +22614,20 @@ NativeError verifyScopedNetworkEventFiles( const OfficialDownloadWorkspace  &wor
 						   stringsEqual( reference.directive, L"Needs") ||
 						   stringsEqual( reference.directive, L"AddComponent") ;
 				}) ; // 起点の明示依存だけを見る
-			complete = complete && allUses && (!hasDependencies || install.wifiBusNeedsVerified) ;
+			complete = complete && allUses &&
+					   (!hasDependencies || install.wifiBusNeedsVerified ||
+						install.netPciAspmNeedsVerified) ;
 			++installCount ;
 		}
 
 		// 同一CATで検査済みの全媒体を元ハッシュと用途別の形式に再照合する
-		for( const bool executable : {true, false}) {
-			// 同じ型で同じ元媒体は一度だけ読み直す
-			for( const auto &source : executable ? executableSources : dataSources) {
-				const OfficialZipEntry *member{} ;	// 再照合した元ファイル位置
-				error = verifyScopedArchiveSource( workspace, entries, source, member, executable) ;
-				// 一つでも元バイトから変われば起点数や検査完了を返さない
-				if( error != 0) {
-					return error ;
-				}
+		for( const auto &source : verifiedSources) {
+			const OfficialZipEntry *member{} ;	// 再照合した元ファイル位置
+			error = verifyScopedArchiveSource( workspace, entries, source.relativePath, member,
+											  source.requiresAmd64, source.etwProvider) ;
+			// 一つでも元バイトから変われば起点数や検査完了を返さない
+			if( error != 0) {
+				return error ;
 			}
 		}
 
@@ -21367,6 +22644,834 @@ NativeError verifyScopedNetworkEventFiles( const OfficialDownloadWorkspace  &wor
 		return error ;
 	} catch( const std::bad_alloc &) {
 		return static_cast<NativeError>( E_OUTOFMEMORY) ;
+	}
+}
+
+namespace {
+//------------------------------------------------------------------------------
+/**
+ * @brief 音声子のCOM名が正しいGUIDであることを確認します
+ * @param[in] text 完全な波括弧付きGUIDです
+ * @return WindowsがGUIDと判定できる場合trueです
+ */
+//------------------------------------------------------------------------------
+bool componentComGuid( std::wstring_view text)
+{
+	// CLSIDFromStringにProgIDや別の登録名を検索させません
+	if( text.size() != 38U || text.front() != L'{' || text.back() != L'}') {
+		return false ;
+	}
+
+	const std::wstring terminated( text) ;	// Windowsへ渡す同期用終端文字列です
+	GUID			   guid{} ;				// 文字列として認めたCLSIDだけを確認します
+	return CLSIDFromString( terminated.c_str(), &guid) == S_OK ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 型ライブラリの数字のmajor.minor形式を検査します
+ * @param[in] version キー内または登録値の一つの版です
+ * @return 数字二組と単独のドットだけの場合trueです
+ */
+//------------------------------------------------------------------------------
+bool componentComVersion( std::wstring_view version)
+{
+	const auto separator = version.find( L'.') ;	// 二つの数値の境界です
+	const auto digits	 = []( std::wstring_view value) {
+		   return !value.empty() && value.size() <= 5U &&
+				  std::ranges::all_of( value, []( wchar_t ch) { return ch >= L'0' && ch <= L'9' ; }) ;
+	} ; // 登録名やパスには展開しません
+	return separator != version.npos && digits( version.substr( 0U, separator)) &&
+		   digits( version.substr( separator + 1U)) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 選択したCOM登録のキーと値が検査済みの登録形式に入るかを判定します
+ * @param[in] target 同じ登録行から取得したキー、値、型です
+ * @return 認識した実作用だけを含む場合trueです
+ */
+//------------------------------------------------------------------------------
+bool validComponentComWrite( const SelectedComponentComWrite &target)
+{
+	const std::wstring_view key( target.subkey) ;		// HKCRを除いた完全なキーです
+	const auto				slash = key.find( L'\\') ;	// COM分類とGUIDの境界です
+	// GUIDの全長と各セパレーターを確認する前に部分キーを作りません
+	if( slash == key.npos || key.size() < slash + 39U ||
+	   !componentComGuid( key.substr( slash + 1U, 38U))) {
+		return false ;
+	}
+
+	const auto root	 = key.substr( 0U, slash) ;			// COMの登録木です
+	const auto tail	 = key.substr( slash + 39U) ;		// GUIDの後ろにある既知のエントリです
+	const bool clsid = stringsEqual( root, L"CLSID") ;	// 独立したクラス登録です
+	const bool interfaceKey =
+		// 実装を結び付けるインターフェイスです
+		stringsEqual( root, L"Interface") ;
+	const bool typeLib		= stringsEqual( root, L"TypeLib") ;	// 型情報の登録です
+	const bool defaultValue = target.name.empty() ;				// コマンドの名前を追加する値ではありません
+	// この経路で検証した三種類のCOMキーだけを扱います
+	if( !clsid && !interfaceKey && !typeLib) {
+		return false ;
+	}
+
+	// 元の空行はProgrammableのキー作成に限ります
+	if( target.type == REG_NONE) {
+		return clsid && stringsEqual( tail, L"\\Programmable") && defaultValue ;
+	}
+
+	// クラスとインターフェイスの名前、クラスのAppIDを区別します
+	if( tail.empty()) {
+		return (clsid || interfaceKey) && target.type == REG_SZ &&
+			   (defaultValue ||
+				(clsid && stringsEqual( target.name, L"AppID") && componentComGuid( target.value))) ;
+	}
+
+	// COMがロードするサーバーはCATで検査するDriver Storeの単独媒体だけです
+	if( clsid &&
+	   (stringsEqual( tail, L"\\InProcServer32") || stringsEqual( tail, L"\\LocalServer32"))) {
+		// COMの起動方法に対応する元ファイル種別です
+		const auto extension = stringsEqual( tail, L"\\LocalServer32") ? L".exe" : L".dll" ;
+		return defaultValue
+				   ? target.type == REG_EXPAND_SZ && lowerExtension( target.value) == extension
+				   : target.type == REG_SZ && stringsEqual( target.name, L"ThreadingModel") &&
+						 (stringsEqual( target.value, L"Apartment") ||
+						  stringsEqual( target.value, L"Both")) ;
+	}
+
+	// WindowsのOLE Automationを参照する二種類のProxyと型ライブラリの値を受け付けます
+	if( interfaceKey) {
+		return target.type == REG_SZ &&
+			   ((stringsEqual( tail, L"\\ProxyStubClsid32") && defaultValue &&
+				 (stringsEqual( target.value, L"{00020420-0000-0000-C000-000000000046}") ||
+				  stringsEqual( target.value, L"{00020424-0000-0000-C000-000000000046}"))) ||
+				(stringsEqual( tail, L"\\TypeLib") &&
+				 (defaultValue ? componentComGuid( target.value)
+							   : stringsEqual( target.name, L"Version") &&
+									 componentComVersion( target.value)))) ;
+	}
+
+	// クラスと型ライブラリを結ぶ値はGUIDに限定します
+	if( clsid && stringsEqual( tail, L"\\TypeLib")) {
+		return defaultValue && target.type == REG_SZ && componentComGuid( target.value) ;
+	}
+
+	// ProgIDの値は名前だけに限定し、別のパスや実行指示を解決しません
+	if( clsid &&
+	   (stringsEqual( tail, L"\\ProgID") || stringsEqual( tail, L"\\VersionIndependentProgID"))) {
+		return defaultValue && target.type == REG_SZ &&
+			   validInstallInventorySectionName( target.value) ;
+	}
+
+	// 型ライブラリの版の下にある既知の属性だけを残します
+	if( !defaultValue || tail.front() != L'\\') {
+		return false ;
+	}
+
+	const auto versionEnd = tail.find( L'\\', 1U) ;	// バージョンと、その下の属性の境界です
+	// 型ライブラリの版だけを切り出します
+	const auto version = tail.substr( 1U, versionEnd == tail.npos ? tail.npos : versionEnd - 1U) ;
+	// バージョンより下の属性全体です
+	const auto attribute = versionEnd == tail.npos ? std::wstring_view{} : tail.substr( versionEnd) ;
+	// 未知のロケール・アーキテクチャ・属性は対応範囲へ加えません
+	if( !componentComVersion( version)) {
+		return false ;
+	}
+
+	// 説明、フラグ、ヘルプディレクトリ、同包の版別型情報を区別します
+	if( stringsEqual( attribute, L"\\HELPDIR")) {
+		return target.type == REG_EXPAND_SZ && target.value.empty() ;
+	}
+
+	return attribute.empty()					 ? target.type == REG_SZ
+		   : stringsEqual( attribute, L"\\FLAGS") ? target.type == REG_SZ && target.value == L"0"
+												 : (stringsEqual( attribute, L"\\0\\win64") ||
+													stringsEqual( attribute, L"\\0\\win32")) &&
+													   target.type == REG_EXPAND_SZ &&
+													   (lowerExtension( target.value) == L".dll" ||
+														lowerExtension( target.value) == L".exe") ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 選択したCOM登録節を一つの閉じた元作用へ読み取ります
+ * @param[in] inf 同じ元INFの読取り用ハンドルです
+ * @param[in] section 実選択から参照した元AddReg節です
+ * @param[in] copies 同じ実選択が指すコピーです
+ * @param[in,out] effects 元作用へ検査済みのCOM行を追加します
+ * @param[in,out] rawPaths 連結前の原DIRID 13を検査する行位置です。不要時はnullptrです
+ * @return すべての行を確認した場合0、失敗はHRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError readComponentComSection( HINF inf, const std::wstring &section,
+									std::span<const WindowsDriverCopy>		copies,
+									SelectedComponentInfEffects			   &effects,
+									std::vector<ScopedComponentStoreField> *rawPaths)
+{
+	const auto unsupported = nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;	// 未検査の登録は保留します
+	INFCONTEXT row{} ;														// 連結した同名の行を含めて検査します
+	const auto rowCount = SetupGetLineCountW( inf, section.c_str()) ;		// 同じ節の全行数です
+	// 別権限の書込みと、未解決の登録節を許可しません
+	if( rowCount <= 0L || rowCount > 512L ||
+	   SetupGetLineCountW( inf, (section + L".Security").c_str()) >= 0L ||
+	   !SetupFindFirstLineW( inf, section.c_str(), nullptr, &row)) {
+		return unsupported ;
+	}
+
+	DWORD ordinal{} ;	// 同じ物理節の原行位置です
+	// すべてのCOM登録を読み、部分成功を返しません
+	do {
+		SelectedComponentComWrite target ;				// 同じ元行の書込みだけを保持します
+		std::wstring			  hive ;				// HKCRの完全な元指定です
+		std::wstring			  key ;					// unkeyedの標準AddReg行であることを確認します
+		const auto fields = SetupGetFieldCount( &row) ;	// 元キー作成と文字列行の違いです
+		// 書込みの型不明、過大な集合、他のハイブへの変更を拒否します
+		if( effects.comWrites.size() >= 512U || (fields != 2U && fields != 5U) ||
+		   readInstallInventoryField( row, 0U, key) == 0 || readInfField( row, 1U, hive) != 0 ||
+		   !stringsEqual( hive, L"HKCR") || readInfField( row, 2U, target.subkey) != 0) {
+			return unsupported ;
+		}
+
+		// 値登録は既知の文字列と元DIRID 13だけを解釈します
+		if( fields == 5U) {
+			int flags{} ;	// 元のAddRegフラグをWindowsからそのまま読みます
+			// 省略・未知の登録型を通常文字列として補いません
+			if( readInstallInventoryField( row, 3U, target.name) != 0 ||
+			   !SetupGetIntField( &row, 4U, &flags) ||
+			   (flags != 0 && flags != FLG_ADDREG_TYPE_EXPAND_SZ) ||
+			   readInfField( row, 5U, target.value) != 0) {
+				return unsupported ;
+			}
+
+			target.type = flags == 0 ? REG_SZ : REG_EXPAND_SZ ;
+			// 展開後の先頭ドットは、元DIRID 13からの相対位置です
+			if( target.type == REG_EXPAND_SZ) {
+				// パッケージの親階層以外を参照する文字列を閉包の一部にしません
+				if( target.value != L"." && !target.value.starts_with( L".\\")) {
+					return unsupported ;
+				}
+
+				target.value.erase( 0U, target.value == L"." ? 1U : 2U) ;
+				// 元実行ファイルは同一選択の名前付きコピーに一意に対応する必要があります
+				if( !target.value.empty() && std::ranges::none_of( copies, [&]( const auto &copy) {
+					   return stringsEqual( copy.target, L".\\" + target.value) &&
+							  (lowerExtension( target.value) != L".exe" ||
+							   stringsEqual( copy.source, effects.serviceBinary)) ;
+				   })) {
+					return unsupported ;
+				}
+
+				// 同じ展開結果を持つ裸の相対パスを元DIRIDの証拠と扱いません
+				if( rawPaths) {
+					rawPaths->push_back( {section, ordinal, target.value}) ;
+				}
+			}
+		}
+
+		// 同じキーと値を大小文字だけ変えて登録する曖昧な行も拒否します
+		if( !validComponentComWrite( target) ||
+		   std::ranges::any_of( effects.comWrites, [&]( const auto &prior) {
+			   return stringsEqual( prior.subkey, target.subkey) &&
+					  stringsEqual( prior.name, target.name) ;
+		   })) {
+			return unsupported ;
+		}
+
+		effects.comWrites.push_back( std::move( target)) ;
+		++ordinal ;
+	} while( SetupFindNextLine( &row, &row)) ;
+
+	return ordinal == static_cast<DWORD>( rowCount) ? 0U : unsupported ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ実選択の付属節に未知の作用がないことを確認します
+ * @param[in] inf 元INFまたは同梱INFを同期借用します
+ * @param[in] selected Windowsが解決した同じ装飾名です
+ * @return 元選択のServices以外の付属節がなければtrueです
+ */
+//------------------------------------------------------------------------------
+bool onlyComponentServiceSection( HINF inf, const std::wstring &selected)
+{
+	const auto				  prefix   = selected + L"." ;			// 同じ実選択の付属節だけを調べます
+	const auto				  services = selected + L".Services" ;	// 一つの明示サービス節です
+	std::array<wchar_t, 512U> name{} ;								// 元節の完全な名前を読み取るバッファーです
+	// 有限の全節を調べ、空の付属節でも作用を認定しません
+	for( UINT index = 0U; index < 4096U; ++index) {
+		UINT length{} ;	// 終端を含む完全な節名の長さです
+		// 列挙完了以外の失敗を付属節なしへ読み替えません
+		if( !SetupEnumInfSectionsW( inf, index, name.data(), static_cast<UINT>( name.size()),
+								  &length)) {
+			return GetLastError() == ERROR_NO_MORE_ITEMS ;
+		}
+
+		// 切り詰めた元節では作用を確認できません
+		if( length <= 1U || length > name.size() || name[length - 1U] != L'\0') {
+			return false ;
+		}
+
+		const std::wstring_view section( name.data(), length - 1U) ;	// 元の大文字小文字を保ちます
+		// 未知の付属節を同じソフトウェアコンポーネントの作用へ加えません
+		if( section.size() > prefix.size() &&
+		   stringsEqual( section.substr( 0U, prefix.size()), prefix) &&
+		   !stringsEqual( section, services)) {
+			return false ;
+		}
+	}
+
+	return false ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 機能ドライバーなしと独立Win32サービスの併記を元ファイルに結びます
+ * @param[in] inf 同じ選択の読取り用ハンドルです
+ * @param[in,out] effects 同じ元作用へサービスの名称と媒体を追加します
+ * @param[out] rawPath 元ServiceBinaryの行位置とDIRID 13のファイル名です
+ * @return 同じ選択の起動作用を確認した場合0、その他はHRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError readComponentService( HINF inf, SelectedComponentInfEffects &effects,
+								 ScopedComponentStoreField &rawPath)
+{
+	const auto unsupported = nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;	// 未確認のサービス作用です
+	const auto services	   = effects.installSection + L".Services" ;		// 現選択のサービス節です
+	INFCONTEXT line{} ;														// 同じ節の二つの宣言だけを取得します
+	std::wstring key ;														// 元のディレクティブ名です
+	std::wstring name ;														// 元の関連サービス名で、先頭行は空です
+	std::wstring declaredBinary ;											// 既存サービス検査が返す元位置です
+	// キーのない行、余分な導入指示、別の機能ドライバー登録を拒否します
+	if( !SetupFindFirstLineW( inf, services.c_str(), nullptr, &line) ||
+	   readInfField( line, 0U, key) != 0 || !stringsEqual( key, L"AddService") ||
+	   readInstallInventoryField( line, 1U, name) != 0 || !name.empty() ||
+	   inspectRequiredServiceDeclaration( inf, services, line, DriverPlanRole::DRIVER_COMPONENT,
+										 declaredBinary) != 0 ||
+	   !SetupFindNextLine( &line, &line) || readInfField( line, 0U, key) != 0 ||
+	   !stringsEqual( key, L"AddService") || SetupGetFieldCount( &line) != 3U) {
+		return unsupported ;
+	}
+
+	int			 flags{} ;	// 独立Win32サービスの原フラグです
+	std::wstring install ;	// 一つの名前付きサービスの元設定節です
+	// 起動フラグとコピー位置を既存の同一元サービス検査に照合します
+	if( readInfField( line, 1U, effects.serviceName) != 0 ||
+	   !validInstallInventorySectionName( effects.serviceName) ||
+	   !SetupGetIntField( &line, 2U, &flags) || flags != SPSVCINST_STARTSERVICE ||
+	   readInfField( line, 3U, install) != 0 ||
+	   inspectRequiredServiceDeclaration( inf, services, line, DriverPlanRole::DRIVER_COMPONENT,
+										 declaredBinary) != 0 ||
+	   declaredBinary.empty() || SetupFindNextLine( &line, &line)) {
+		return unsupported ;
+	}
+
+	std::uint32_t type{} ;		// 元サービスの独立プロセス種別です
+	std::uint32_t start{} ;		// 選択した元サービスの開始条件です
+	std::uint32_t control{} ;	// 元のエラー通知方法です
+	std::wstring  binary ;		// 同じ元INFの展開後ServiceBinaryです
+	// 任意の起動引数、依存サービス変更、アカウントや権限変更を採用しません
+	if( SetupGetLineCountW( inf, install.c_str()) != 6L ||
+	   readRequiredServiceScalar( inf, install, L"ServiceType", type) != 0 ||
+	   type != SERVICE_WIN32_OWN_PROCESS ||
+	   readRequiredServiceScalar( inf, install, L"StartType", start) != 0 ||
+	   start != SERVICE_AUTO_START ||
+	   readRequiredServiceScalar( inf, install, L"ErrorControl", control) != 0 ||
+	   control != SERVICE_ERROR_NORMAL ||
+	   readRequiredServiceField( inf, install, L"ServiceBinary", binary) != 0 ||
+	   readRequiredServiceField( inf, install, L"Description", effects.serviceDescription) != 0 ||
+	   readRequiredServiceField( inf, install, L"DisplayName", effects.serviceDisplayName) != 0 ||
+	   !binary.starts_with( L".\\")) {
+		return unsupported ;
+	}
+
+	const auto copy = std::ranges::find_if( effects.sourceFiles, [&]( const auto &path) {
+		const auto slash = path.find_last_of( L'\\') ;	// 同包コピーの葉の境界です
+		return stringsEqual( std::wstring_view( path).substr( slash == path.npos ? 0U : slash + 1U),
+							std::wstring_view( binary).substr( 2U)) ;
+	}) ; // 同じ選択のコピーだけを借用します
+	// サービスの起動位置を確認していない別の同名ファイルへ広げません
+	if( copy == effects.sourceFiles.end() || !stringsEqual( *copy, declaredBinary)) {
+		return unsupported ;
+	}
+
+	effects.serviceBinary = *copy ;
+	// 物理節とSetupAPIの行順を結び、展開前のDIRID 13の証拠を同じ行で取ります
+	for( DWORD ordinal = 0U; ordinal < 6U; ++ordinal) {
+		// 行単位で読めない場合は物理位置を推測しません
+		if( !SetupGetLineByIndexW( inf, install.c_str(), ordinal, &line) ||
+		   readInfField( line, 0U, key) != 0) {
+			return unsupported ;
+		}
+
+		// 一意な元値に対応する同じ登録行だけを保存します
+		if( stringsEqual( key, L"ServiceBinary")) {
+			rawPath = {std::move( install), ordinal, binary.substr( 2U)} ;
+			return 0U ;
+		}
+	}
+
+	return unsupported ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 読取り専用HINFから一つの音声コンポーネントが持つ作用を確認します
+ * @param[in] inf 元INFまたは同梱INFを連結したHINFです
+ * @param[in] selected 同じ元INFの実選択です
+ * @param[out] effects 各コピーと共有登録を同じ実選択へ結合した結果です
+ * @param[in,out] rawPaths 連結前の元DIRID 13の物理行です。連結後はnullptrです
+ * @return 全作用を読み取れた場合0、その他はHRESULTです
+ * @note 元媒体のバイトとCAT所属は呼出し側で確認します
+ */
+//------------------------------------------------------------------------------
+NativeError readSelectedComponentEffects( HINF inf, const OfficialInfPackage &selected,
+										 SelectedComponentInfEffects			&effects,
+										 std::vector<ScopedComponentStoreField> *rawPaths)
+{
+	const auto unsupported = nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;	// 閉じていない元選択です
+	OfficialInfInstallInventory inventory ;									// 同じ実選択が持つコピー一覧を読み取ります
+	// Windowsの元の読取りエラーを取得します
+	const auto					inventoryError =
+		readWindowsDriverScopeReferences( inf, selected, inventory, rawPaths == nullptr) ;
+	// 未知の付属節を通常のコンポーネントの起動作用へ含めません
+	if( inventoryError != 0U ||
+	   !onlyComponentServiceSection( inf, inventory.selectedInstallSection)) {
+		return inventoryError != 0U ? inventoryError : unsupported ;
+	}
+
+	const auto	&section = inventory.selectedInstallSection ;	// Windowsが選んだ同じ元の節です
+	std::wstring include ;										// 単一のWindows標準INF名を読み取ります
+	INFCONTEXT	 layout{} ;										// 追加の外部レイアウト依存を検出します
+	// 既知のInclude・AddReg・CopyFilesの一行ずつからだけ元作用を読み取ります
+	if( SetupFindFirstLineW( inf, L"Version", L"LayoutFile", &layout) ||
+	   SetupGetLineCountW( inf, section.c_str()) != 3L ||
+	   readRequiredServiceField( inf, section, L"Include", include) != 0 ||
+	   !stringsEqual( include, L"wdmaudio.inf") || inventory.references.empty() ||
+	   inventory.references.size() > 16U) {
+		return unsupported ;
+	}
+
+	INFCONTEXT registry{} ;		// 元のAddReg行と各登録節の名前です
+	INFCONTEXT duplicate{} ;	// 複数AddRegやCopyFilesで三行の形だけを満たす入力を検出します
+	INFCONTEXT copyFiles{} ;	// 同じ元選択にある一つのコピー指示です
+	// 三行がそれぞれ別の既知作用であることを確認します
+	if( !SetupFindFirstLineW( inf, section.c_str(), L"AddReg", &registry) ||
+	   SetupFindNextMatchLineW( &registry, L"AddReg", &duplicate) ||
+	   !SetupFindFirstLineW( inf, section.c_str(), L"CopyFiles", &copyFiles) ||
+	   SetupFindNextMatchLineW( &copyFiles, L"CopyFiles", &duplicate)) {
+		return unsupported ;
+	}
+
+	const auto parentEnd = selected.infRelativePath.find_last_of( L'\\') ;	// 元INFの親の区切りです
+	// 同じ元INFの親だけを媒体の解決に借用します
+	const auto parent = parentEnd == selected.infRelativePath.npos
+							? std::wstring_view{}
+							: std::wstring_view( selected.infRelativePath).substr( 0U, parentEnd) ;
+	std::vector<WindowsDriverCopy> copies ;	// 元選択で重複せずに解決した同名コピーです
+	effects.installSection = section ;
+	// 同一INFの明示節と同じ場所のDIRID 13だけを解決します
+	for( const auto &reference : inventory.references) {
+		std::uint32_t dirid{} ;	// 元の明示配置先です
+		// 既定宛先や別の節にあるコピーを拾わず、元配置に副ディレクトリを追加しません
+		if( reference.kind != OfficialInfInstallReferenceKind::LOCAL_SECTION ||
+		   !stringsEqual( reference.section, section) || !reference.targetPresent ||
+		   readRequiredServiceScalar( inf, L"DestinationDirs", reference.target.c_str(), dirid) !=
+			   0 ||
+		   dirid != 13U) {
+			return unsupported ;
+		}
+
+		INFCONTEXT copy{} ;	// 元コピー節の全行を開きます
+		// 読取不能や空のコピー節を成功としません
+		if( !SetupFindFirstLineW( inf, reference.target.c_str(), nullptr, &copy)) {
+			return unsupported ;
+		}
+
+		// リネーム・一時名・フラグを持たない同名コピーだけを扱います
+		DWORD ordinal{} ;	// 元コピー節の全行の位置です
+		// 同じ節で解決する各ファイルを元バイトに結びます
+		do {
+			std::wstring leaf ;	// 同じDIRID 13の単独ファイル名です
+			// 余分な作用と過大なコピー集合を拒否します
+			if( copies.size() >= 128U || SetupGetFieldCount( &copy) != 1U ||
+			   readInfField( copy, 1U, leaf) != 0) {
+				return unsupported ;
+			}
+
+			WindowsDriverCopy made ;	// 元媒体から解決した一つの実配置です
+			const auto		  copyError =
+				resolveWindowsDriverCopy( inf, parent, reference.target, leaf, leaf,
+										 made) ;	// 元コピー宣言の診断です
+			// 元媒体と同じ名前で、当該パッケージの直下へ配置するDLLまたはEXEに限ります
+			if( copyError != 0U || made.dirid != 13 || !stringsEqual( made.target, L".\\" + leaf) ||
+			   !stringsEqual( made.source, joinRelativePath( parent, leaf)) ||
+			   (lowerExtension( leaf) != L".dll" && lowerExtension( leaf) != L".exe")) {
+				return copyError != 0U ? copyError : unsupported ;
+			}
+
+			// 同じ宛先への複数宣言を単一の署名ファイルへまとめないようにします
+			if( std::ranges::any_of( copies, [&]( const auto &prior) {
+				   return stringsEqual( prior.target, made.target) ;
+			   })) {
+				return nativeErrorFromWin32( ERROR_DUP_NAME) ;
+			}
+
+			effects.sourceFiles.push_back( made.source) ;
+			copies.push_back( std::move( made)) ;
+			// 連結前の元構文に、キーと別名のない単独ファイル名を要求します
+			if( rawPaths) {
+				rawPaths->push_back( {reference.target, ordinal, std::move( leaf), true}) ;
+			}
+
+			++ordinal ;
+		} while( SetupFindNextLine( &copy, &copy)) ;
+	}
+
+	ScopedComponentStoreField servicePath ;	// 元サービスにある展開前の必須パスです
+	// 同じ選択から実在する一つのサービスを読みます
+	auto					  error = readComponentService( inf, effects, servicePath) ;
+	// 不明なサービス作用を副次的なCOM登録の成功で上書きしません
+	if( error != 0U) {
+		return error ;
+	}
+
+	// 連結前だけ元バイトの対応行を検査するための位置を保存します
+	if( rawPaths) {
+		rawPaths->push_back( std::move( servicePath)) ;
+	}
+
+	const auto fields = SetupGetFieldCount( &registry) ;	// 同じAddReg行が参照する全節です
+	// 空または過大な参照から共有COM取得を進めません
+	if( fields == 0U || fields > 16U) {
+		return unsupported ;
+	}
+
+	std::vector<std::wstring> priorSections ;	// 同じ登録節を複数回使う作用を検出します
+	// 元の全登録節を一つずつ同包のコピーと照合します
+	for( DWORD index = 1U; index <= fields; ++index) {
+		std::wstring target ;	// 同じINFの一つのAddReg節名です
+		// 欠落した参照、名寄せできない場合、重複した適用を拒否します
+		if( readInfField( registry, index, target) != 0 ||
+		   !validInstallInventorySectionName( target) || !appendUnique( priorSections, target)) {
+			return unsupported ;
+		}
+
+		error = readComponentComSection( inf, target, copies, effects, rawPaths) ;
+		// 選択の一部の正常値だけでは共有作用は成立しません
+		if( error != 0U) {
+			return error ;
+		}
+	}
+
+	return effects.comWrites.empty() ? unsupported : 0U ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 保護済み元INFのクラス、選択作用と未展開の配置指定を照合します
+ * @param[in] inf 同じ元バイトから開いた読取専用ハンドルです
+ * @param[in] bytes 同じ元INFの保持中の全バイトです
+ * @param[in] selected 元Modelsで確定した同じ選択です
+ * @param[out] origin 読んだ作用です。失敗時は呼出し側で破棄します
+ * @return 全作用と原構文が一致した場合0、その他はHRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError readOriginalComponentEffects( HINF inf, std::span<const std::byte> bytes,
+										 const OfficialInfPackage	 &selected,
+										 SelectedComponentInfEffects &origin)
+{
+	// Windowsが定義する元クラスの完全な組です
+	constexpr std::array<std::wstring_view, 2U> SOFTWARE_COMPONENT{
+		L"SoftwareComponent", L"{5c4c3332-344d-483c-8739-259e934c9cc8}"} ;
+	// 別のクラスが持つCOM・サービス作用を同じ子機器の更新として扱いません
+	if( validateSetupClassPair( inf, SOFTWARE_COMPONENT) != 0U) {
+		return nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;
+	}
+
+	std::vector<ScopedComponentStoreField> rawPaths ;	// 元DIRID 13を確認する物理行です
+	// 元選択の診断です
+	const auto error = readSelectedComponentEffects( inf, selected, origin, &rawPaths) ;
+	// 読めた値だけで完全な作用を確定しません
+	if( error != 0U) {
+		return error ;
+	}
+
+	MaintenanceInfByteProof raw ;	// 同じ署名済み元INFの展開前の構文です
+	// SetupAPIで同じ文字列になる裸のパスと元のDIRIDを区別します
+	if( !raw.matchesScopedComponentStoreFields( bytes, rawPaths)) {
+		return nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;
+	}
+
+	return 0U ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Windows標準音声INFを連結して読み直し、同じ元作用へ結びます
+ * @param[in] workspace Windows標準INFの読み取り条件を保持する管理者領域です
+ * @param[in] inf 連結前の元INFハンドルです。この呼出しで標準INFを連結します
+ * @param[in] selected 元Modelsで確定した同じ選択です
+ * @param[in,out] origin 元INF単体の作用です。成功時は標準INFの証拠も保持します
+ * @return 標準INFの連結と全作用の一致で0、その他はHRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError verifyComponentInboxEffects( const OfficialDownloadWorkspace &workspace, HINF inf,
+										const OfficialInfPackage	&selected,
+										SelectedComponentInfEffects &origin)
+{
+	std::wstring inboxHash ;	// 固定した標準INFのハッシュです
+	std::wstring inboxStore ;	// 標準INFの真正性を確認したStoreの原位置です
+	const auto	 error = inf_dependency_native_detail::inspectProtectedAudioInf(
+		  workspace,
+		  [&]( const std::wstring &published, std::wstring_view store,
+			  std::span<const std::byte> bytes) -> NativeError {
+			  const auto hashError = computeFileSha256( published, inboxHash) ;
+			  // 同じ検査中に保持した標準INFの実ハッシュです
+			  // 標準INFの元バイトを記録できなければ連結しません
+			  if( hashError != 0U) {
+				  return hashError ;
+			  }
+
+			  inboxStore = store ;
+			  // 署名検証が保持した同じバイトを一時コピーへ渡すため、符号なしバイトへ見るだけです
+			  const std::span<const std::uint8_t> storeBytes(
+				  reinterpret_cast<const std::uint8_t *>( bytes.data()), bytes.size()) ;
+			  return inspectProtectedInfCopy(
+				  L"wdmaudio.inf", storeBytes, inboxHash,
+				  [&]( const std::wstring &dependency) -> NativeError {
+					  const UniqueInf inbox(
+						  SetupOpenInfFileW( dependency.c_str(), nullptr,
+											INF_STYLE_WIN4 | INF_STYLE_CACHE_DISABLE, nullptr)) ;
+					  // 同梱INF単独の付属節も確認します
+					  // 連結の検索順で隠れる別の付属作用を確認します
+					  if( inbox.get() == INVALID_HANDLE_VALUE ||
+						 !onlyComponentServiceSection( inbox.get(), origin.installSection)) {
+						  return nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;
+					  }
+
+					  // 元INFの別ハンドルに同じ検査済みコピーを明示的に連結します
+					  if( !SetupOpenAppendInfFileW( dependency.c_str(), inf, nullptr)) {
+						  return nativeErrorFromWin32( GetLastError()) ;
+					  }
+
+					  SelectedComponentInfEffects appended ;	// 連結後に同じ原選択から読んだ全作用です
+					  const auto				  readError =
+						  readSelectedComponentEffects( inf, selected, appended, nullptr) ;
+					  // メタデータ全体ではなく、選択に使う媒体・宛先・配布作用を確認します
+					  return readError != 0U	  ? readError
+							 : appended == origin ? 0U
+												  : nativeErrorFromWin32( ERROR_RETRY) ;
+				  }) ;
+		  }) ; // 標準INFの固定中だけ元INFとその読取り状態を借用します
+	// 連結後の読取りと標準INFの終了時再照合の両方を必要とします
+	if( error != 0U) {
+		return error ;
+	}
+
+	origin.inboxSha256 = std::move( inboxHash) ;
+	origin.inboxStore  = std::move( inboxStore) ;
+	return 0U ;
+}
+} // namespace
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 音声子機器の実選択と全作用が、Windows標準INFを連結しても変わらないことを照合します
+ * @param[in] workspace 元の署名閉包を保つ管理者領域です
+ * @param[in] entries 同じ元CATに結合した全参照の実サイズとハッシュです
+ * @param[in] archiveEntries 閉包を抽出した元アーカイブの全通常ファイル一覧です
+ * @param[in] selected 同じ元モデルのパッケージと基本節です。実節が空ならWindowsの現選択を使います
+ * @param[out] effects 署名済み媒体、サービス、COMと標準INFの証拠です。失敗時は空です
+ * @return 全作用の読み取り成功時0、その他はHRESULTです
+ * @pre 呼出し側で同じ元アーカイブと署名済み対象行を照合します
+ * @note 元バイトと標準INFは読取り専用です。現用の所有検証や導入は行いません
+ */
+//------------------------------------------------------------------------------
+NativeError verifySelectedComponentInfEffects( const OfficialDownloadWorkspace  &workspace,
+											  std::span<const OfficialZipEntry> entries,
+											  std::span<const OfficialZipEntry> archiveEntries,
+											  const OfficialInfPackage		   &selected,
+											  SelectedComponentInfEffects	   &effects)
+{
+	effects = {} ;
+	const auto unsupported =
+		// 端末に適用できない条件です
+		nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;
+	// 正式な音声子と閉じた元アーカイブだけを読み、別の役割へ作用を広げません
+	if( workspace.protectionMode() != OfficialWorkspaceMode::ADMINISTRATOR ||
+	   selected.role != DriverPlanRole::DRIVER_COMPONENT ||
+	   (!selected.selectedInstallSection.empty() &&
+		!validInstallInventorySectionName( selected.selectedInstallSection)) ||
+	   !validInstallInventorySectionName( selected.selectedBasicSection) ||
+	   !selected.requiredComponents.empty() || !selected.requiredInfPaths.empty() ||
+	   !selected.activeRequiredInfPaths.empty() || !selected.unresolvedCopyInfPaths.empty() ||
+	   selected.hasUnassessedProgramReferences || entries.empty() || entries.size() > 32768U ||
+	   archiveEntries.empty() || archiveEntries.size() > 32768U ||
+	   !containsEntry( archiveEntries, selected.infRelativePath)) {
+		return unsupported ;
+	}
+
+	// 元の抽出対象に入らない場所も含め、同名INFを標準INFと取り違えません
+	if( std::ranges::any_of( archiveEntries, []( const auto &entry) {
+		   const auto separator =
+			   // 元アーカイブの葉位置です
+			   entry.relativePath.find_last_of( L"\\/") ;
+		   return stringsEqual(
+			   std::wstring_view( entry.relativePath)
+				   .substr( separator == entry.relativePath.npos ? 0U : separator + 1U),
+			   L"wdmaudio.inf") ;
+	   })) {
+		return nativeErrorFromWin32( ERROR_DUP_NAME) ;
+	}
+
+	try {
+		// 実選択と同じ位置のハッシュ付き元INFを確定します
+		const auto entry =
+			std::ranges::find( entries, selected.infRelativePath, &OfficialZipEntry::relativePath) ;
+		// 公式Modelsを持つ場合も、元選択が元バイトと同じであることを確認します
+		if( entry == entries.end() || entry->sha256.size() != 64U ||
+		   (selected.scopedModels && selected.scopedModels->infSha256 != entry->sha256)) {
+			return static_cast<NativeError>( TRUST_E_BAD_DIGEST) ;
+		}
+
+		const auto path = workspace.path( selected.infRelativePath) ;	// 同じ保護領域内の位置です
+		OfficialMappedFile pinned ;										// 連結前後で元INFの書換えを防ぎます
+		// 元バイトの固定とハッシュ照合を同じ保持範囲で行います
+		auto			   error = pinned.open( path, 4U * 1024U * 1024U) ;
+		// 元INFを固定できた場合だけ登録の参照検査を進めます
+		if( error == 0U) {
+			error = verifyOfficialFileMetadata( path, {entry->uncompressedSize, entry->sha256}) ;
+		}
+
+		// 保護した同じ元バイトを読めない場合に既存選択で補完しません
+		if( error != 0U) {
+			return error ;
+		}
+
+		// 元署名のINFだけを読むハンドルです
+		const UniqueInf inf( SetupOpenInfFileW( path.c_str(), nullptr,
+											  INF_STYLE_WIN4 | INF_STYLE_CACHE_DISABLE, nullptr)) ;
+		// 固定済みの元INFを開けない場合は元診断を返します
+		if( inf.get() == INVALID_HANDLE_VALUE) {
+			return nativeErrorFromWin32( GetLastError()) ;
+		}
+
+		auto resolved = selected ;	// 元Modelsから確定した基本節と同じ実節を保持します
+		// 元基本節が署名行で確定している場合にも、現在Windowsの実在する節を使います
+		if( resolved.selectedInstallSection.empty()) {
+			error = selectInstallInventorySection( inf.get(), resolved.selectedBasicSection,
+												  resolved.selectedInstallSection) ;
+			// 実節を特定できない場合は元作用を推測しません
+			if( error != 0U) {
+				return error ;
+			}
+		}
+
+		SelectedComponentInfEffects origin ;	// 元INF単独で確定した作用です
+		error = readOriginalComponentEffects( inf.get(), pinned.bytes(), resolved, origin) ;
+		// 署名に加えて元の構文と選択作用が成立した場合だけ先へ進みます
+		if( error != 0U) {
+			return error ;
+		}
+
+		// 元INF、CATと全参照の真正性を選択の構文検査から独立して確認します
+		error = verifyWindowsInfPackageIntegrity( workspace, selected) ;
+		// 元署名と全メンバーを確認できない場合、同梱の評価で補完しません
+		if( error != 0U) {
+			return error ;
+		}
+
+		// 同じ選択が直接使うファイルも閉包の原サイズ・ハッシュに照合します
+		for( const auto &source : origin.sourceFiles) {
+			// 元INFの署名検査で証明した全参照以外に元媒体を広げません
+			if( std::ranges::none_of( selected.sourceFiles, [&source]( const auto &path) {
+				   return stringsEqual( path, source) ;
+			   })) {
+				return nativeErrorFromWin32( ERROR_FILE_NOT_FOUND) ;
+			}
+
+			const OfficialZipEntry *member{} ;	// 元媒体まで検査した場合だけ一時借用します
+			error = verifyScopedArchiveSource( workspace, entries, source, member, false) ;
+			// 置き換えられた媒体を選択作用の結果へ入れません
+			if( error != 0U) {
+				return error ;
+			}
+		}
+
+		error = verifyComponentInboxEffects( workspace, inf.get(), resolved, origin) ;
+		// 連結前後の作用が変わった場合は元証拠を発行しません
+		if( error != 0U) {
+			return error ;
+		}
+
+		origin.infSha256 = entry->sha256 ;
+		effects			 = std::move( origin) ;
+		return 0U ;
+	} catch( const std::bad_alloc &) {
+		return E_OUTOFMEMORY ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元の旧登録と一致する固定バイトから、実選択のファイル・サービス・COMを読み取ります
+ * @param[in] workspace 標準音声INFの検査に使用する同一端末の管理者保護領域です
+ * @param[in] bytes 元Storeと公開INFで一致した固定元INFの全バイトです
+ * @param[in] infSha256 同じ登録済み元INFの完全SHA-256です
+ * @param[in] selected 元INFの単独名と旧Modelsが選ぶ基本節・実節です
+ * @param[out] effects 旧実選択の作用です。失敗時は空です
+ * @return 元構文と連結前後の作用が一致した場合0、その他はHRESULTです
+ * @pre 呼出し側で旧登録・実節とCATを固定し、隣接する同名標準INFの不存在を確認します
+ * @note 選択された全媒体の元CAT所属は現用の読取り側で別に確認します
+ */
+//------------------------------------------------------------------------------
+NativeError readProtectedRegisteredComponentInfEffects( const OfficialDownloadWorkspace &workspace,
+													   std::span<const std::uint8_t>	bytes,
+													   std::wstring_view				infSha256,
+													   const OfficialInfPackage		   &selected,
+													   SelectedComponentInfEffects	   &effects)
+{
+	effects = {} ;
+	// 同じ旧登録の単独INFと確定済みの実選択だけを一時解析に渡します
+	if( workspace.protectionMode() != OfficialWorkspaceMode::ADMINISTRATOR ||
+	   selected.role != DriverPlanRole::DRIVER_COMPONENT ||
+	   selected.infRelativePath.find_first_of( L"\\/") != selected.infRelativePath.npos ||
+	   !validInstallInventorySectionName( selected.selectedBasicSection) ||
+	   !validInstallInventorySectionName( selected.selectedInstallSection)) {
+		return E_INVALIDARG ;
+	}
+
+	try {
+		SelectedComponentInfEffects origin ;	// 元作用と依存が確定するまで外部へ渡しません
+		const auto					error = inspectProtectedInfCopy(
+			 selected.infRelativePath, bytes, infSha256,
+			 [&]( const std::wstring &copy) -> NativeError {
+				 const UniqueInf inf( SetupOpenInfFileW( copy.c_str(), nullptr,
+																	   INF_STYLE_WIN4 | INF_STYLE_CACHE_DISABLE,
+																	   nullptr)) ;	// 一時コピーの解析です
+				 // 旧INFの保護コピーを開けない場合は他の登録値を採用しません
+				 if( inf.get() == INVALID_HANDLE_VALUE) {
+					 return nativeErrorFromWin32( GetLastError()) ;
+				 }
+
+				 const auto original = readOriginalComponentEffects(
+					 // 保持中の元構文の診断です
+					 inf.get(), std::as_bytes( bytes), selected, origin) ;
+				 // 元作用の全体を読めた場合だけ標準INFの連結前後を比較します
+				 return original == 0U
+											? verifyComponentInboxEffects( workspace, inf.get(), selected, origin)
+											: original ;
+			 }) ; // 旧INFの固定期間だけ読取り結果と選択を借用します
+		// 完全な旧作用の確認前に部分結果を返しません
+		if( error != 0U) {
+			return error ;
+		}
+
+		origin.infSha256 = infSha256 ;
+		effects			 = std::move( origin) ;
+		return 0U ;
+	} catch( const std::bad_alloc &) {
+		return E_OUTOFMEMORY ;
 	}
 }
 
@@ -21526,10 +23631,16 @@ NativeError verifySelectedScopedNetworkInfEffects( const OfficialDownloadWorkspa
 				return unsupported ;
 			}
 
-			error = (*inboxNeeds)( install.inventory) ;
+			ScopedNetInboxDependency kind{} ;	// 現端末で照合した同梱作用の種別
+			error = (*inboxNeeds)( install.inventory, kind) ;
 			// 同梱INF・実コピー・現在サービスの不成立を旧内容検査で補完しません
 			if( error != 0U) {
 				return error ;
+			}
+
+			// 現端末状態の照合が整った仮想バスの証拠だけを端末の作用へ使用する
+			if( kind != ScopedNetInboxDependency::WIFI_BUS) {
+				return unsupported ;
 			}
 
 			install.wifiBusNeedsVerified = true ;

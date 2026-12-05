@@ -2,7 +2,7 @@
 /**
  * @file signed_index_scan.cpp
  * @brief 通常worker scanの全batchと協調期限を管理します
- * @version 01.34.01
+ * @version 01.48.00
  * @date 2026/10/11
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -61,6 +61,22 @@
  * Ver.01.33.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
  * Ver.01.34.00 Shunji Ogawa  2026/11/27  二段の公式規約を取得・再検査前の同一操作へ結合
  * Ver.01.34.01 Shunji Ogawa  2026/11/27  取得直後と再照合で同じ元配布形式を使用
+ * Ver.01.35.00 Shunji Ogawa  2026/11/29  Catalog専用照合を通常検索と同じ上限と取消しへ接続
+ * Ver.01.36.00 Shunji Ogawa  2026/11/29  通常照合の結果を保持してASUS機種別の固定入口を読む
+ * Ver.01.37.00 Shunji Ogawa  2026/11/29  ASUS元行を機種・OS・期限と完全Hardware IDへ照合
+ * Ver.01.38.00 Shunji Ogawa  2026/11/29  元行と端末を一回の検査タスクへ結合して再観測
+ * Ver.01.39.00 Shunji Ogawa  2026/11/29  元行が指定するローカルZIPの実内容を一回だけ検査
+ * Ver.01.40.00 Shunji Ogawa  2026/11/29  元端末と検査済みINFを読み取り専用のWindows順位判定へ接続
+ * Ver.01.41.00 Shunji Ogawa  2026/11/29  通常検索に二段規約の取得と原領域の端末照合を追加
+ * Ver.01.42.00 Shunji Ogawa  2026/11/29  公式Catalog別配布の照合を通常検索と共有上限へ接続
+ * Ver.01.43.00 Shunji Ogawa  2026/11/29  明示取得の直前にメーカーの置換候補の元端末属性を検査
+ * Ver.01.43.01 Shunji Ogawa  2026/12/01  通常索引の打切り前に先行認証した機種別索引を照合
+ * Ver.01.44.00 Shunji Ogawa  2026/12/02  通常照合で属性欠損を集約して元診断件数を保持
+ * Ver.01.45.00 Shunji Ogawa  2026/12/02  配置付きSFXの専用本文を同じ通常検索に照合
+ * Ver.01.45.01 Shunji Ogawa  2026/12/02  配置付きSFXの検査済みファイル数を詳細通知へ反映
+ * Ver.01.46.00 Shunji Ogawa  2026/12/03  公式v3音声子の元CABを取得した通常経路で検査
+ * Ver.01.47.00 Shunji Ogawa  2026/12/03  音声子の作用検査の元診断を取得結果に保持
+ * Ver.01.48.00 Shunji Ogawa  2026/12/04  公式Store関連付けの取得を専用内容検査へ接続
  * </pre>
  *
  * @note Crypto・schema・端末照合は既存の共通実装へ委譲します
@@ -68,6 +84,7 @@
  */
 //------------------------------------------------------------------------------
 #include "platform/signed_index_scan.h"
+#include "platform/asus_system_identity.h"
 #include "platform/provider_worker_index_internal.h"
 #include "platform/signed_index_acquisition_adapter_internal.h"
 #include "platform/signed_index_wix_content.h"
@@ -76,6 +93,7 @@
 #include "platform/official_download_grant.h"
 #include "platform/official_download_workspace.h"
 #include "platform/common_driver_package.h"
+#include "platform/signed_index_copy_inf_content.h"
 #include "platform/official_file_verifier.h"
 #include "platform/official_inf_metadata_extraction.h"
 #include "platform/official_mapped_file.h"
@@ -88,6 +106,8 @@
 #include <utility>
 #include <algorithm>
 #include <windows.h>
+#include <objbase.h>
+#include <winrt/base.h>
 
 namespace drivercrate {
 
@@ -208,14 +228,16 @@ public:
 	 * @param[in] services 固定service
 	 * @param[in] cancellation 操作限定取消し
 	 * @param[in] deadline 全operation期限
-	 * @param[in,out] summary 全operation件数
+	 * @param[in] maximumCalls 同operationの残りから割り当てたcallback上限
+	 * @param[in,out] calls この範囲で実行したcallback件数
 	 */
 	LimitedResolver( const IndexPublicIdResolver					 &inner,
 					const provider_worker_index_detail::Services &services,
 					const ProviderScanCancellation				 &cancellation,
-					std::chrono::steady_clock::time_point deadline, IndexScanSummary &summary)
+					std::chrono::steady_clock::time_point deadline, std::size_t maximumCalls,
+					std::size_t &calls)
 		: inner_( inner), services_( services), cancellation_( cancellation), deadline_( deadline),
-		  summary_( summary), batchDeadline_( deadline)
+		  maximumCalls_( maximumCalls), calls_( calls), batchDeadline_( deadline)
 	{
 	}
 	/**
@@ -250,6 +272,22 @@ public:
 								   present, true) ;
 	}
 
+	/**
+	 * @brief 公式Catalogの端末属性照合を通常の呼出し予算と取消しに結びます
+	 * @param[in] publishedId 同じ公開対象表とModels行に載る公表Hardware IDです
+	 * @param[in] classGuid 元Catalog配布のClassGUIDです
+	 * @param[in] context 元scanとinventoryの照合contextです
+	 * @param[in] present 同期中に借用する同scanの全present opaqueです
+	 * @return 元照合状態と証拠です。停止・上限到達時は未完了です
+	 */
+	[[nodiscard]] IndexPublicIdResolution resolveCatalogId(
+		std::string_view publishedId, std::string_view classGuid, IndexLookupContext context,
+		std::span<const std::wstring> present) const override
+	{
+		return resolveWithinBudget( IndexPnpIdKind::HARDWARE, publishedId, classGuid, context,
+								   present, true, true) ;
+	}
+
 private:
 	/**
 	 * @brief 各照合を同じ呼出し予算・期限・取消しへ結ぶ
@@ -259,23 +297,26 @@ private:
 	 * @param[in] context 同scan context
 	 * @param[in] present 同scanの完全なpresent opaque
 	 * @param[in] hardwareOnly HardwareIdsだけを使う照合のときtrue
+	 * @param[in] catalogScope 認証済みCatalog用途の専用照合のときtrue
 	 * @return 元callbackの同期結果。期限または取消し到達時は証拠を破棄した未完了結果
 	 */
 	[[nodiscard]] IndexPublicIdResolution resolveWithinBudget(
 		IndexPnpIdKind kind, std::string_view publishedId, std::string_view classGuid,
-		IndexLookupContext context, std::span<const std::wstring> present, bool hardwareOnly) const
+		IndexLookupContext context, std::span<const std::wstring> present, bool hardwareOnly,
+		bool catalogScope = false) const
 	{
 		// 取消し・期限・全operation callback上限後に秘密照合を開始しません
-		if( stopped() || summary_.resolverCalls >= services_.maximumCalls) {
+		if( stopped() || calls_ >= maximumCalls_) {
 			return {.context = context,
 					.error	 = static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_TIMEOUT))} ;
 		}
 
-		++summary_.resolverCalls ;
+		++calls_ ;
 		auto result =
 			// 指定された照合区分を内側の同じ入口へ渡す
-			hardwareOnly ? inner_.resolveHardwareId( publishedId, classGuid, context, present)
-						 : inner_.resolve( kind, publishedId, classGuid, context, present) ;
+			catalogScope   ? inner_.resolveCatalogId( publishedId, classGuid, context, present)
+			: hardwareOnly ? inner_.resolveHardwareId( publishedId, classGuid, context, present)
+						   : inner_.resolve( kind, publishedId, classGuid, context, present) ;
 		// 同期callback中の取消しや期限到達を正の関係へ昇格しません
 		if( stopped()) {
 			result.completed = false ;
@@ -330,8 +371,10 @@ private:
 	const ProviderScanCancellation				 &cancellation_ ;
 	/// 全operationの単調期限
 	std::chrono::steady_clock::time_point		  deadline_ ;
-	/// 同workerだけが更新する非機密件数
-	IndexScanSummary							 &summary_ ;
+	/// 同operationの残りから割り当てたcallback上限
+	const std::size_t							  maximumCalls_ ;
+	/// 同workerだけが更新するこの範囲のcallback件数
+	std::size_t									 &calls_ ;
 	/// 同全体期限以内に固定した一batchの協調期限です
 	std::chrono::steady_clock::time_point		  batchDeadline_ ;
 } ;
@@ -392,8 +435,209 @@ void SignedIndexScanSession::invalidate() noexcept
 	limits_				= {} ;
 	preparationSummary_ = {} ;
 	batches_.clear() ;
+	asusDeviceMatches_.clear() ;
 	resolver_.reset() ;
 	snapshot_.reset() ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じscanの基板確認後に機種別索引を認証し、端末照合に必要な元条件を返します
+ * @param[in] services 同じworkerの端末観測、取得、時計です
+ * @param[in] parent 同じスキャンが認証した親GZipです
+ * @param[out] board 認証成功時に端末内で観測した型番とOSを使用します
+ * @param[in] deadline 通常索引と同じ操作の単調期限です
+ * @param[in] cancellation 同じ操作の協調取消しです
+ * @return 対象外や個別取得の失敗を含む匿名観測です
+ */
+//------------------------------------------------------------------------------
+AsusModelZipScanObservation SignedIndexScanSession::fetchAsusModelZip(
+	const provider_worker_index_detail::Services &services,
+	const AuthenticatedIndexAssetBytes &parent, AsusSupportPageRequest &board,
+	const std::chrono::steady_clock::time_point deadline,
+	const ProviderScanCancellation			   &cancellation) noexcept
+{
+	AsusModelZipScanObservation observation ;	// 機種や元本文を含めず端末観測と取得の終端を分けます
+	try {
+		// 同じ端末のOSを確定できない場合は通信を行いません
+		if( !host_ || host_->context != context_ ||
+		   host_->observation.state != WindowsHostObservationState::OBSERVED ||
+		   !host_->observation.value) {
+			observation.error = HRESULT_FROM_WIN32( ERROR_NOT_FOUND) ;
+			return observation ;
+		}
+
+		const auto &platform = *host_->observation.value ;	// 同じscanで確認した完全なOS情報です
+		// 対応するWindowsクライアントx64と版2の親だけで基板観測へ進みます
+		if( platform.productType != VER_NT_WORKSTATION ||
+		   platform.nativeArchitecture != PROCESSOR_ARCHITECTURE_AMD64 ||
+		   platform.majorVersion != 10U || platform.minorVersion != 0U ||
+		   platform.buildNumber < 10240U || parent.manifest().data().schemaVersion != 2U) {
+			return observation ;
+		}
+
+		observation.error = services.asusBoard( board, observation.eligible) ;
+		// 未確認の基板や読取りエラーから機種別索引を要求しません
+		if( observation.error != 0 || !observation.eligible) {
+			observation.eligible = false ;
+			return observation ;
+		}
+
+		const std::wstring_view osName = platform.buildNumber >= 22000U
+											 ? L"Windows 11 64-bit"
+											 : L"Windows 10 64-bit" ;	// 同scanで観測したOS区分です
+		// 基板の再読取りが別OS区分を返したときは元操作内で再解釈しません
+		if( board.model.empty() || board.osName != osName) {
+			observation.eligible = false ;
+			observation.error	 = HRESULT_FROM_WIN32( ERROR_INVALID_DATA) ;
+			return observation ;
+		}
+
+		// 通常索引の照合に使った期限を機種別の追加通信で延長しません
+		if( services.monotonic() >= deadline) {
+			observation.refreshStatus = IndexRefreshStatus::TIMED_OUT ;
+			observation.error		  = HRESULT_FROM_WIN32( ERROR_TIMEOUT) ;
+			return observation ;
+		}
+
+		auto fetched = services.refreshAsusModelZip(
+			parent, asusModelZipCache_ ? &*asusModelZipCache_ : nullptr, deadline,
+			cancellation) ;	// 機種名や端末IDを渡さず、親と固定の配布先を使います
+		observation.refreshStatus		 = fetched.status ;
+		observation.error				 = fetched.error ;
+		observation.httpStatus			 = fetched.httpStatus ;
+		observation.sends				 = fetched.sends ;
+		observation.authenticatedRecords = fetched.index ? fetched.index->records().size() : 0U ;
+		asusModelZipCache_				 = std::move( fetched.index) ;
+	} catch( const std::bad_alloc &) {
+		observation.error = E_OUTOFMEMORY ;
+	} catch( ...) {
+		observation.error = E_UNEXPECTED ;
+	}
+
+	return observation ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ機種・OSの有効行をWindowsの完全Hardware IDへ照合します
+ * @param[in] boardModel 同scanで確認したASUS基板の型番です
+ * @param[in] os 同scanのクライアントOS区分です
+ * @param[in] resolver 同scanと同予算に結んだ端末内照合です
+ * @param[in] present 同スキャンの元端末集合です
+ * @param[in] services 信頼UTCと単調期限の観測です
+ * @param[in] deadline 同じ操作の有効な単調期限です
+ * @param[in] cancellation 同じ操作の停止確認です
+ * @param[in,out] observation 匿名件数です。照合成功と元の不足を区別します
+ */
+//------------------------------------------------------------------------------
+void SignedIndexScanSession::matchAsusModelZipRows(
+	const std::wstring_view boardModel, const AsusModelDriverZipOs os,
+	const IndexPublicIdResolver &resolver, const std::span<const std::wstring> present,
+	const provider_worker_index_detail::Services &services,
+	const std::chrono::steady_clock::time_point	  deadline,
+	const ProviderScanCancellation &cancellation, AsusModelZipScanObservation &observation)
+{
+	const auto				   &index = *asusModelZipCache_ ;	// この操作で再認証した元本文です
+	const auto					rows  = index.records() ;		// 元行の署名順と元期限を維持します
+	std::set<std::wstring_view> devices ;						// 元の端末集合から借りる照合範囲です
+	devices.insert( present.begin(), present.end()) ;
+	// 他機種や他OS、期限に合わない行をWindows照合には渡しません
+	for( std::size_t rowIndex = 0U; rowIndex < rows.size(); ++rowIndex) {
+		const auto &row	  = rows[rowIndex] ;	// 署名済みの元配布と照合値です
+		const auto &match = row.deviceMatch ;	// 元行の検査で抽出した機種・OS・公開Hardwareです
+		// 大小文字以外を変形せず、基板の型番全体を公開機種へ照合します
+		if( match.os != os ||
+		   CompareStringOrdinal( match.model.data(), static_cast<int>( match.model.size()),
+								boardModel.data(), static_cast<int>( boardModel.size()),
+								TRUE) != CSTR_EQUAL) {
+			continue ;
+		}
+
+		++observation.scopedRecords ;
+		const auto now = services.utc() ;	// 元の機種別署名と同じ信頼UTCです
+		// 時刻不明・逆行・取消しを正常な不一致へ換算しません
+		if( !now || *now < index.manifest().publishedAtUtc || (cancellation && cancellation()) ||
+		   services.monotonic() >= deadline) {
+			++observation.unconfirmedRecords ;
+			continue ;
+		}
+
+		// 別行の失効で、まだ有効な候補を破棄しません
+		if( *now >= row.validUntilUtc || *now >= index.manifest().expiresAtUtc) {
+			++observation.expiredRecords ;
+			continue ;
+		}
+
+		std::array<wchar_t, 39U> guid{} ;	// 末尾を含むWindows標準ClassGUIDです
+		// 期待の表記が得られなければClassを補完しません
+		if( StringFromGUID2( match.classGuid, guid.data(), static_cast<int>( guid.size())) !=
+		   static_cast<int>( guid.size())) {
+			++observation.unconfirmedRecords ;
+			continue ;
+		}
+
+		const auto classGuid = winrt::to_string(
+			std::wstring_view{guid.data(), guid.size() - 1U}) ;	// 固定ASCIIのClassだけです
+		std::optional<AsusDeviceMatch> verified ;				// 同じ端末の元証拠を一度だけ保持します
+		std::wstring				   observedDevice ;			// 個別証拠が不足した一致も競合判定に含めます
+		bool incomplete{} ;										// 無関係な端末の属性不足と元の確認不能を区別します
+		bool interrupted{} ;									// 予算切れで一部のIDしか調べられない場合です
+		bool nonUnique{} ;										// 複数端末に結び付いた行は一意とみなしません
+		// 同じ行に含まれる全ての完全Hardware IDを、現存する端末集合へ照合します
+		for( const auto &hardware : match.hardwareIds) {
+			const auto id	  = winrt::to_string( hardware) ;	// 元行で検査済みのASCIIです
+			auto	   result = resolver.resolveHardwareId( id, classGuid, context_,
+														   present) ;	// 互換属性を使いません
+			// 途中の予算切れを同じ行の一意照合として扱いません
+			if( result.error == HRESULT_FROM_WIN32( ERROR_TIMEOUT) && !result.completed) {
+				interrupted = true ;
+				break ;
+			}
+
+			// 別の照合コンテキストや空の不完全結果は証拠として保持しません
+			if( result.context != context_ || result.devices.empty()) {
+				incomplete = incomplete || result.context != context_ || !result.completed ||
+							 result.error != 0U ;
+				continue ;
+			}
+
+			// どの完全IDでも複数の元端末が観測された行を一件に丸めません
+			if( result.devices.size() != 1U ||
+			   (!observedDevice.empty() && observedDevice != result.devices.front())) {
+				nonUnique = true ;
+				break ;
+			}
+
+			const auto &device = result.devices.front() ;	// 同じ生存端末のopaqueだけを参照します
+			observedDevice	   = device ;
+			// 完全Hardware IDへのWindowsの個別証拠がある場合だけ元行を保持します
+			if( !devices.contains( device) || result.deviceProofs.size() != 1U ||
+			   !result.deviceProofs.front() ||
+			   !result.deviceProofs.front()->matches(
+				   context_, IndexPnpIdKind::HARDWARE, id, classGuid, GetCurrentThreadId(),
+				   result.devices, result.error, result.completed, device, true)) {
+				incomplete = true ;
+				continue ;
+			}
+
+			verified = AsusDeviceMatch{rowIndex, id, classGuid, std::move( result)} ;
+		}
+
+		// 曖昧な行は検証済みの一件へ絞り込みません
+		if( nonUnique) {
+			++observation.nonUniqueRecords ;
+		}
+		// 同じ操作の証拠があれば無関係な属性不足で有効な行を落としません
+		else if( verified && !interrupted) {
+			asusDeviceMatches_.push_back( std::move( *verified)) ;
+			++observation.matchedRecords ;
+		}
+		// 完全な一致なしと元の不足を独立して扱います
+		else if( incomplete || interrupted) {
+			++observation.unconfirmedRecords ;
+		}
+	}
 }
 
 //------------------------------------------------------------------------------
@@ -523,13 +767,7 @@ IndexScanSummary SignedIndexScanSession::scan(
 
 		// 追加欄の認証と全検査が通った場合だけ、端末が扱える証拠付きの候補を使用します
 		if( supplemental.contents.status == IndexRecordsStatus::SCHEMA_VALIDATED) {
-			// 元の規約を再確認できる行と完全ID照合の行を通常の候補へ渡します
-			std::erase_if( supplemental.contents.records, []( const IndexDistributionRecord &record) {
-				return !requiresExactIndexHardwareMatch( record) &&
-					   (!record.acquisitionDescriptor ||
-						!SignedIndexAcquisitionAdapter::requiresApprovedTermsRecheck(
-							record.acquisitionDescriptor->terms)) ;
-			}) ;
+			// 合計枠と競合の検査が終わるまでは認証した原行をすべて保持します
 			loaded.snapshot->consumerSupplement_ = std::move( supplemental) ;
 		}
 		// DMの期限や構造の拒否とDCの既存処理を分け、認証済み本文の照合を継続します
@@ -541,16 +779,157 @@ IndexScanSummary SignedIndexScanSession::scan(
 			return summary ;
 		}
 
-		const auto records =
-			// 同じ認証済み索引の端末用元recordです
-			loaded.snapshot->consumerRecords() ;
-		summary.totalRecords	 = records.size() ;
-		summary.remainingRecords = summary.totalRecords ;
-		bool needsPlatformMachine{} ;	// 公式型番を確認できる機種別レコードがある場合だけ観測します
-		// 全codec検査済みrecordの公開入力数を別分母として保持します
-		for( std::size_t recordIndex = 0U; recordIndex < records.size(); ++recordIndex) {
-			const auto &record = records[recordIndex] ;	// 元の全IDと配布条件を併せて確認します
-			summary.totalPublicIds += record.publishedIdentityEvidence.pnpIds.size() ;
+		const auto companionStart = services.monotonic() ;	// 追加取得の予算を分ける時点です
+		const auto companionDeadline =
+			companionStart + (deadline - companionStart) / 4 ;	// 別配布同士で共有します
+		const bool companionEligible = !scopedModels && companionStart < deadline &&
+									   // 通常の親v2だけです
+									   base.assetBytes().manifest().data().schemaVersion == 2U ;
+		// 同じ認証済み親v2を使える場合だけ固定先の二段規約を確認します
+		if( services.refreshLinkedTerms && companionEligible) {
+			auto	  &observation = summary.linkedTerms.emplace() ;	// 通常本文とは独立した診断です
+			const auto linkedDeadline =
+				services.refreshCatalogOverflow
+					? companionStart + (companionDeadline - companionStart) / 2
+					: companionDeadline ;	// 二段規約だけで別配布の共通時間を消費しません
+			try {
+				auto fetched			  = services.refreshLinkedTerms( base, linkedDeadline,
+																		cancellation) ;	// 原親v2の取得結果です
+				observation.status		  = fetched.status ;
+				observation.error		  = fetched.error ;
+				observation.httpStatus	  = fetched.httpStatus ;
+				observation.sends		  = fetched.sends ;
+				observation.receivedBytes = fetched.receivedBytes ;
+				// 認証と全検査が成功した原領域だけを既存の端末照合へ渡します
+				if( fetched.status == IndexRefreshStatus::REFRESHED && fetched.index &&
+				   fetched.index->contents.status == IndexRecordsStatus::SCHEMA_VALIDATED) {
+					observation.authenticatedRecords = fetched.index->contents.records.size() ;
+					loaded.snapshot->linkedTermsSupplement_ = std::move( *fetched.index) ;
+				}
+			} catch( ...) {
+				// 専用入口の依存だけの失敗で通常本文を破棄しません
+				observation.status = IndexRefreshStatus::INTERNAL_FAILURE ;
+				observation.error  = static_cast<NativeError>( E_UNEXPECTED) ;
+			}
+
+			// 専用索引だけの期限と、通常検索自体の取消しを区別します
+			if( cancellation && cancellation()) {
+				summary.status = IndexScanStatus::CANCELLED ;
+				return summary ;
+			}
+		}
+
+		// 同じ親が有効で、別配布の共有時間が残っている場合だけCatalogを確認します
+		if( services.refreshCatalogOverflow && companionEligible &&
+		   services.monotonic() < companionDeadline) {
+			auto &observation =
+				// 内容と端末情報を含まない元診断です
+				summary.catalogOverflow.emplace() ;
+			try {
+				auto fetched = services.refreshCatalogOverflow(
+					base, companionDeadline,
+					cancellation) ;	// 親に認証したCatalogの原領域です
+				observation.status		  = fetched.status ;
+				observation.error		  = fetched.error ;
+				observation.httpStatus	  = fetched.httpStatus ;
+				observation.sends		  = fetched.sends ;
+				observation.receivedBytes = fetched.receivedBytes ;
+				observation.recordsStatus = fetched.recordsStatus ;
+				// 共通検査に合格した別配布を既存領域と比較します
+				if( fetched.status == IndexRefreshStatus::REFRESHED && fetched.index) {
+					const auto coexistence = validateCatalogOverflowCoexistence(
+						base, loaded.snapshot->consumerSupplement_,
+						loaded.snapshot->linkedTermsSupplement_,
+						*fetched.index) ;	// 既存領域との合計と競合です
+					observation.recordsStatus = coexistence ;
+					// 合計上限と元証拠が成立した場合だけ通常検索に使用します
+					if( coexistence == IndexRecordsStatus::SCHEMA_VALIDATED) {
+						observation.authenticatedRecords = fetched.index->contents.records.size() ;
+						loaded.snapshot->catalogOverflowSupplement_ = std::move( *fetched.index) ;
+					} else {
+						observation.status = IndexRefreshStatus::RECORDS_REJECTED ;
+						observation.error  = HRESULT_FROM_WIN32( ERROR_INVALID_DATA) ;
+					}
+				}
+			} catch( ...) {
+				// Catalogの依存失敗で元本文・DC・二段規約を失効させません
+				observation.status = IndexRefreshStatus::INTERNAL_FAILURE ;
+				observation.error  = E_UNEXPECTED ;
+			}
+
+			// 応答の失敗と検索全体の停止を区別します
+			if( cancellation && cancellation()) {
+				summary.status = IndexScanStatus::CANCELLED ;
+				return summary ;
+			}
+		}
+
+		std::optional<IndexConsumerSupplementResult>
+			pendingCopyInf ;	// 他領域との併存検査まで源を保持する
+		// 既存の別配布を先に確認し、専用配布には共有期限の残りだけを使う
+		if( services.refreshCopyInf && companionEligible &&
+		   services.monotonic() < companionDeadline) {
+			auto &observation = summary.copyInf.emplace() ;	// 固定取得の匿名診断
+			try {
+				auto fetched			  = services.refreshCopyInf( base, companionDeadline,
+																	cancellation) ;	// 同じ親の専用本文
+				observation.status		  = fetched.status ;
+				observation.error		  = fetched.error ;
+				observation.httpStatus	  = fetched.httpStatus ;
+				observation.sends		  = fetched.sends ;
+				observation.receivedBytes = fetched.receivedBytes ;
+				observation.recordsStatus = fetched.recordsStatus ;
+				// 認証済みの非空本文だけを併存検査まで保持する
+				if( fetched.status == IndexRefreshStatus::REFRESHED && fetched.index &&
+				   fetched.index->contents.status == IndexRecordsStatus::SCHEMA_VALIDATED) {
+					pendingCopyInf = std::move( *fetched.index) ;
+				}
+			} catch( ...) {
+				// 一つの別配布の失敗を他の認証済み領域に適用しない
+				observation.status = IndexRefreshStatus::INTERNAL_FAILURE ;
+				observation.error  = E_UNEXPECTED ;
+			}
+
+			// 専用取得の期限に対し、利用者が検索全体を停止したときだけ通常検索も終了する
+			if( cancellation && cancellation()) {
+				summary.status = IndexScanStatus::CANCELLED ;
+				return summary ;
+			}
+		}
+
+		const bool catalogIncluded = !loaded.snapshot->catalogOverflowSupplement_.contents.records
+										  .empty() ;	// 合算前の追加分です
+		const bool checkCompanionCapacity =
+			catalogIncluded || pendingCopyInf.has_value() ;	// 機種別も含める合計枠
+		// 同じ索引の候補数と公開ID数を確定します。元snapshotと数値は同期呼出し中だけ借用します
+		const auto prepareRecords = [&] {
+			// 合計枠の検査後、従来DCから端末内で照合できる行だけを渡します
+			std::erase_if(
+				loaded.snapshot->consumerSupplement_.contents.records,
+				[]( const IndexDistributionRecord &record) {
+					return !requiresExactIndexHardwareMatch( record) &&
+						   (!record.acquisitionDescriptor ||
+							!SignedIndexAcquisitionAdapter::requiresApprovedTermsRecheck( record)) ;
+				}) ;
+			const auto records = loaded.snapshot->consumerRecords() ;	// 併存が成立した通常用元行です
+			summary.totalRecords	 = records.size() ;
+			summary.remainingRecords = summary.totalRecords ;
+			// 機種別などの独立数値を混ぜず、通常索引の公開ID数を確定します
+			for( std::size_t recordIndex = 0U; recordIndex < records.size(); ++recordIndex) {
+				summary.totalPublicIds +=
+					records[recordIndex].publishedIdentityEvidence.pnpIds.size() ;
+			}
+		} ;
+		// 従来の検索では端末列挙前に元の候補数を保持します
+		if( !checkCompanionCapacity) {
+			prepareRecords() ;
+		}
+
+		const auto indexed = loaded.snapshot->consumerRecords() ;	// 端末観測に使う元レコードです
+		bool needsPlatformMachine{} ;								// 公式型番を確認できる機種別レコードがある場合だけ観測します
+		// 公開型番の条件があるレコードを同じ端末で照合する準備です
+		for( std::size_t recordIndex = 0U; recordIndex < indexed.size(); ++recordIndex) {
+			const auto &record = indexed[recordIndex] ;	// 機種の条件を持つ元配布行です
 			needsPlatformMachine =
 				needsPlatformMachine ||
 				(record.platformDeviceScope &&
@@ -594,9 +973,95 @@ IndexScanSummary SignedIndexScanSession::scan(
 			loaded.snapshot->windowsHostContext_ = context_ ;
 		}
 
+		AsusSupportPageRequest asusBoard ;	// 同じ端末の機種とOSをローカルで使います
+		auto asusDeadline = deadline ;		// 先行する場合だけ同じ全体期限の一部に制限します
+		// 新しい別配布を使う前に機種別索引を認証し、既存領域との合計枠を確認する
+		if( checkCompanionCapacity && services.asusBoard && services.refreshAsusModelZip) {
+			const auto asusStart = services.monotonic() ;	// 同じ通常検索の残り時間を使います
+			// 通常照合の時間を確保します
+			asusDeadline		 = asusStart + (deadline - asusStart) / 4 ;
+			summary.asusModelZip = fetchAsusModelZip( services, base.assetBytes(), asusBoard,
+													 asusDeadline, cancellation) ;
+			// 対象外の基板で前回の機種別cacheを合計枠へ含めません
+			if( catalogIncluded && summary.asusModelZip->authenticatedRecords != 0U &&
+			   asusModelZipCache_) {
+				const auto coexistence = validateCatalogOverflowCoexistence(
+					base, loaded.snapshot->consumerSupplement_,
+					loaded.snapshot->linkedTermsSupplement_,
+					loaded.snapshot->catalogOverflowSupplement_,
+					&*asusModelZipCache_) ;	// 別形式を含む全領域の結果です
+				// 既存の機種別行を保ち、追加分だけを独立して保留します
+				if( coexistence != IndexRecordsStatus::SCHEMA_VALIDATED) {
+					loaded.snapshot->catalogOverflowSupplement_ = {} ;
+					auto &observation  = *summary.catalogOverflow ;	// 先に成功した領域の合算診断です
+					observation.status = IndexRefreshStatus::RECORDS_REJECTED ;
+					observation.error  = HRESULT_FROM_WIN32( ERROR_INVALID_DATA) ;
+					observation.recordsStatus		 = coexistence ;
+					observation.authenticatedRecords = 0U ;
+				}
+			}
+		}
+
+		// 元の領域を優先し、同じ容量と取得・INFの組に競合しない専用本文だけを追加する
+		if( pendingCopyInf) {
+			const auto *asus		  = summary.asusModelZip &&
+										summary.asusModelZip->authenticatedRecords != 0U &&
+										asusModelZipCache_
+											? &*asusModelZipCache_
+											: nullptr ;		// 同じ親と機種の元行
+			auto	   &observation	  = *summary.copyInf ;	// 取得後の併存結果も同じ観測へ保持する
+			observation.recordsStatus = validateCopyInfCoexistence(
+				base, loaded.snapshot->consumerSupplement_, loaded.snapshot->linkedTermsSupplement_,
+				loaded.snapshot->catalogOverflowSupplement_, *pendingCopyInf, asus) ;
+			// 親と既存領域を保ったまま併存できる専用本文だけを端末内照合に渡す
+			if( observation.recordsStatus == IndexRecordsStatus::SCHEMA_VALIDATED) {
+				observation.authenticatedRecords	= pendingCopyInf->contents.records.size() ;
+				loaded.snapshot->copyInfSupplement_ = std::move( *pendingCopyInf) ;
+			} else {
+				observation.status = IndexRefreshStatus::RECORDS_REJECTED ;
+				observation.error  = HRESULT_FROM_WIN32( ERROR_INVALID_DATA) ;
+			}
+		}
+
+		// 追加分を使う場合は機種別の容量判定まで終えてから件数を確定します
+		if( checkCompanionCapacity) {
+			prepareRecords() ;
+		}
+
 		snapshot_ = std::make_shared<const AuthenticatedIndexSnapshot>( std::move( *loaded.snapshot)) ;
-		LimitedResolver limited{*resolver_, services, cancellation, deadline,
-								summary} ;	// 全batchで同じ予算です
+		std::size_t asusCalls{} ;	// 通常照合の集計とは別に同じ全体の残枠から引きます
+		// 同期検索中だけ元の基板・署名行・照合予算を借り、通常照合とは別に結果を保持します
+		const auto	matchAsus = [&]( const std::size_t availableCalls) {
+			 auto &observation = *summary.asusModelZip ;	// 取得と照合を同じ観測に結びます
+			 // 認証した同じ親・本文へ、同じ端末の機種とOSを結びます
+			 if( observation.authenticatedRecords == 0U || !asusModelZipCache_) {
+				 return ;
+			 }
+
+			 const auto		 os = asusBoard.osName == L"Windows 11 64-bit"
+									  ? AsusModelDriverZipOs::WINDOWS_11_X64
+									  : AsusModelDriverZipOs::WINDOWS_10_X64 ;	// 認証前に照合したOSです
+			 LimitedResolver asusResolver{*resolver_,	  services, cancellation, asusDeadline,
+										  availableCalls, asusCalls} ;	// 先行時も全体の上限内です
+			 try {
+				 matchAsusModelZipRows( asusBoard.model, os, asusResolver, present, services,
+									   asusDeadline, cancellation, observation) ;
+			 } catch( const std::bad_alloc &) {
+				 observation.error = E_OUTOFMEMORY ;
+			 } catch( ...) {
+				 observation.error = E_UNEXPECTED ;
+			 }
+		} ;
+		// 合算のため先に認証した機種別候補は、通常照合の保持枠が尽きる前に照合します
+		if( summary.asusModelZip) {
+			matchAsus( services.maximumCalls) ;
+		}
+
+		const auto ordinaryMaximumCalls =
+			services.maximumCalls - asusCalls ;	// 先行処理で消費した実回数を再利用しません
+		LimitedResolver limited{
+			*resolver_,			  services, cancellation, deadline, ordinaryMaximumCalls,
+			summary.resolverCalls} ;	// 全batchで通常照合の残枠を共有します
 		// 全recordを処理するか有限operation予算／協調停止まで進めます
 		while( summary.processedRecords < summary.totalRecords) {
 			// 中断後の関係は秘密所有も含めて失効します
@@ -624,10 +1089,10 @@ IndexScanSummary SignedIndexScanSession::scan(
 				  snapshot_, context, context, present,
 				  {summary.processedRecords, count,
 					   std::min( INDEX_LOOKUP_RESOLVER_CALL_MAX,
-								services.maximumCalls - summary.resolverCalls),
+								ordinaryMaximumCalls - summary.resolverCalls),
 					   services.maximumRelations - summary.relationCount,
 					   index_capacity::RETAINED_OPAQUE_IDENTITIES - summary.relatedDeviceCount, true,
-					   [&limited] { return limited.stopped() ; }},
+					   [&limited] { return limited.stopped() ; }, true},
 				  services.utc(), &limited) ;
 			summary.maximumBatchResolverCalls =
 				std::max( summary.maximumBatchResolverCalls, summary.resolverCalls - callsBefore) ;
@@ -683,7 +1148,7 @@ IndexScanSummary SignedIndexScanSession::scan(
 					relation.state == IndexRecordMatchState::UNDETERMINED ||
 							relation.state == IndexRecordMatchState::VERIFIED_PARTIAL ||
 							relation.error != 0U
-						? 1U
+						? 1U + relation.additionalMissingPropertyIds
 						: 0U ;
 				summary.verifiedPartialRelations +=
 					relation.state == IndexRecordMatchState::VERIFIED_PARTIAL ? 1U : 0U ;
@@ -735,6 +1200,19 @@ IndexScanSummary SignedIndexScanSession::scan(
 								 summary.processedPublicIds == summary.totalPublicIds
 							 ? IndexScanStatus::COMPLETED
 							 : IndexScanStatus::PARTIAL ;
+		// 先行認証のない場合は通常照合後に一度だけ取得し、全体の残枠で照合します
+		if( !summary.asusModelZip && services.asusBoard && services.refreshAsusModelZip) {
+			summary.asusModelZip =
+				fetchAsusModelZip( services, snapshot_->schemaReceipt().assetBytes(), asusBoard,
+								  deadline, cancellation) ;
+			matchAsus( ordinaryMaximumCalls - summary.resolverCalls) ;
+			// 同じ操作の取消しを受けたときだけ通常の一括失効へ進みます
+			if( cancellation && cancellation()) {
+				summary.status = IndexScanStatus::CANCELLED ;
+				invalidate() ;
+			}
+		}
+
 		return summary ;
 	} catch( const std::bad_alloc &) {
 		invalidate() ;
@@ -772,10 +1250,13 @@ NativeError SignedIndexScanSession::augmentPreparationPlan(
 
 	// 同scanの元計画上限と一意IDを、索引追加で回避しません
 	if( plan.targets.size() > 256U || plan.scanSessionId == 0U || plan.planId == 0U ||
-	   acquisitionLookup_) {
+	   acquisitionLookup_ || std::ranges::any_of( asusDeviceMatches_, []( const auto &match) {
+		   return match.inspectionTarget.has_value() ;
+	   })) {
 		return static_cast<NativeError>( E_INVALIDARG) ;
 	}
 
+	limits_		= plan.limits ;
 	auto frozen = SignedIndexRecordLookup::freezeOwnedBatches( snapshot_, context_, batches_,
 															  // 原byte／世代／全contextの再照合
 															  services.utc()) ;
@@ -783,12 +1264,12 @@ NativeError SignedIndexScanSession::augmentPreparationPlan(
 	if( !frozen.lookup) {
 		preparationSummary_.authorityError =
 			frozen.error != 0U ? frozen.error : static_cast<NativeError>( E_ACCESSDENIED) ;
+		appendAsusInspectionTargets( plan, services, currentCandidates) ;
 		summary = preparationSummary_ ;
 		return 0U ;
 	}
 
 	acquisitionLookup_ = std::make_shared<const SignedIndexRecordLookup>( std::move( *frozen.lookup)) ;
-	limits_			   = plan.limits ;
 	// fullhost失敗をlegacy bool/build/SKUから補完しません
 	if( host_) {
 		preparationSummary_.authorityError =
@@ -814,8 +1295,13 @@ NativeError SignedIndexScanSession::augmentPreparationPlan(
 
 	// 製品取得policy未配備では元Provider計画を残し、索引不足件数だけを返します
 	if( preparationSummary_.authorityError != 0U) {
-		preparationSummary_.unavailableRelations = acquisitionLookup_->relations().size() ;
-		summary									 = preparationSummary_ ;
+		// 計画へ結べない全元関係を集約前の個数で記録する
+		for( const auto &relation : acquisitionLookup_->relations()) {
+			preparationSummary_.unavailableRelations += 1U + relation.additionalMissingPropertyIds ;
+		}
+
+		appendAsusInspectionTargets( plan, services, currentCandidates) ;
+		summary = preparationSummary_ ;
 		return 0U ;
 	}
 
@@ -825,16 +1311,18 @@ NativeError SignedIndexScanSession::augmentPreparationPlan(
 	// 全batchのglobal関係位置だけを使用し、計画全体256対象を越えません
 	for( std::size_t relationIndex = 0U; relationIndex < acquisitionLookup_->relations().size();
 		++relationIndex) {
+		const auto &relation = acquisitionLookup_->relations()[relationIndex] ;	// 同原関係です
+		const auto	representedCount =
+			1U + relation.additionalMissingPropertyIds ;	// この位置で扱う元関係数です
 		// 枠超過分を候補なし成功へ数えず元recordは不変に保持します
 		if( plan.targets.size() >= 256U) {
-			++preparationSummary_.capacityRejectedRelations ;
+			preparationSummary_.capacityRejectedRelations += representedCount ;
 			continue ;
 		}
 
-		SignedIndexPreparationDescription description ;							// 同原関係だけの非機密対象と私有理由
-		NativeError						  error{} ;								// 同意不要からnetwork clientを生成しません
-		const auto &relation = acquisitionLookup_->relations()[relationIndex] ;	// 同原関係です
-		const auto &original =
+		SignedIndexPreparationDescription description ;	// 同原関係だけの非機密対象と私有理由
+		NativeError						  error{} ;		// 同意不要からnetwork clientを生成しません
+		const auto						 &original =
 			// 原recordです
 			acquisitionLookup_->snapshot().consumerRecords()[relation.recordIndex] ;
 		std::wstring_view firmwareDeviceName ;	// 通常画面と同じ端末の名前です
@@ -847,7 +1335,7 @@ NativeError SignedIndexScanSession::augmentPreparationPlan(
 			// 元端末が表示されない場合は規約通信も確認計画も追加しません
 			if( device == currentCandidates.end() ||
 			   (device->model.empty() && device->title.empty())) {
-				++preparationSummary_.unavailableRelations ;
+				preparationSummary_.unavailableRelations += representedCount ;
 				continue ;
 			}
 
@@ -858,8 +1346,7 @@ NativeError SignedIndexScanSession::augmentPreparationPlan(
 		if( !original.wixContentEvidence && original.acquisitionDescriptor &&
 		   original.acquisitionDescriptor->terms.state == IndexTermsState::ACCEPTANCE_REQUIRED) {
 			// ZIP規約と二段リンクの追加通信は、同意前に通常回線と確認できた場合だけ行います
-			if( SignedIndexAcquisitionAdapter::requiresApprovedTermsRecheck(
-				   original.acquisitionDescriptor->terms)) {
+			if( SignedIndexAcquisitionAdapter::requiresApprovedTermsRecheck( original)) {
 				auto cost =
 					services.costReader
 						? services.costReader()
@@ -869,7 +1356,7 @@ NativeError SignedIndexScanSession::augmentPreparationPlan(
 				// 同意前の規約通信を通常回線に限り、判定できない候補は提示しません
 				if( !cost || cost->read( kind) != 0U ||
 				   kind != OfficialNetworkCostKind::UNRESTRICTED) {
-					++preparationSummary_.unavailableRelations ;
+					preparationSummary_.unavailableRelations += representedCount ;
 					continue ;
 				}
 			}
@@ -892,7 +1379,7 @@ NativeError SignedIndexScanSession::augmentPreparationPlan(
 
 		// UNKNOWN・未対応・非一意は取得対象を発行せず元理由をsnapshotへ残します
 		if( error != 0U || !description.target) {
-			++preparationSummary_.unavailableRelations ;
+			preparationSummary_.unavailableRelations += representedCount ;
 			continue ;
 		}
 
@@ -915,8 +1402,337 @@ NativeError SignedIndexScanSession::augmentPreparationPlan(
 		++preparationSummary_.plannedTargets ;
 	}
 
+	appendAsusInspectionTargets( plan, services, currentCandidates) ;
 	summary = preparationSummary_ ;
 	return 0U ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元親と専用署名に結ぶ機種別行を、有効な個別端末証拠から調べます
+ * @param[in] match 元検索で保存した行の位置と端末証拠です
+ * @param[in] now 現在の確認済みUTCです。未観測や期限外は拒否します
+ * @return 元スキャンの寿命内だけ借用できる署名行です。不成立ならnullptrです
+ */
+//------------------------------------------------------------------------------
+const AsusModelZipIndexRecord *SignedIndexScanSession::matchedAsusRow(
+	const AsusDeviceMatch &match, const std::optional<std::chrono::sys_seconds> now) const noexcept
+{
+	const auto &resolution = match.resolution ;	// 完全Hardware IDのWindows元証拠です
+	// 元署名と同じスキャンの一台へ結ばれていない行を使いません
+	if( !snapshot_ || !asusModelZipCache_ || !now || resolution.context != context_ ||
+	   resolution.devices.size() != 1U || resolution.deviceProofs.size() != 1U ||
+	   !resolution.deviceProofs.front()) {
+		return nullptr ;
+	}
+
+	const auto &base = snapshot_->schemaReceipt().assetBytes().manifest().data() ;	// 元親署名です
+	const auto &manifest = asusModelZipCache_->manifest() ;							// 親と結合した専用署名です
+	const auto	rows	 = asusModelZipCache_->records() ;							// 原順で保持する認証済み本文です
+	// 別世代や時刻条件が過ぎた元署名、別位置の行は使用しません
+	if( manifest.generation != base.generation ||
+	   manifest.baseManifestSha256 != base.manifestSha256 ||
+	   manifest.baseAssetSha256 != base.asset.sha256 || *now < manifest.publishedAtUtc ||
+	   *now >= manifest.expiresAtUtc || *now >= base.expiresAtUtc ||
+	   match.rowIndex >= rows.size() || *now >= rows[match.rowIndex].validUntilUtc) {
+		return nullptr ;
+	}
+
+	return resolution.deviceProofs.front()->matches(
+			   context_, IndexPnpIdKind::HARDWARE, match.publishedId, match.classGuid,
+			   GetCurrentThreadId(), resolution.devices, resolution.error, resolution.completed,
+			   resolution.devices.front(), true)
+			   ? &rows[match.rowIndex]
+			   : nullptr ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 既存の明示検査を使える元行だけを、同じ準備計画へ追加します
+ * @param[in,out] plan 同じ検索の既存対象・転送上限を所有する計画です
+ * @param[in] services 確認済み時計と同workerの機種別検査入口です
+ * @param[in] current 同じ検索の現在デバイス表示を同期で借用します
+ * @note 本体通信、規約同意、導入許可は発行しません
+ */
+//------------------------------------------------------------------------------
+void SignedIndexScanSession::appendAsusInspectionTargets(
+	OfficialPreparationPlan &plan, const provider_worker_index_detail::Services &services,
+	const std::span<const UpdateCandidate> current)
+{
+	// 対応する検査入口がない場合は従来の閲覧用の表示だけを作ります
+	if( (!services.asusLocalZipInspection && !services.inspectAsusModelZip) || !services.utc ||
+	   !services.hostPlatform || !services.asusBoard || !bindingStore_ || !host_ ||
+	   host_->context != context_ || !host_->observation.value) {
+		return ;
+	}
+
+	const auto now	   = services.utc() ;	// 計画中の同一時点で元署名を確認します
+	const auto maximum = std::min(
+		{plan.limits.maximumFileBytes, plan.limits.maximumProviderBytes,
+		 plan.limits.maximumSessionBytes}) ;	// 既存と同じ予約上限のうち最も小さい実長上限です
+	// 各機種別行を検査対象へ結び、別Providerの対象や有限上限を保持します
+	for( auto &match : asusDeviceMatches_) {
+		const auto *row = matchedAsusRow( match, now) ;	// 行別期限を満たす同じ署名行です
+		// 元行の端末証拠が成立しない場合、選択用の取得対象を付けません
+		if( !row) {
+			continue ;
+		}
+
+		const auto		  &device = match.resolution.devices.front() ;	// 元端末に結ぶ匿名IDです
+		const std::wstring classGuid{match.classGuid.begin(),
+									 // 元行のASCIIクラスです
+									 match.classGuid.end()} ;
+		// 同じClassの現在行を一台確認できた場合だけ、画面の選択と結合します
+		if( std::ranges::count_if( current, [&device, &classGuid]( const auto &value) {
+			   return value.current && value.deviceIdentity == device &&
+					  value.deviceClassGuid.size() == classGuid.size() &&
+					  CompareStringOrdinal( value.deviceClassGuid.data(),
+										   static_cast<int>( classGuid.size()), classGuid.data(),
+										   static_cast<int>( classGuid.size()), TRUE) == CSTR_EQUAL ;
+		   }) != 1) {
+			continue ;
+		}
+
+		// 有界の予約へ収まらない行は閲覧用のままにします
+		if( plan.targets.size() >= 256U || row->acquisition.archiveBytes == 0U ||
+		   row->acquisition.archiveBytes > maximum || plan.limits.maximumProviderFiles == 0U ||
+		   plan.limits.maximumSessionFiles == 0U) {
+			++preparationSummary_.capacityRejectedRelations ;
+			continue ;
+		}
+
+		OfficialPreparationTarget target ;	// 配布URLや照合用のIDを含めない計画の対象です
+		target.identity		  = L"index-asus-zip-inspection-" + std::to_wstring( match.rowIndex) ;
+		target.providerId	  = SIGNED_INDEX_PROVIDER_ID ;
+		target.resourceId	  = ASUS_MODEL_ZIP_INSPECTION_RESOURCE ;
+		target.parserRevision = 1U ;
+		target.maximumBytes	  = row->acquisition.archiveBytes ;
+		target.deviceCount	  = 1U ;
+		target.terms		  = OfficialPreparationTerms::INSPECTION_ONLY ;
+		// 元バイトのハッシュが得られない行や計画と衝突した行は公開せず既存対象を保持します
+		if( computeBytesSha256( row->originalBytes, target.releaseIdentity) != 0U ||
+		   std::ranges::any_of( plan.targets, [&target]( const auto &entry) {
+			   return entry.identity == target.identity ||
+					  (entry.providerId == target.providerId &&
+					   entry.releaseIdentity == target.releaseIdentity) ;
+		   })) {
+			++preparationSummary_.unavailableRelations ;
+			continue ;
+		}
+
+		plan.targets.push_back( target) ;
+		match.inspectionTarget		= std::move( target) ;
+		match.inspectionPublishedAt = *now ;
+		++preparationSummary_.plannedTargets ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 機種別の検査を他候補や規約・導入同意と一緒に実行しないよう照合します
+ * @param[in] approval 元の全対象を含む選択内容です。個別タスクの照合は後段で行います
+ * @param[in] localArchivePath 製品の一件検査に明示したZIPです。その他の操作では空です
+ * @param[in] localZipInspection 製品の明示ZIP検査である場合trueです
+ * @return 選択した機種別対象がない場合、または検査だけの単独選択の場合にtrueです
+ */
+//------------------------------------------------------------------------------
+bool SignedIndexScanSession::acceptsAsusInspectionSelection(
+	const OfficialPreparationApproval &approval, const std::wstring_view localArchivePath,
+	const bool localZipInspection) const noexcept
+{
+	const auto selected = std::ranges::find_if( approval.decisions, []( const auto &decision) {
+		return decision.acquire && decision.target.providerId == SIGNED_INDEX_PROVIDER_ID &&
+			   decision.target.resourceId == ASUS_MODEL_ZIP_INSPECTION_RESOURCE ;
+	}) ; // 対象snapshotの完全一致は共通セッションで確認します
+	return selected == approval.decisions.end()
+			   ? localArchivePath.empty()
+			   : (localZipInspection != localArchivePath.empty() &&
+				  approval.installIntentIdentities.empty() && !selected->eulaAccepted &&
+				  !selected->restrictedNetworkApproved && !selected->prerequisitesConfirmed &&
+				  std::ranges::count( approval.decisions, true,
+									 &OfficialPreparationDecision::acquire) == 1) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元選択と署名行の一致を現在の同一端末でも確認し、一度だけ検査入口を呼びます
+ * @param[in,out] preparation 実際の承認タスクを保持する共通セッションです
+ * @param[in] task 同じ計画で利用者が単独選択した検査対象です
+ * @param[in] services 同workerの時計、端末観測と検査入口です
+ * @param[in] cancellation 同じ操作の協調取消しです
+ * @param[in] localArchivePath 製品の元行と照合する明示選択ZIPです。内部模擬入口では空です
+ * @return 検査入口の結果です。失効、元条件との差、照合エラーの場合は元診断を返します
+ */
+//------------------------------------------------------------------------------
+OfficialPreparationTransferResult SignedIndexScanSession::acquireAsusForInspection(
+	OfficialPreparationSession &preparation, const OfficialPreparationTask &task,
+	const provider_worker_index_detail::Services &services,
+	const PreparationCancellation &cancellation, const std::wstring_view localArchivePath)
+{
+	const auto reject = []( const NativeError error) {
+		return OfficialPreparationTransferResult{OfficialPreparationItemState::REJECTED, error, 0U} ;
+	} ; // 診断だけを返し、実取得バイトを作りません
+	const auto match = std::ranges::find_if( asusDeviceMatches_, [&task]( const auto &entry) {
+		return entry.inspectionTarget && *entry.inspectionTarget == task.target ;
+	}) ; // 元スキャンと同じ対象の全項目から検索します
+	// 未実行選択や別計画・別対象からの呼出しに、読み取りや転送の権限を渡しません
+	if( match == asusDeviceMatches_.end() || match->inspectionClaimed ||
+	   (!services.asusLocalZipInspection && !services.inspectAsusModelZip) ||
+	   services.asusLocalZipInspection == localArchivePath.empty() || !services.utc ||
+	   !services.asusBoard || !services.hostPlatform || !host_ || host_->context != context_ ||
+	   !host_->observation.value || !bindingStore_ || task.restrictedNetworkApproved ||
+	   task.scanSessionId != context_.scanSessionId || task.planId != preparationSummary_.planId ||
+	   task.operationId <= context_.operationId || !preparation.ownsActiveTask( task)) {
+		return reject( E_ACCESSDENIED) ;
+	}
+
+	match->inspectionClaimed = true ;
+	const OfficialPreparationTransferResult cancelled{
+		OfficialPreparationItemState::CANCELLED,
+		// 同じ操作の取消しです
+		static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_CANCELLED)), 0U} ;
+	// 取消しを受理した後は端末を開かず、検査入口も呼びません
+	if( cancellation && cancellation()) {
+		return cancelled ;
+	}
+
+	const auto	now = services.utc() ;					// 取得前に確認した元時計です
+	const auto *row = matchedAsusRow( *match, now) ;	// 同じ署名世代の期限内の行です
+	// 未来に提示した計画と期限が過ぎた行から検査を開始しません
+	if( !row || *now < match->inspectionPublishedAt) {
+		return reject( E_ACCESSDENIED) ;
+	}
+
+	const auto host = services.hostPlatform() ;	// 版区分だけでなく元検索と同じWindowsの六値です
+	// 取得前のOSが不明、または元検索後に変化した場合は再検索を求めます
+	if( host.state != WindowsHostObservationState::OBSERVED ||
+	   host.value != host_->observation.value) {
+		return reject( HRESULT_FROM_WIN32( ERROR_RETRY)) ;
+	}
+
+	AsusSupportPageRequest	board ;												// 同一端末の基板とOSを端末内だけで確認します
+	bool					eligible{} ;										// ASUSの正規基板として読み取れた場合です
+	const auto				boardError = services.asusBoard( board, eligible) ;	// 元観測のHRESULTです
+	const std::wstring_view osName	   = row->deviceMatch.os == AsusModelDriverZipOs::WINDOWS_11_X64
+											 ? L"Windows 11 64-bit"
+											 : L"Windows 10 64-bit" ;	// 元行が指定するOS区分です
+	// 型番とOSは元行の内容を使い、観測値を公式URLへ変換しません
+	if( boardError != 0U || !eligible || board.osName != osName ||
+	   board.model.size() != row->deviceMatch.model.size() ||
+	   CompareStringOrdinal( row->deviceMatch.model.data(),
+							static_cast<int>( row->deviceMatch.model.size()), board.model.data(),
+							static_cast<int>( board.model.size()), TRUE) != CSTR_EQUAL) {
+		return reject( boardError != 0U ? boardError : HRESULT_FROM_WIN32( ERROR_RETRY)) ;
+	}
+
+	const std::wstring requiredId{match->publishedId.begin(),
+								  // 元行のASCII IDです
+								  match->publishedId.end()} ;
+	const auto		   deviceError = bindingStore_->reobserveIndexHardwareId(
+		context_, match->resolution.devices.front(), requiredId,
+		&row->deviceMatch.classGuid) ;	// 同じ端末だけを開きます
+	// 取り外しや属性の変更・読取り失敗を別端末の成功で補いません
+	if( deviceError != 0U) {
+		return reject( deviceError) ;
+	}
+
+	// 端末再確認の途中で受けた取消しも検査入口へ渡す前に処理します
+	if( cancellation && cancellation()) {
+		return cancelled ;
+	}
+
+	const auto finalNow = services.utc() ;	// 実検査に渡す直前の元時計です
+	// 現在の端末を読み直す間に原期限へ達した行や時刻が戻った場合は止めます
+	if( matchedAsusRow( *match, finalNow) != row || *finalNow < *now) {
+		return reject( E_ACCESSDENIED) ;
+	}
+
+	// 内部試験の検査器は従来のタスク照合を維持し、製品から呼びません
+	if( !services.asusLocalZipInspection) {
+		return preparation.claimIndexAcquisition( task)
+				   ? services.inspectAsusModelZip( *row, task, cancellation)
+				   : reject( E_ACCESSDENIED) ;
+	}
+
+	// 同じ一件を非通信取込として予約し、特定のZIPだけを開きます
+	const auto localEvidence = preparation.claimIndexLocalInspection( task) ;
+	// 所有権を確保できない操作や異なる形式をファイルを開く前に拒否します
+	if( !localEvidence || localArchivePath.size() < 4U ||
+	   CompareStringOrdinal( localArchivePath.data() + localArchivePath.size() - 4U, 4, L".zip", 4,
+							TRUE) != CSTR_EQUAL) {
+		return reject( E_INVALIDARG) ;
+	}
+
+	OfficialDownloadWorkspace	workspace ;	// 検査中だけ保護ZIPのbyteを所有します
+	DriverArchiveInput			input ;		// 読み直した実長とハッシュです
+	OfficialDriverArchiveFormat format{} ;	// Windowsが開いたファイルの元形式です
+	auto error = copyLocalDriverArchive( localArchivePath, task.scanSessionId, workspace, input,
+										format, row->acquisition.archiveBytes,
+										cancellation) ;	// 同一ファイルで実長を確認してcopyします
+	// 選んだZIPのcopyが失敗したときは内容検査を開始しません
+	if( error != 0U || format != OfficialDriverArchiveFormat::ZIP) {
+		return error == HRESULT_FROM_WIN32( ERROR_CANCELLED)
+				   ? cancelled
+				   : reject( error != 0U ? error : E_INVALIDARG) ;
+	}
+
+	std::wstring manifestDigest ;	// 認証した同じ専用マニフェストの原byteから得るhashです
+	error = computeBytesSha256( asusModelZipCache_->manifest().manifestBytes, manifestDigest) ;
+	// 原マニフェストに結べない保護ZIPから検査結果を作りません
+	if( error != 0U) {
+		return reject( error) ;
+	}
+
+	CommonInfInspection content ;	// 同じ元INF・CATの読み取り専用検査だけを所有します
+	error = inspectIndexedAsusModelZip( task.scanSessionId, manifestDigest, *row, input, content,
+									   cancellation) ;
+	// 内容検査中の取消しや不一致は成功に換算しません
+	if( error != 0U) {
+		return error == HRESULT_FROM_WIN32( ERROR_CANCELLED) ? cancelled : reject( error) ;
+	}
+
+	const auto inspectedAt = services.utc() ;	// 内容検査が終わった時点の元時計です
+	// 内容検査中に期限が過ぎた場合は、成功とはせず元行を使い直しません
+	if( matchedAsusRow( *match, inspectedAt) != row || *inspectedAt < *finalNow) {
+		return reject( E_ACCESSDENIED) ;
+	}
+
+	// 内容検査の最後に届いた取消しを同じ操作の終端へ反映します
+	if( cancellation && cancellation()) {
+		return cancelled ;
+	}
+
+	const auto &device = match->resolution.devices.front() ;	// 元行と照合した一台だけです
+	OfficialDriverRankAudit rank ;								// Windowsの順位とPnP具体性を保持します
+	error = bindingStore_->reobserveIndexHardwareId( context_, device, requiredId,
+													&row->deviceMatch.classGuid) ;
+	// Copyと内容検査の後も元Hardware IDとクラスが同じ場合にだけ順位を読みます
+	if( error == 0U) {
+		error = bindingStore_->auditOfficialInfRank( task.scanSessionId, device, *content.workspace,
+													content.closure.packages.front(), rank) ;
+	}
+
+	// 順位の正常終端も元署名行と同じ完全ID・クラスに結び直します
+	if( error == 0U && !(cancellation && cancellation())) {
+		error = bindingStore_->reobserveIndexHardwareId( context_, device, requiredId,
+														&row->deviceMatch.classGuid) ;
+	}
+
+	// 結果を返す前に再び原期限と取消しを確認し、途中の適合結果を持ち越しません
+	if( cancellation && cancellation()) {
+		return cancelled ;
+	}
+
+	const auto completedAt = services.utc() ;	// Windows順位確認の終端時刻です
+	// 原行が期限に達した場合や時計が逆行した場合は結果を出しません
+	if( matchedAsusRow( *match, completedAt) != row || *completedAt < *inspectedAt) {
+		return reject( E_ACCESSDENIED) ;
+	}
+
+	preparationSummary_.asusRank = AsusModelZipRankSummary{
+		task.target.identity,
+		error == 0U ? rank.decision : OfficialDriverRankDecision::NOT_EVALUATED, error} ;
+	return {OfficialPreparationItemState::LOCAL_INSPECTION_COMPLETED, 0U, 0U, localEvidence} ;
 }
 
 //------------------------------------------------------------------------------
@@ -1008,6 +1824,7 @@ void SignedIndexScanSession::rememberWixPayloadWait(
  * @param[in] task 同計画の未変更active task。元scan操作とは別です
  * @param[in] services Worker固定のHTTP・時計・回線依存
  * @param[in] cancellation 同取得操作の協調停止
+ * @param[in] localArchivePath 機種別の明示検査に選んだZIPです。他の取得では空です
  * @return 取得の確定結果。内容失敗は独立summaryへ残します
  * @throws std::bad_alloc 内部allocationに失敗した場合
  * @throws ... 内部serviceが送出した元例外
@@ -1017,8 +1834,20 @@ void SignedIndexScanSession::rememberWixPayloadWait(
 OfficialPreparationTransferResult SignedIndexScanSession::acquireForInspection(
 	OfficialPreparationSession &preparation, const OfficialPreparationTask &task,
 	const provider_worker_index_detail::Services &services,
-	const PreparationCancellation				 &cancellation)
+	const PreparationCancellation &cancellation, const std::wstring_view localArchivePath)
 {
+	// 機種別の署名行は型付き経路だけへ渡し、WiXや通常索引の取得権限を使いません
+	if( task.target.providerId == SIGNED_INDEX_PROVIDER_ID &&
+	   task.target.resourceId == ASUS_MODEL_ZIP_INSPECTION_RESOURCE) {
+		return acquireAsusForInspection( preparation, task, services, cancellation,
+										localArchivePath) ;
+	}
+
+	// ZIP指定を通常のネットワーク取得へ転用しません
+	if( !localArchivePath.empty()) {
+		return {OfficialPreparationItemState::REJECTED, E_ACCESSDENIED, 0U} ;
+	}
+
 	IndexPreparationItemSummary item{.targetIdentity =
 										 task.target.identity} ;	// URL・hash・pathを含みません
 	// 実active taskと元planが一致しない要求は共通取得より前に拒否します
@@ -1029,9 +1858,24 @@ OfficialPreparationTransferResult SignedIndexScanSession::acquireForInspection(
 				0U} ;
 	}
 
+	// 取得前に元メーカー候補の属性を再観測します
+	const auto vendorScope = binding_.reverifyVendorInboxTarget( adapter_, task.target) ;
+	// 別端末や別属性を同じ選択のダウンロードへ流用しません
+	if( vendorScope != 0U) {
+		return {OfficialPreparationItemState::REJECTED, vendorScope, 0U} ;
+	}
+
 	const auto approved = std::ranges::find(
 		adapter_.bindings_, task.target,
-		&SignedIndexAcquisitionAdapter::PreparedBinding::target) ;	// 元の取得計画に結ぶ私有行です
+		&SignedIndexAcquisitionAdapter::PreparedBinding::target) ;					// 元の取得計画に結ぶ私有行です
+	const auto	originalRelations = acquisitionLookup_->relations() ;				// 同じ実タスクに結ぶ元関係
+	const auto	originalRows = acquisitionLookup_->snapshot().consumerRecords() ;	// 同じ親の元行
+	const auto *approvedRow =
+		approved != adapter_.bindings_.end() &&
+				approved->relationIndex < originalRelations.size() &&
+				originalRelations[approved->relationIndex].recordIndex < originalRows.size()
+			? &originalRows[originalRelations[approved->relationIndex].recordIndex]
+			: nullptr ;	// 同意済み配布の用途
 	const bool inspectWix =
 		// 規約確認前の取得だけです
 		task.target.terms == OfficialPreparationTerms::INSPECTION_ONLY ;
@@ -1134,8 +1978,7 @@ OfficialPreparationTransferResult SignedIndexScanSession::acquireForInspection(
 			acquisitionLookup_->snapshot().consumerRecords() ;
 		// ZIP内と二段リンク用の元レコードだけを承認済みの再照合へ進める
 		if( index < records.size() && records[index].acquisitionDescriptor &&
-		   SignedIndexAcquisitionAdapter::requiresApprovedTermsRecheck(
-			   records[index].acquisitionDescriptor->terms)) {
+		   SignedIndexAcquisitionAdapter::requiresApprovedTermsRecheck( records[index])) {
 			auto termsCost =
 				services.costReader
 					? services.costReader()
@@ -1165,7 +2008,9 @@ OfficialPreparationTransferResult SignedIndexScanSession::acquireForInspection(
 	}
 
 	// 原TRANSFERのowned fileだけを直接参照します。local→localの連鎖を作りません
-	for( std::size_t sourceIndex = 0U; !inspectWix && sourceIndex < binding_.records_.size();
+	for( std::size_t sourceIndex = 0U;
+		!inspectWix && (!approvedRow || !approvedRow->copyInfEvidence) &&
+		sourceIndex < binding_.records_.size();
 		++sourceIndex) {
 		const auto &source = binding_.records_[sourceIndex] ;	// 原owned recordです
 		// 同配布tupleの原所有があれば通信へfallbackせず、新承認の独立検査へ進みます
@@ -1348,6 +2193,21 @@ OfficialPreparationTransferResult SignedIndexScanSession::acquireForInspection(
 		}
 
 		auto &inspected = record.inspection ;	// 内容・CATの個別拒否と保護閉包を所有します
+		// 配置付きSFXは同じ規約・封印から内容専用検査へ進み、通常の導入用記録へ渡さない
+		if( distribution.copyInfEvidence) {
+			item.copyInfInspection = true ;
+			// 元sealと端末が変わった場合は内容を開かない
+			if( item.contentError == 0U) {
+				inspectBoundCopyInf( distribution, acquisitionLookup_->relations()[relationIndex],
+									record, item, services, cancellation) ;
+			} else {
+				item.content = IndexedDriverInspectionState::INPUT_REJECTED ;
+			}
+
+			preparationSummary_.items.push_back( std::move( item)) ;
+			return {OfficialPreparationItemState::ACQUIRED_FOR_INSPECTION, 0U, acquired.byteCount} ;
+		}
+
 		// WiXは元封印を同梱規約とドライバーの専用内容検査へ渡します
 		if( inspectWix) {
 			const auto byteCount =
@@ -1450,6 +2310,96 @@ OfficialPreparationTransferResult SignedIndexScanSession::acquireForInspection(
 				? OfficialPreparationItemState::REJECTED
 				: OfficialPreparationItemState::FAILURE,
 			acquireError, acquired.byteCount} ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同意した配置付きSFXの封印済み本体と同じ機器のWindows順位を検査する
+ * @param[in] original 取得を許可した専用領域の元配布行
+ * @param[in] relation 同じ元行と一台を結ぶ完全Hardware IDの関係
+ * @param[in] record 同じ元taskと検査入力を所有する一時値
+ * @param[in,out] item 内容・順位を独立して残す表示用結果
+ * @param[in] services Windowsと信頼時刻のworker依存
+ * @param[in] cancellation 同じ操作の協調停止
+ * @pre 呼出し側が元taskの承認と転送sealを検査済み
+ * @note 内容と順位の検査に限定し、導入候補やトークンを発行しない
+ */
+//------------------------------------------------------------------------------
+void SignedIndexScanSession::inspectBoundCopyInf(
+	const IndexDistributionRecord &original, const IndexRecordRelation &relation,
+	const SignedIndexCandidateBindingSession::PreparedRecord &record,
+	IndexPreparationItemSummary &item, const provider_worker_index_detail::Services &services,
+	const PreparationCancellation &cancellation)
+{
+	item.content	  = IndexedDriverInspectionState::INPUT_REJECTED ;
+	item.contentError = E_ACCESSDENIED ;
+	// 同じ元機器、完全Hardware ID、OS観測がそろうまで検査しない
+	if( !bindingStore_ || !host_ || !host_->observation.value || !relation.deviceIdentity ||
+	   !relation.deviceProof || !relation.publicIdIndex ||
+	   !isIndexLookupIdEligible( original, *relation.publicIdIndex, true)) {
+		return ;
+	}
+
+	const auto &publicId =
+		original.publishedIdentityEvidence.pnpIds[*relation.publicIdIndex].value ;	// 照合済み完全ID
+	const std::wstring hardwareId{publicId.begin(), publicId.end()} ;				// 元公開値の同じASCII表記
+	const auto		   initial = services.utc() ;									// 検査前の元時計
+	item.contentError = adapter_.revalidateHostForAcquisition( record.task, context_, initial) ;
+	// 失効や同じWindows環境の再観測に失敗した元本体を開かない
+	if( item.contentError != 0U) {
+		return ;
+	}
+
+	item.inputBound = true ;
+	CollectorInfContentInspection content ;	// 導入用の閉包型へ変換しない内容結果
+	item.contentError = inspectSignedIndexCopyInfContent(
+		original, record.input, *host_->observation.value, hardwareId, cancellation, content) ;
+	// 内容検査で止まった場合は順位判定を行わない
+	if( item.contentError != 0U) {
+		item.content = item.contentError == HRESULT_FROM_WIN32( ERROR_CANCELLED)
+						   ? IndexedDriverInspectionState::CANCELLED
+						   : IndexedDriverInspectionState::INSPECTION_FAILED ;
+		return ;
+	}
+
+	// 署名と参照を検査した閉包のファイル数に、同じ閉包の基本INF一件を結びます
+	item.content			= IndexedDriverInspectionState::INSPECTION_COMPLETED ;
+	item.inventoryFileCount = content.closure.entries.size() ;
+	item.infCount = item.parsedInfCount = item.acceptedInfCount = 1U ;
+	const auto beforeRank = services.utc() ;	// 時間がかかる展開を終えた後の現在UTC
+	// 期限や端末条件が変化した場合は順位を照会しない
+	if( !initial || !beforeRank || *beforeRank < *initial) {
+		item.copyInfRankError = E_ACCESSDENIED ;
+		return ;
+	}
+
+	item.copyInfRankError =
+		adapter_.revalidateHostForAcquisition( record.task, context_, beforeRank) ;
+	// 元配布の有効性・元機器と停止条件を確認してから同じINFだけを読み取る
+	if( item.copyInfRankError != 0U || (cancellation && cancellation())) {
+		return ;
+	}
+
+	const auto &verified = content.closure.packages.front() ;	// 同じ保護領域にある検査済み基本INF
+	OfficialDriverRankAudit rank ;								// 同じWindows互換一覧の非実行判断
+	item.copyInfRankError = bindingStore_->auditOfficialInfRank(
+		record.task.scanSessionId, *relation.deviceIdentity, *content.workspace, verified, rank) ;
+	const auto afterRank = services.utc() ;	// 判定を応答へ渡す時点
+	// 停止、時計の逆行、又は元機器・元期限の変化後は順位を確定させない
+	if( (cancellation && cancellation()) || !afterRank || *afterRank < *beforeRank) {
+		item.copyInfRankError = E_ACCESSDENIED ;
+		return ;
+	}
+
+	// 原順位APIが成功した場合だけ同じ元情報を最後に再照合する
+	if( item.copyInfRankError == 0U) {
+		item.copyInfRankError =
+			adapter_.revalidateHostForAcquisition( record.task, context_, afterRank) ;
+		// 順位の元結果を導入状態に変換せずそのまま保持する
+		if( item.copyInfRankError == 0U) {
+			item.copyInfRank = rank.decision ;
+		}
+	}
 }
 
 //------------------------------------------------------------------------------
@@ -1634,19 +2584,77 @@ NativeError SignedIndexScanSession::inspectBoundArchive(
 		}
 	}
 
+	const bool storeComponent =
+		// 元の作用通知付きレコードです
+		mayInspectIndexedStoreComponent( original) ;
 	// 従来のレコードは通常の導入用閉包を返します
-	if( original.recordSchemaVersion != 6U) {
-		return inspectIndexedDriverPackage( record.task.scanSessionId, record.hint, record.input,
-										   format, record.inspection, cancellation) ;
+	if( original.recordSchemaVersion != 6U && !storeComponent) {
+		// 既存の取得と署名閉包の検査結果です
+		const auto regular =
+			inspectIndexedDriverPackage( record.task.scanSessionId, record.hint, record.input,
+										format, record.inspection, cancellation) ;
+		// 通常検査済みで一台の元選択を保持する公式v3だけが音声作用の検査を試せます
+		if( regular != 0U || format != OfficialDriverArchiveFormat::CABINET ||
+		   record.task.target.deviceCount != 1U || !mayInspectIndexedAudioComponent( original) ||
+		   record.inspection.inspection.infs.size() != 1U) {
+			return regular ;
+		}
+
+		const auto &inf = record.inspection.inspection.infs.front() ;	// 既存検査が保持した元INFです
+		// 署名閉包の不成立は引き継がず、依存のない通常Componentは既存経路に残します
+		if( inf.state != CommonInfInspectionState::VERIFIED || inf.closure.packages.size() != 1U ||
+		   !inf.closure.packages.front().unresolvedIncludeNeeds) {
+			return regular ;
+		}
+
+		IndexedAudioComponentInspection audio ;	// 元の取得物に結ぶ全一覧と選択作用です
+		// 通常検査が保持する同じ署名閉包を借用します
+		const auto						checked = inspectIndexedAudioComponent(
+			 record.task.scanSessionId, record.hint, record.input, original,
+			 record.inspection.inspection, audio, cancellation) ;
+		// 異なる作用や未対応の別候補では、既存の内容と失敗理由を保持します
+		if( checked != 0U &&
+		   checked != static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_CANCELLED))) {
+			record.audioComponentInspectionError = checked ;
+			return regular ;
+		}
+
+		// 取消し時は選択作用と通常閉包の両方を破棄します
+		if( checked != 0U) {
+			record.inspection		= {} ;
+			record.inspection.state = IndexedDriverInspectionState::CANCELLED ;
+			record.inspection.error = checked ;
+			return checked ;
+		}
+
+		try {
+			record.audioComponentInspection =
+				std::make_shared<const IndexedAudioComponentInspection>( std::move( audio)) ;
+		} catch( const std::bad_alloc &) {
+			record.inspection		= {} ;
+			record.inspection.state = IndexedDriverInspectionState::INSPECTION_FAILED ;
+			record.inspection.error = E_OUTOFMEMORY ;
+			return E_OUTOFMEMORY ;
+		}
+
+		return 0U ;
 	}
 
 	CollectorDriverPackageContent scoped ;	// 選択元に結ぶ非導入内容だけです
 	// 元の公式Models証拠があるCABには専用照合を使い、選択した配布物の内容検査の診断を保持します
-	auto error = original.scopedModelsEvidence && format == OfficialDriverArchiveFormat::CABINET
-					 ? inspectIndexedScopedDriverPackage(
-						   record.task.scanSessionId, record.hint, record.input,
-						   *original.scopedModelsEvidence, scoped, cancellation)
-					 : static_cast<NativeError>( E_ACCESSDENIED) ;
+	auto						  error =
+		 storeComponent
+									 ? (format == OfficialDriverArchiveFormat::CABINET &&
+						record.task.target.deviceCount == 1U &&
+						record.task.target.requiresPrerequisiteConfirmation
+											? inspectIndexedStoreComponent( record.task.scanSessionId, record.hint,
+																		   record.input, original, scoped, cancellation)
+											: static_cast<NativeError>( E_ACCESSDENIED))
+								 : original.scopedModelsEvidence && format == OfficialDriverArchiveFormat::CABINET
+									 ? inspectIndexedScopedDriverPackage( record.task.scanSessionId, record.hint,
+																		 record.input, *original.scopedModelsEvidence,
+																		 scoped, cancellation)
+									 : static_cast<NativeError>( E_ACCESSDENIED) ;
 	// 元検査の成功時だけ読み取り専用で保持し、確保失敗を内容完了にしません
 	if( error == 0U) {
 		try {
@@ -1686,6 +2694,7 @@ NativeError SignedIndexScanSession::retainInspection(
 		// 表示と取得結果の両方に残す元の容量拒否
 		const auto error = static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_FILE_TOO_LARGE)) ;
 		record.scopedInspection.reset() ;
+		record.audioComponentInspection.reset() ;
 		record.inspection.inspection = {} ;
 		record.inspection.state		 = IndexedDriverInspectionState::INSPECTION_FAILED ;
 		record.inspection.error		 = error ;
@@ -1773,8 +2782,7 @@ OfficialPreparationTransferResult SignedIndexScanSession::inspectRetainedBody(
 					.consumerRecords()[acquisitionLookup_->relations()[binding->relationIndex]
 										   .recordIndex] ;	// 新Bの認証済み元行です
 			// 別操作又は旧計画の規約照合で、再利用に対する同意を代用しません
-			if( SignedIndexAcquisitionAdapter::requiresApprovedTermsRecheck(
-				   original.acquisitionDescriptor->terms) &&
+			if( SignedIndexAcquisitionAdapter::requiresApprovedTermsRecheck( original) &&
 			   (binding->recheckedTermsOperation != task.operationId ||
 				binding->recheckedTermsPlan != task.planId ||
 				binding->recheckedTermsOperation == 0U)) {
@@ -1966,7 +2974,7 @@ bool SignedIndexScanSession::retainPreparationPlan(
 	OfficialPreparationPlan &plan, const provider_worker_index_detail::Services &services)
 {
 	// 原索引ownerなしで索引targetを新たに追加しません
-	if( !acquisitionLookup_) {
+	if( !acquisitionLookup_ && asusDeviceMatches_.empty()) {
 		return std::ranges::none_of( plan.targets, []( const auto &target) {
 			return target.providerId == SIGNED_INDEX_PROVIDER_ID ;
 		}) ;
@@ -1985,6 +2993,15 @@ bool SignedIndexScanSession::retainPreparationPlan(
 			return false ;
 		}
 
+		// 機種別の検査は同じ元対象と端末の有効期限だけで引き継ぎを判断します
+		if( target.resourceId == ASUS_MODEL_ZIP_INSPECTION_RESOURCE) {
+			return std::ranges::none_of( asusDeviceMatches_, [&]( const auto &match) {
+				return match.inspectionTarget && *match.inspectionTarget == target &&
+					   !match.inspectionClaimed && matchedAsusRow( match, now) &&
+					   *now >= match.inspectionPublishedAt ;
+			}) ;
+		}
+
 		const auto	binding = std::ranges::find_if( adapter_.bindings_, [&]( const auto &entry) {
 			 return entry.target == target ;
 		 }) ;				// 元targetです
@@ -1994,6 +3011,7 @@ bool SignedIndexScanSession::retainPreparationPlan(
 	}) ;
 	preparationSummary_.planId = plan.planId ;
 	preparationSummary_.items.clear() ;
+	preparationSummary_.asusRank.reset() ;
 	preparationSummary_.plannedTargets = static_cast<std::uint64_t>(
 		std::ranges::count( plan.targets, std::wstring{SIGNED_INDEX_PROVIDER_ID},
 						   &OfficialPreparationTarget::providerId)) ;
@@ -2010,6 +3028,7 @@ bool SignedIndexScanSession::retainPreparationPlan(
 void SignedIndexScanSession::invalidateAcquisition() noexcept
 {
 	adapter_.invalidate() ;
+	std::ranges::for_each( asusDeviceMatches_, []( auto &match) { match.inspectionTarget.reset() ; }) ;
 }
 
 //------------------------------------------------------------------------------
@@ -2020,5 +3039,6 @@ void SignedIndexScanSession::invalidateAcquisition() noexcept
 void SignedIndexScanSession::closeAcquisitionForInstall() noexcept
 {
 	adapter_.closeAcquisitionForInstall() ;
+	std::ranges::for_each( asusDeviceMatches_, []( auto &match) { match.inspectionTarget.reset() ; }) ;
 }
 } // namespace drivercrate

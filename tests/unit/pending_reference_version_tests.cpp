@@ -2,7 +2,7 @@
 /**
  * @file pending_reference_version_tests.cpp
  * @brief 取得前の版比較とsession/現在観測不足の非導入回帰
- * @version 01.00.02
+ * @version 01.00.04
  * @date 2026/11/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -22,6 +22,8 @@
  * Ver.01.00.00 Shunji Ogawa  2026/11/03  新規作成
  * Ver.01.00.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.00.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.00.03 Shunji Ogawa  2026/11/29  検査専用参照の版比較と元対象の分離を検証
+ * Ver.01.00.04 Shunji Ogawa  2026/12/04  同版での日付改訂と不正・未観測日を検証
  * </pre>
  * @note 全deviceと版は架空です。Windows適合・導入許可・networkを使用しません
  * @see docs/adr/0428-newer-index-reference-confirmation.md
@@ -106,8 +108,39 @@ void run()
 		   rows[1].preparationTargetIdentity == L"fixture-target") ;
 	rows[1].version = L"1.2.3.4" ;
 	expect( classifyPendingReferenceVersion( rows[1], rows, 8U) == PendingReferenceVersion::SAME) ;
+	// 同じ版でも、元INFの実在日がWindows現用日より後なら取得前の更新確認に含めます
+	rows[0].driverDate					  = L"2025/10/03" ;
+	rows[0].deviceObservation->date.state = DevicePropertyReadState::VALUE ;
+	rows[1].driverDate					  = L"2026-03-19" ;
+	expect( classifyPendingReferenceVersion( rows[1], rows, 8U) == PendingReferenceVersion::NEWER) ;
+	rows[0].deviceObservation->date.state = DevicePropertyReadState::NOT_READ ;
+	expect( classifyPendingReferenceVersion( rows[1], rows, 8U) == PendingReferenceVersion::SAME) ;
+	rows[0].deviceObservation->date.state = DevicePropertyReadState::VALUE ;
+	// 同日・旧日・混在表記・欠損・不正暦日のすべてを同版に留めます
+	for( const auto date : {L"2025-10-03", L"2025-10-02", L"2026/03-19", L"", L"2026-02-29"}) {
+		rows[1].driverDate = date ;
+		expect( classifyPendingReferenceVersion( rows[1], rows, 8U) == PendingReferenceVersion::SAME) ;
+	}
+
 	rows[1].version = L"1.2.2.65535" ;
 	expect( classifyPendingReferenceVersion( rows[1], rows, 8U) == PendingReferenceVersion::OLDER) ;
+	rows = sample() ;
+	rows[1].preparationTargetIdentity.clear() ;
+	rows[1].inspectionTargetIdentity = L"fixture-inspection" ;
+	expect( classifyPendingReferenceVersion( rows[1], rows, 8U) == PendingReferenceVersion::UNKNOWN) ;
+	expect( classifyPendingReferenceVersion( rows[1], rows, 8U, L"another-inspection") ==
+		   PendingReferenceVersion::UNKNOWN) ;
+	expect( classifyPendingReferenceVersion( rows[1], rows, 8U, L"fixture-inspection") ==
+		   PendingReferenceVersion::NEWER) ;
+	rows[1].version						  = rows[0].version ;
+	rows[0].driverDate					  = L"2025/10/03" ;
+	rows[0].deviceObservation->date.state = DevicePropertyReadState::VALUE ;
+	rows[1].driverDate					  = L"2026-03-19" ;
+	expect( classifyPendingReferenceVersion( rows[1], rows, 8U, L"fixture-inspection") ==
+		   PendingReferenceVersion::SAME) ;
+	rows[1].preparationTargetIdentity = L"another-route" ;
+	expect( classifyPendingReferenceVersion( rows[1], rows, 8U, L"fixture-inspection") ==
+		   PendingReferenceVersion::UNKNOWN) ;
 	// 毎回独立した元snapshotへ一つだけ不足を加えます
 	for( unsigned mode{}; mode < 15U; ++mode) {
 		rows = sample() ;

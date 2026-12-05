@@ -2,7 +2,7 @@
 /**
  * @file storage_inf_effects_internal.h
  * @brief PACKAGE由来の選択storage作用と現service観測を有限に検査します
- * @version 01.40.00
+ * @version 01.41.00
  * @date 2026/11/15
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -60,6 +60,7 @@
  * Ver.01.38.00 Shunji Ogawa  2026/11/27  Display補助の現用SCM構成と署名実体を照合
  * Ver.01.39.00 Shunji Ogawa  2026/11/27  Display登録処理が読むSoftwareComponentクラスを観測
  * Ver.01.40.00 Shunji Ogawa  2026/11/27  選択DisplayのOpenCL登録値と共有の旧マーカーを観測
+ * Ver.01.41.00 Shunji Ogawa  2026/12/03  音声子の旧署名と共有COM・サービスの現用観測を結合
  * </pre>
  *
  * @note ここで返す値は非権限です。ADMIN原byteと一意native nodeを持つprivate factoryだけが資格化します
@@ -602,6 +603,34 @@ struct DisplayType1RegistryValue {
 	 */
 	bool				   operator==( const DisplayType1RegistryValue &other) const = default ;
 } ;
+
+/** @brief 旧署名付き音声子機器の現在SCMと共有COMの観測です */
+struct RegisteredAudioComponentState {
+	/// 保護、実行状態、追加依存や回復設定を含む同じサービスの完全な構成です
+	AuxiliaryStorageServiceSnapshot						  service ;
+	/// 候補作用順の従来値です。不存在は空、キー作成はREG_NONEの長さ0です
+	std::vector<std::optional<DisplayType1RegistryValue>> comValues ;
+	/**
+	 * @brief 同一候補への独立した再観測を元設定と元バイトで比較します
+	 * @param[in] other 同じ旧署名と候補作用で確認した観測です
+	 * @return 現用SCMと共有COMの観測がすべて一致した場合trueです
+	 */
+	[[nodiscard]] bool operator==( const RegisteredAudioComponentState &other) const = default ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 音声子の現在のサービスと候補が変更する共有COMを旧署名の選択へ照合します
+ * @param[in] registered 現用選択と全媒体が同じ旧CATに結び付いた元登録です
+ * @param[in] candidate 同じ機能に対する署名付き更新候補の作用です
+ * @param[out] state 成功時だけ安定した現用観測です。失敗時は空です
+ * @return 元登録と現在の所有が一致する場合0、競合、変更又は読取りの失敗はHRESULTです
+ * @note 読取り専用です。追加のSCM設定を記録し、依存・回復設定の保持や導入を許可しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError readRegisteredAudioComponentState(
+	const RegisteredSoftwareComponentPackage &registered,
+	const SelectedComponentInfEffects &candidate, RegisteredAudioComponentState &state) ;
 
 /** @brief 選択DisplayのOpenCL Type 1が触れるレジストリの非権限観測 */
 struct DisplayType1RegistrySnapshot {

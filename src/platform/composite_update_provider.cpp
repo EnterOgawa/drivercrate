@@ -2,7 +2,7 @@
 /**
  * @file composite_update_provider.cpp
  * @brief 複合update provider実装
- * @version 01.23.00
+ * @version 01.25.01
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -112,6 +112,9 @@
  * Ver.01.21.00 Shunji Ogawa  2026/11/23  現行計画へ残る検査専用対象を候補に維持
  * Ver.01.22.00 Shunji Ogawa  2026/11/23  取得操作の取消し時に新候補を確定しない
  * Ver.01.23.00 Shunji Ogawa  2026/11/23  当該操作のWiX規約同意を復元前の照合と指定導入へ渡す
+ * Ver.01.24.00 Shunji Ogawa  2026/11/29  機種別署名行を通常検索の閲覧候補として発行
+ * Ver.01.25.00 Shunji Ogawa  2026/11/29  元検索計画を機種別候補の明示検査へ引き渡す
+ * Ver.01.25.01 Shunji Ogawa  2026/12/02  継続計画から元表示に結び付かない通常取得を除く
  * </pre>
  *
  * @note 既存registryで検索・選択取得・導入を振り分け、sessionとProviderの一致を維持します
@@ -3104,6 +3107,45 @@ bool CompositeUpdateProvider::isRetainedPreparationReference(
 }
 //------------------------------------------------------------------------------
 /**
+ * @brief 継続計画の署名索引の通常取得を、元表示で全機器を結合した対象へ絞ります
+ * @param[in,out] plan 同じスキャンの未選択対象です。該当対象だけを除き、元値と順序は保持します
+ * @note 同じworker上で同期処理します。検査専用対象と他の取得元は各自の検証へ渡します
+ */
+//------------------------------------------------------------------------------
+void CompositeUpdateProvider::pruneUnpublishedIndexPreparationTargets(
+	OfficialPreparationPlan &plan) const
+{
+	// 別スキャンの候補を借りず、残計画の元スキャン検証へ渡します
+	if( plan.scanSessionId != scanSessionId_) {
+		return ;
+	}
+
+	std::unordered_map<std::wstring_view, std::unordered_set<std::wstring_view>>
+		publishedDevices ;	// 同じ表示snapshotから対象別に借用した一意な機器集合です
+	// 元スキャンが発行した各参照を、一対象・一機器につき一度だけ集計します
+	for( const auto &candidate : displayedCandidates_) {
+		// 現在行や検査専用行の機器を通常取得の対象数に加えません
+		if( !candidate.current && !candidate.installable &&
+		   candidate.providerId == SIGNED_INDEX_PROVIDER_ID &&
+		   !candidate.preparationTargetIdentity.empty()) {
+			publishedDevices[candidate.preparationTargetIdentity].insert( candidate.deviceIdentity) ;
+		}
+	}
+
+	// 表示から除いた観測や、元の機器集合が揃わない対象を含めず、他の対象はそのまま渡します
+	std::erase_if( plan.targets, [&publishedDevices]( const auto &target) {
+		// 検査専用対象は元機器と検査票による独立の照合を使います
+		if( target.providerId != SIGNED_INDEX_PROVIDER_ID ||
+		   target.terms == OfficialPreparationTerms::INSPECTION_ONLY) {
+			return false ;
+		}
+
+		const auto devices = publishedDevices.find( target.identity) ;	// 元画面に発行した機器集合です
+		return devices == publishedDevices.end() || devices->second.size() != target.deviceCount ;
+	}) ;
+}
+//------------------------------------------------------------------------------
+/**
  * @brief 現行計画で未消費の検査専用対象だけを元候補に保持します
  * @param[in] plan 同じworkerが照合した現行計画です。nullptrの場合は検査対象をすべて失効します
  * @note 同期中だけ借用します。署名索引の検査対象と候補の結合を狭め、通常の準備対象や表示行を保持します
@@ -4231,7 +4273,7 @@ void CompositeUpdateProvider::bindSignedIndexSession(
  * @brief 同じ端末へ照合した署名索引参照を通常の候補表示へ加えます
  * @param[in] plan 同じスキャンの準備計画です。取得対象なしの場合は空です
  * @param[in,out] result 同scanでUIへ発行する結果
- * @note 通常取得参照だけ既存の準備経路へ結合し、検査専用のWiX行には実行経路を登録しません
+ * @note 通常取得参照だけ既存の準備経路へ結合し、検査専用行には実行経路を登録しません
  */
 //------------------------------------------------------------------------------
 void CompositeUpdateProvider::finishSignedIndexScanPublication( const OfficialPreparationPlan &plan,
@@ -4248,8 +4290,8 @@ void CompositeUpdateProvider::finishSignedIndexScanPublication( const OfficialPr
 		retainedPreparationPlan_ = plan ;
 	}
 
-	// 署名索引が未成立・未有効なら通常Provider候補をそのまま維持します
-	if( !signedIndexSession_ || !signedIndexSession_->acquisitionLookup_) {
+	// 当該スキャンに署名索引を接続していなければ他Providerの候補だけを使います
+	if( !signedIndexSession_) {
 		return ;
 	}
 
@@ -4257,11 +4299,15 @@ void CompositeUpdateProvider::finishSignedIndexScanPublication( const OfficialPr
 							? signedIndexServices_->utc()
 							: std::nullopt ;	// 同じworkerの信頼UTCです
 	// 同snapshotと原計画から発行する非導入参照の所有copy。全検証後だけcommitする
-	auto	   references = signedIndexSession_->binding_.makeReferences(
-		  signedIndexSession_->acquisitionLookup_, signedIndexSession_->adapter_, plan,
-		  displayedCandidates_, officialDiscoveryHints_, nowUtc) ;
+	auto	   references =
+		  signedIndexSession_->acquisitionLookup_
+				  ? signedIndexSession_->binding_.makeReferences(
+					signedIndexSession_->acquisitionLookup_, signedIndexSession_->adapter_, plan,
+					displayedCandidates_, officialDiscoveryHints_, nowUtc)
+				  : std::vector<UpdateCandidate>{} ;
+	signedIndexSession_->appendAsusReferences( plan, displayedCandidates_, nowUtc, references) ;
 	// 新しい参照も取得対象もなければ空計画を発行しません
-	if( references.empty() && plan.targets.empty()) {
+	if( references.empty() && (!signedIndexSession_->acquisitionLookup_ || plan.targets.empty())) {
 		return ;
 	}
 
@@ -4277,7 +4323,7 @@ void CompositeUpdateProvider::finishSignedIndexScanPublication( const OfficialPr
 			throw std::logic_error( "index reference publication mismatch") ;
 		}
 
-		// 検査専用のWiX行は独立した対象を表示し、実行経路を登録しません
+		// 検査専用行は独立した対象を表示し、実行経路を登録しません
 		if( !candidate.preparationTargetIdentity.empty() &&
 		   !providers.emplace( candidate.identity, candidate.providerId).second) {
 			throw std::logic_error( "index reference provider mismatch") ;

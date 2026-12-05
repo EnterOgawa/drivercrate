@@ -2,7 +2,7 @@
 /**
  * @file client_min_build_scope.h
  * @brief client最低buildの非権限scopeと収集側の厳密照合を定義します
- * @version 01.09.00
+ * @version 01.10.02
  * @date 2026/11/18
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -29,6 +29,9 @@
  * Ver.01.07.00 Shunji Ogawa  2026/11/20  検索行の同版順序と明細の製品比較を共通化
  * Ver.01.08.00 Shunji Ogawa  2026/11/22  公式Models専用行を同ホスト再観測の対象に追加
  * Ver.01.09.00 Shunji Ogawa  2026/11/23  WiX配布のWindowsクライアント条件を同一端末へ照合
+ * Ver.01.10.00 Shunji Ogawa  2026/12/02  配置付きSFXとWiXのクライアント照合を共通化
+ * Ver.01.10.01 Shunji Ogawa  2026/12/02  25H2以降の保守用ドライバー単独明細の照合条件を記載
+ * Ver.01.10.02 Shunji Ogawa  2026/12/04  25H2以降の通常とSの保守用明細を契約へ反映
  * </pre>
  * @note JSONは同MTAの同期借用だけです。scopeはmetadata申告であり、取得/導入能力ではありません
  * @see docs/adr/0511-client-minimum-build-index-scope.md
@@ -155,14 +158,14 @@ struct ClientMinBuildScope {
 
 //------------------------------------------------------------------------------
 /**
- * @brief 署名索引のWiX配布条件を同じ端末で観測したWindowsの種類とアーキテクチャへ照合します
+ * @brief 署名索引のWiXと配置付きSFXの配布条件を同じ端末で観測したWindowsの種類とアーキテクチャへ照合します
  * @param[in] record 元OSとアーキテクチャを保持する認証済みレコードです
  * @param[in] observed 同スキャンで取得した端末の観測です
  * @return 未観測、未対応、不一致又は対象条件の一致を表す判定です
  * @note 一致は候補の照合に限ります。通信・導入許可・INFの適用判定は別に行います
  */
 //------------------------------------------------------------------------------
-[[nodiscard]] IndexHostGateResult matchWixIndexHost(
+[[nodiscard]] IndexHostGateResult matchIndexInspectionHost(
 	const IndexDistributionRecord &record, const WindowsHostPlatformObservation &observed) noexcept ;
 
 //------------------------------------------------------------------------------
@@ -211,7 +214,7 @@ struct ClientMinBuildScope {
  * @brief 可視製品欄を明示Client最低buildの全表記に照合します
  * @param[in] products 同じ更新行又は明細の可視製品欄の原文です
  * @param[in] minimumBuild 期待する正規floorです
- * @return 通常Clientの二表記があり、追加表記が同版Client Sに限られる場合trueです
+ * @return 通常Clientの二表記か、25H2以降の通常とSの保守用だけがある場合trueです
  * @throws std::bad_alloc 比較値の割当てに失敗しました
  * @throws std::regex_error 固定比較式の処理に失敗しました
  * @note 検索行の結果は明細確認順に限り使用します。Architectureと適用性は明細で確認します
@@ -226,7 +229,7 @@ struct ClientMinBuildScope {
  * @param[in] products 元ownerのplain support本文です
  * @param[in] architecture 元ownerのplain architecture本文です
  * @param[in] minimumBuild 期待する正規floorです。旧呼出しの既定26200を保持します
- * @return 単独AMD64と通常Clientの二表記が成立し、追加表記が同リリースのClient Sに限られる場合true
+ * @return 単独AMD64で、製品欄が許容するClient製品集合または25H2以降の通常Client保守用ならtrueです
  * @throws std::bad_alloc 比較値の割当て失敗です
  * @throws std::regex_error 固定比較式の処理失敗です
  */

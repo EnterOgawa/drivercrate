@@ -2,7 +2,7 @@
 /**
  * @file system_inf_effects_internal.cpp
  * @brief 選択SYSTEM原文の閉じた作用を二相で検査します
- * @version 01.14.00
+ * @version 01.16.00
  * @date 2026/11/13
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -35,6 +35,8 @@
  * Ver.01.12.00 Shunji Ogawa  2026/11/24  Serenumの元作用と現在の要求時サービス設定を照合
  * Ver.01.13.00 Shunji Ogawa  2026/11/24  正規WinUSBの元作用と要求時サービス実体を照合
  * Ver.01.14.00 Shunji Ogawa  2026/11/27  空白付きDisplay補助サービスの構成と変更権限を照合
+ * Ver.01.15.00 Shunji Ogawa  2026/11/29  機器別PCI ASPMの同梱二文書と一つのDWORDを検査
+ * Ver.01.16.00 Shunji Ogawa  2026/11/29  選択機器の同梱PCIブリッジ三節と元起動作用を検査
  * </pre>
  *
  * @note 全原文/参照/実file確認後だけ私有tupleを返し、導入/registry/SCM変更を行いません
@@ -756,6 +758,10 @@ NativeError verifyStructures( EffectState &state)
 		const bool winUsb = state.api.winUsbInboxDocument != 0U &&
 							effect.source.document ==
 								state.api.winUsbInboxDocument ;	// 同梱WinUSBの全作用を照合済みです
+		const bool pciBridge =
+			state.api.pciBridgePciDocument != 0U &&
+			effect.source.document ==
+				state.api.pciBridgePciDocument ;	// 先に全選択節を確認したWindows PCIです
 		// data節は後段の型付きvalidatorが全行確認します
 		if( context == SystemInfContext::REGISTRY || context == SystemInfContext::PROPERTY) {
 			continue ;
@@ -841,10 +847,11 @@ NativeError verifyStructures( EffectState &state)
 			std::uint64_t		start{} ;	// 元開始方式です
 			std::uint64_t		control{} ;	// 元error controlです
 			const std::uint64_t startType =
-				nvme || ahci ? SERVICE_BOOT_START
-							 : SERVICE_DEMAND_START ;	// 署名済み標準ストレージの起動時動作です
+				nvme || ahci || pciBridge
+					? SERVICE_BOOT_START
+					: SERVICE_DEMAND_START ;	// 署名済み標準ストレージの起動時動作です
 			const std::uint64_t errorControl =
-				nvme || ahci ? SERVICE_ERROR_CRITICAL
+				nvme || ahci || pciBridge ? SERVICE_ERROR_CRITICAL
 				: ports && same( v[0], L"Serial")
 					? SERVICE_ERROR_IGNORE
 					: SERVICE_ERROR_NORMAL ;									// 照合済み原作用の起動エラー動作です
@@ -1043,7 +1050,7 @@ NativeError verifyStructures( EffectState &state)
 			 key == L"errorcontrol" || key == L"servicebinary" ||
 			 ((wifiBus || winUsb) && key == L"description") ||
 			 (key == L"loadordergroup" &&
-			  (nvme || ahci || ports ||
+			  (nvme || ahci || ports || pciBridge ||
 			   (state.api.sdBusInboxDocument != 0U &&
 				effect.source.document == state.api.sdBusInboxDocument)))) ;
 		const bool kernelField = context == SystemInfContext::KMDF &&
@@ -2780,6 +2787,141 @@ NativeError verifyWinUsbInboxEffects( EffectState &state)
 }
 //------------------------------------------------------------------------------
 /**
+ * @brief 正規のmachine.infから委譲された機器別PCI ASPMの一つの作用を確認する
+ * @param[in,out] state 同じ選択の全到達節、元行と固定診断
+ * @return 対象なし又は全節・全行が成立した場合0、その他はHRESULT
+ */
+//------------------------------------------------------------------------------
+NativeError verifyNetPciAspmEffects( EffectState &state)
+{
+	const auto machine = state.api.netPciAspmMachineDocument ;	// 同じ四参照で署名を確認した委譲元
+	// 選択していない同梱文書へPCI作用の例外は付けない
+	if( machine == 0U) {
+		return 0U ;
+	}
+
+	using Context = SystemInfContext ;
+	const InboxSectionRule forward[]{
+		{L"PciASPMOptIn.HW",
+		 Context::HARDWARE,
+		 Context::HARDWARE,
+		 {{L"Include", {L"pci.inf"}}, {L"Needs", {L"PciASPMOptIn.HW"}}}},
+	} ; // 同梱文書の同名節へ委譲する二行だけ
+	const InboxSectionRule terminal[]{
+		{L"PciASPMOptIn.HW",
+		 Context::HARDWARE,
+		 Context::HARDWARE,
+		 {{L"AddReg", {L"PciASPMOptIn.RegHW"}}}},
+		{L"PciASPMOptIn.RegHW",
+		 Context::REGISTRY,
+		 Context::HARDWARE,
+		 {{L"",
+		   {L"HKR", L"e5b3b5ac-9725-4f78-963f-03dfb1d828c7", L"ASPMOptIn", L"0x10001", L"1"}}}},
+	} ; // 機器ハードウェアキーに書く唯一のDWORDと同じ文脈の親節
+	const auto error = verifyInboxSections( state, machine, forward) ;	// 署名済み委譲元の全行
+	return error != 0U
+			   ? error
+			   : verifyInboxSections( state, state.api.netPciAspmPciDocument, terminal, true) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 選択したPCIブリッジの委譲と署名済みWindowsの全作用を確認します
+ * @param[in,out] state 元の二つのWindows文書、到達節、読取り済み行とサービスを保持します
+ * @return 対象なし又は作用・既存サービスが一致した場合0、それ以外はHRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError verifyPciBridgeInboxEffects( EffectState &state)
+{
+	const auto machine = state.api.pciBridgeMachineDocument ;	// 元のWindows委譲文書です
+	const auto pci	   = state.api.pciBridgePciDocument ;		// 元のWindows実装文書です
+	// 選択と元参照を確認した二文書だけがPCIブリッジの作用を持ちます
+	if( machine == 0U) {
+		return 0U ;
+	}
+
+	using Context = SystemInfContext ;
+	const InboxSectionRule forward[]{
+		{L"PCI_DRV",
+		 Context::DEVICE,
+		 Context::DEVICE,
+		 {{L"Include", {L"pci.inf"}}, {L"Needs", {L"PCI_BRIDGE"}}}},
+		{L"PCI_DRV.HW",
+		 Context::HARDWARE,
+		 Context::HARDWARE,
+		 {{L"Include", {L"pci.inf"}}, {L"Needs", {L"PCI_BRIDGE.HW"}}}},
+		{L"PCI_DRV.Services",
+		 Context::SERVICES,
+		 Context::SERVICES,
+		 {{L"Include", {L"pci.inf"}}, {L"Needs", {L"PCI_BRIDGE.Services"}}}},
+	} ; // 元選択から到達する三つの同文脈の委譲だけです
+	const InboxSectionRule terminal[]{
+		{L"PCI_BRIDGE", Context::DEVICE, Context::DEVICE, {{L"CopyFiles", {L"PCI_COPYFILES"}}}},
+		{L"PCI_BRIDGE.HW",
+		 Context::HARDWARE,
+		 Context::HARDWARE,
+		 {{L"AddReg", {L"PCI_BRIDGE_HW.AddReg"}}}},
+		{L"PCI_BRIDGE_HW.AddReg",
+		 Context::REGISTRY,
+		 Context::HARDWARE,
+		 {{L"", {L"HKR", L"", L"UINumberDescFormat", L""}, InboxTail::SLOT_FORMAT},
+		  {L"", {L"HKR", L"DMA Management", L"RemappingSupported", L"0x10001", L"1"}}}},
+		{L"PCI_BRIDGE.Services",
+		 Context::SERVICES,
+		 Context::SERVICES,
+		 {{L"AddService", {L"pci", L"2", L"pci_ServiceInstallSection"}}}},
+		{L"pci_ServiceInstallSection",
+		 Context::SERVICE,
+		 Context::SERVICE,
+		 {{L"DisplayName", {}, InboxTail::DISPLAY_NAME},
+		  {L"ServiceType", {L"1"}},
+		  {L"StartType", {L"0"}},
+		  {L"ErrorControl", {L"3"}},
+		  {L"ServiceBinary", {}, InboxTail::SERVICE_BINARY, L"pci.sys"},
+		  {L"LoadOrderGroup", {L"Boot Bus Extender"}},
+		  {L"AddReg", {L"pci_ServiceInstallSection_AddReg"}}},
+		 L"pci"},
+		{L"pci_ServiceInstallSection_AddReg",
+		 Context::REGISTRY,
+		 Context::SERVICE,
+		 {{L"", {L"HKR", L"", L"Tag", L"0x10001", L"3"}},
+		  {L"", {L"HKR", L"Parameters", L"PnpAsyncNewDevices", L"0x10001", L"1"}}},
+		 L"pci"},
+	} ; // 正規Windows INFの起動サービスと機器別の既知作用を個別に確認します
+	auto error = verifyInboxSections( state, machine, forward) ;	// 元の委譲三節の結果です
+	// すべての委譲が一致した後にだけ実装側の全作用を照合します
+	if( error == 0U) {
+		error = verifyInboxSections( state, pci, terminal, true) ;
+	}
+
+	// 部分成功と構成の変化は共有の起動サービスを更新する根拠になりません
+	if( error != 0U) {
+		return error ;
+	}
+
+	SystemServiceEvidence service ;	// 同じWindowsの現在の標準サービスと保護です
+	error = state.api.service( L"pci", service) ;
+	// 名前だけで既存の起動サービスを許可せず、元INFの値との一致を要求します
+	if( error != 0U || validateStorageServiceEvidence( service) != 0U ||
+	   !same( service.name, L"pci") || service.start != SERVICE_BOOT_START ||
+	   service.errorControl != SERVICE_ERROR_CRITICAL || service.tag != 3U ||
+	   !same( service.group, L"Boot Bus Extender") || !service.account.empty() ||
+	   !service.dependencies.empty()) {
+		return error != 0U ? error : rejected( state, SystemInfDiagnosticStage::SERVICE_SNAPSHOT) ;
+	}
+
+	error = verifyModule( state, pci, service.binary, SystemInfModuleRole::EXISTING_SERVICE) ;
+	// 現用バイナリを同じ元Windows CATへ照合します
+	// 元INFと同じ保護済みの現用ファイルを使う場合だけ終端再読取りへ渡します
+	if( error == 0U) {
+		state.result.services.push_back( std::move( service)) ;
+	}
+
+	return error ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 全SYSTEM registry行を元scope/閉型/実moduleへ結びます
  * @param[in,out] state 全原行と共有registry予算を持つ検査です
  * @param[in] effect 同原document/文脈の一行です
@@ -2788,6 +2930,18 @@ NativeError verifyWinUsbInboxEffects( EffectState &state)
 //------------------------------------------------------------------------------
 NativeError verifyRegistry( EffectState &state, const SystemInfEffect &effect)
 {
+	// PCIブリッジの元行と所有先は同梱二文書の全作用から検査済みです
+	if( state.api.pciBridgePciDocument != 0U &&
+	   effect.source.document == state.api.pciBridgePciDocument) {
+		return 0U ;
+	}
+
+	// PCI ASPMの二文書は既に全節と機器別DWORDの完全一致を確認済み
+	if( state.api.netPciAspmPciDocument != 0U &&
+	   effect.source.document == state.api.netPciAspmPciDocument) {
+		return 0U ;
+	}
+
 	// 仮想Wi-Fiバスの唯一の置換行と所有先は正規文書の全作用から検査済みです
 	if( state.result.wifiBusFilterDocument != 0U &&
 	   effect.source.document == state.result.wifiBusFilterDocument) {
@@ -3506,7 +3660,31 @@ NativeError inspectSystemInfEffects( std::span<const SystemInfSection> seeds,
 
 	const std::array nvmeDocuments{
 		api.storNvmeInboxDocument,
-		api.pciNvmeInboxDocument} ;	// 同じ選択を構成する別々の署名確認済み文書です
+		api.pciNvmeInboxDocument} ;								// 同じ選択を構成する別々の署名確認済み文書です
+	const auto aspmMachine = api.netPciAspmMachineDocument ;	// PCI ASPMの署名済み同梱委譲元
+	const auto aspmPci	   = api.netPciAspmPciDocument ;		// 同じ選択の署名済み同梱末端
+	const auto bridgeMachine =
+		api.pciBridgeMachineDocument ;					// 開始側だけを別プロファイルへ流用しません
+	const auto bridgePci = api.pciBridgePciDocument ;	// 同じ元Windowsの実装側です
+	// PCIブリッジと他用途の検査を同じ二文書に混在させません
+	if( (bridgeMachine == 0U) != (bridgePci == 0U) ||
+	   (bridgeMachine != 0U &&
+		(bridgeMachine == bridgePci || aspmMachine != 0U || aspmPci != 0U ||
+		 api.sdBusInboxDocument != 0U || api.msPortsInboxDocument != 0U ||
+		 api.storAhciInboxDocument != 0U || api.wifiBusInboxDocument != 0U ||
+		 api.winUsbInboxDocument != 0U || nvmeDocuments[0] != 0U || nvmeDocuments[1] != 0U))) {
+		return E_INVALIDARG ;
+	}
+
+	// ASPMの二文書は同時に指定し、既知の別プロファイルへの付け替えを拒否する
+	if( (aspmMachine == 0U) != (aspmPci == 0U) ||
+	   (aspmMachine != 0U &&
+		(aspmMachine == aspmPci || api.sdBusInboxDocument != 0U || api.msPortsInboxDocument != 0U ||
+		 api.storAhciInboxDocument != 0U || api.wifiBusInboxDocument != 0U ||
+		 api.winUsbInboxDocument != 0U || nvmeDocuments[0] != 0U || nvmeDocuments[1] != 0U))) {
+		return E_INVALIDARG ;
+	}
+
 	// 片方のIDだけを有効にしたり、別の収集選択のIDを流用したりしません
 	if( (nvmeDocuments[0] == 0U) != (nvmeDocuments[1] == 0U) ||
 	   (nvmeDocuments[0] != 0U &&
@@ -3594,6 +3772,16 @@ NativeError inspectSystemInfEffects( std::span<const SystemInfSection> seeds,
 	// WinUSBの元文書にある同じ三節とその参照先を一組として確定します
 	if( error == 0U) {
 		error = verifyWinUsbInboxEffects( state) ;
+	}
+
+	// PCI ASPMの二段委譲と一つの機器別設定を同じ選択として確定する
+	if( error == 0U) {
+		error = verifyNetPciAspmEffects( state) ;
+	}
+
+	// 起動サービスの型を許可する前に、選択で到達したWindows PCIの全作用を照合します
+	if( error == 0U) {
+		error = verifyPciBridgeInboxEffects( state) ;
 	}
 
 	// 列挙不成立なら型/実体の一部成功を返しません

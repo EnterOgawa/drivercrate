@@ -2,7 +2,7 @@
 /**
  * @file official_driver_package_tests.cpp
  * @brief 公式標準INF driver package単体試験実装
- * @version 01.42.02
+ * @version 01.45.00
  * @date 2026/09/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -92,6 +92,9 @@
  * Ver.01.42.00 Shunji Ogawa  2026/11/24  収集Systemの全サービス走査と実行参照上限を検証
  * Ver.01.42.01 Shunji Ogawa  2026/11/24  空の旧媒体を持つ必須null補助を確認
  * Ver.01.42.02 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
+ * Ver.01.43.00 Shunji Ogawa  2026/11/29  長いINFの全行と末尾の禁止登録の判定を確認
+ * Ver.01.44.00 Shunji Ogawa  2026/11/29  選択Net INFのローカルKMDFと元SYS閉包の正負を検証
+ * Ver.01.45.00 Shunji Ogawa  2026/12/04  無媒体Store関連付けの収集検査と導入拒否を検証
  * </pre>
  *
  * @note 実在するhardware IDや署名packageを使用せず、SetupAPIのINF構文とfail-closed条件を架空fixtureで検証します
@@ -103,6 +106,7 @@
 #include "platform/common_driver_package.h"
 #include "platform/generic_inf_package.h"
 #include "platform/inf_dependency_native_internal.h"
+#include "platform/inf_dependency_plan.h"
 #include "platform/official_download_workspace.h"
 #include "platform/official_driver_package.h"
 #include "platform/official_file_verifier.h"
@@ -118,6 +122,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -997,6 +1002,60 @@ void testDeviceIdentityMatching( TestContext &context)
 									OfficialInfDeviceMatch::NONE) ;
 	DRIVERCRATE_EXPECT( context, matchOfficialInfToDevice( package, EMPTY_IDS, EMPTY_IDS) ==
 									OfficialInfDeviceMatch::NONE) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 長いINFの全行を検査し、末尾の禁止登録と上限超過を拒否する
+ * @param[in,out] context Assertion件数と失敗の集計先
+ * @note 架空のバイナリ値を読むだけで、レジストリとドライバーの状態は変更しない
+ */
+//------------------------------------------------------------------------------
+void testLongInfActionLine( TestContext &context)
+{
+	OfficialDownloadWorkspace workspace ;	// 架空ファイルだけを所有する領域
+	DRIVERCRATE_EXPECT( context, workspace.initialize( L"inf-action-line-test", 890U) == 0) ;
+	OfficialInfInspectionPolicy policy = POLICY ;	// 既存のINF作用検査を呼ぶ方針
+	policy.rejectInstallActions		   = true ;
+	std::size_t ordinal{} ;	// 一時ファイルの重複を防ぐ連番
+
+	// 各試験の構造検査中だけ保護領域、方針、集計と連番を借用する
+	const auto	check = [&]( const std::string_view registration, const NativeError expected) {
+		 std::string inf( VALID_INF) ;	// 正常な参照閉包を持つ架空ドライバー
+		 inf.insert( inf.find( "CopyFiles=DriverCopy\r\n"), "AddReg=BinarySettings\r\n") ;
+		 inf.append( "\r\n[BinarySettings]\r\n").append( registration).append( "\r\n") ;
+		 const auto parent = L"action" + std::to_wstring( ordinal++) ;	// 一ケースの架空格納先
+		 const auto path   = parent + L"\\sample.inf" ;					// 今回検査する元INF
+		 DRIVERCRATE_EXPECT( context, writeWorkspaceFile( workspace, path, inf)) ;
+		 const std::array entries{
+			 OfficialZipEntry{path, inf.size()},
+			 OfficialZipEntry{parent + L"\\sample.cat", 7},
+			 OfficialZipEntry{parent + L"\\sample.sys", 6},
+		 } ; // 元参照と比較する架空ファイル一覧
+		 DRIVERCRATE_EXPECT( context,
+							writeWorkspaceFile( workspace, entries[1].relativePath, "catalog")) ;
+		 DRIVERCRATE_EXPECT( context,
+							writeWorkspaceFile( workspace, entries[2].relativePath, "driver")) ;
+		 OfficialInfPackage package ;	// 構造検査の結果
+		 DRIVERCRATE_EXPECT( context, inspectOfficialInfPackage( workspace, entries, path, policy,
+															   package) == expected) ;
+	} ;
+
+	std::string registration{"HKR,,FixtureBinary,0x00000001"} ;	// デバイス相対の架空バイナリ値
+	// 各値は短いまま、全行だけが旧4,096文字を超える入力を作る
+	for( std::size_t index = 0U; index < 2048U; ++index) {
+		registration.append( ",5A") ;
+	}
+
+	check( registration, 0U) ;
+	check( registration + ",CoInstallers32",
+		  static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED))) ;
+	// 同じ短い値を足し、終端込みの新しい全行上限を超過させる
+	for( std::size_t index = 0U; index < 900U; ++index) {
+		registration.append( ",5A") ;
+	}
+
+	check( registration, static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_INVALID_DATA))) ;
 }
 
 //------------------------------------------------------------------------------
@@ -3880,6 +3939,95 @@ void testStandardComponentActions( TestContext &context)
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 無媒体のStore関連付けを収集の閉じた元構造として検査します
+ * @param[in,out] context 構造検査と署名なしの拒否を集計します
+ * @note 架空INFとCATを使い、Storeへの通信や導入APIを呼びません
+ */
+//------------------------------------------------------------------------------
+void testFilelessStoreComponentContent( TestContext &context)
+{
+	constexpr std::string_view INF =
+		"[Version]\r\nSignature=\"$Windows NT$\"\r\nClass=SoftwareComponent\r\n"
+		"ClassGuid={5c4c3332-344d-483c-8739-259e934c9cc8}\r\nProvider=Fixture\r\n"
+		"DriverVer=12/04/2026,2.0.0.0\r\nCatalogFile=sample.cat\r\n"
+		"[Manufacturer]\r\nFixture=Models,NTamd64.10.0...15063\r\n[Models.NTamd64.10.0...15063]\r\n"
+		"Component=Install,SWC\\SYNTHETIC_STORE_COMPONENT\r\n"
+		"Alternate=Install,SWC\\SYNTHETIC_STORE_ALTERNATE\r\n"
+		"[Install]\r\nInclude=wdmaudio.inf\r\n[Install.Services]\r\nAddService=,2\r\n"
+		"[Install.Software]\r\nAddSoftware=FixtureComponent,,Software\r\n"
+		"[Software]\r\nSoftwareType=2\r\nSoftwareID=pfn://Fixture.Association_0123456789abc\r\n"
+		"[SourceDisksNames]\r\n1=Fixture\r\n[SourceDisksFiles]\r\n[DestinationDirs]\r\n"
+		"[SignatureAttributes]\r\n[SignatureAttributes.DRM]\r\nDRMLevel=1300\r\n"
+		"[SignatureAttributes.PETrust]\r\nPETrust=true\r\n" ;				// 二Modelsが同じStore関連付けを使う架空INF
+	const std::array classes{std::wstring_view{L"SoftwareComponent"}} ;		// 正式クラスだけを検査
+	const std::array signatures{std::wstring_view{L"$Windows NT$"}} ;		// Windows INFの構文
+	OfficialInfInspectionPolicy policy{32U, 32U, classes, {}, signatures} ;	// 収集専用の構造条件
+	policy.acceptAnyProvider					= true ;
+	policy.requireDriverBinary					= false ;
+	policy.rejectInstallActions					= true ;
+	policy.allowRequiredDriverComponents		= true ;
+	policy.allowReferencedExecutablesForContent = true ;
+	policy.purpose								= OfficialInfInspectionPurpose::COLLECTOR_CONTENT ;
+	const std::array changes{
+		std::pair<std::string_view, std::string_view>{"", ""},
+		std::pair<std::string_view, std::string_view>{"Include=wdmaudio.inf",
+													  "Include=fixture.inf"},
+		std::pair<std::string_view, std::string_view>{"Include=wdmaudio.inf",
+													  "Include=wdmaudio.inf\r\nNeeds=Other"},
+		std::pair<std::string_view, std::string_view>{"AddService=,2",
+													  "AddService=Fixture,2,Other"},
+		std::pair<std::string_view, std::string_view>{"SoftwareType=2", "SoftwareType=1"},
+		std::pair<std::string_view, std::string_view>{"pfn://", "https://"},
+		std::pair<std::string_view, std::string_view>{
+			"SoftwareType=2", "SoftwareType=2\r\nSoftwareBinary=helper.exe"},
+		std::pair<std::string_view, std::string_view>{"[SourceDisksFiles]",
+													  "[SourceDisksFiles]\r\nfixture.dll=1"},
+		std::pair<std::string_view, std::string_view>{"[DestinationDirs]",
+													  "[DestinationDirs]\r\nDefaultDestDir=13"},
+		std::pair<std::string_view, std::string_view>{"[DestinationDirs]",
+													  "[Unexpected]\r\n[DestinationDirs]"},
+		std::pair<std::string_view, std::string_view>{"Alternate=Install,",
+													  "Alternate=Other,"}} ;	// 各拒否条件の対照
+	std::size_t scenario{} ;													// 条件ごとの作業領域を分ける番号
+	// 架空の二行対象を保った正例と、一条件だけを変えた負例を順に検査します
+	for( const auto &change : changes) {
+		std::string body{INF} ;							// 今回の検査だけで使う元バイト
+		const bool	expected = change.first.empty() ;	// 最初の行だけが正例です
+		// 元の構造を変える条件は指定の一箇所だけを書き換えます
+		if( !expected) {
+			body.replace( body.find( change.first), change.first.size(), change.second) ;
+		}
+
+		OfficialDownloadWorkspace workspace ;	// この検査だけのファイル所有者
+		DRIVERCRATE_EXPECT( context,
+						   workspace.initialize( L"store-component-test", 1850U + scenario++) == 0) ;
+		DRIVERCRATE_EXPECT( context, writeWorkspaceFile( workspace, L"sample.inf", body)) ;
+		DRIVERCRATE_EXPECT( context, writeWorkspaceFile( workspace, L"sample.cat", "synthetic")) ;
+		const std::array   entries{OfficialZipEntry{L"sample.inf", body.size()},
+								   OfficialZipEntry{L"sample.cat", 9U}} ;	// 架空の二ファイル閉包
+		OfficialInfPackage package ;										// 構造検査に成功した場合だけ内容が入ります
+		// 元の構造判定の診断を通常用途と別に確認します
+		const auto		   error =
+			inspectOfficialInfPackage( workspace, entries, L"sample.inf", policy, package) ;
+		DRIVERCRATE_EXPECT( context, (error == 0U) == expected) ;
+		// 収集成功でも署名と通常の導入用構造検査を通過したことにしません
+		if( expected) {
+			DRIVERCRATE_EXPECT( context, package.role == DriverPlanRole::DRIVER_COMPONENT &&
+											package.sourceFiles.empty() &&
+											package.hasUnassessedProgramReferences &&
+											package.hasExternalDependencies &&
+											package.filelessStoreAssociation) ;
+			DRIVERCRATE_EXPECT( context, verifyWindowsInfPackageIntegrity( workspace, package) != 0U) ;
+			auto ordinary	 = policy ;	// 同じ元INFを通常用途で検査する対照
+			ordinary.purpose = OfficialInfInspectionPurpose::STANDARD_DRIVER ;
+			DRIVERCRATE_EXPECT( context, inspectOfficialInfPackage( workspace, entries, L"sample.inf",
+																  ordinary, package) != 0U) ;
+		}
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 全てのSystemサービス宣言の検査と実行ファイル用の上限を確認します
  * @param[in,out] context 収集用途と通常用途の構造検査を集計します
  * @note 架空INFを読み取るだけで署名や導入許可を生成しません
@@ -6449,6 +6597,234 @@ void testRequestedServerModels( TestContext &context)
 														   {VALID_INF.size(), digest}) == 0) ;
 }
 
+//------------------------------------------------------------------------------
+/**
+ * @brief 選択Net INFのKMDF照合結果と出力の初期化を検証する
+ * @param[in,out] context 条件名付きの照合結果を集計する
+ * @param[in] scenario 架空fixtureの対照名
+ * @param[in] workspace INFとSYSの所有領域
+ * @param[in] entries 展開時の証拠として渡す媒体一覧
+ * @param[in] selected 公式Modelsに結び付く元選択
+ * @param[in] host 端末OSを表す人工の観測値
+ * @param[in] expected 成功時の媒体証拠。拒否する条件では空
+ */
+//------------------------------------------------------------------------------
+void expectScopedNetKmdfService( TestContext &context, std::string_view scenario,
+								const OfficialDownloadWorkspace		  &workspace,
+								std::span<const OfficialZipEntry>	   entries,
+								const OfficialInfPackage			  &selected,
+								const InfDependencyContext			  &host,
+								const OfficialScopedNetworkSourceFile &expected)
+{
+	OfficialScopedNetworkSourceFile actual{L"stale.sys", L"stale", 1U} ;	// 旧証拠の消去も検証する
+	const auto error = verifyScopedNetKmdfService( workspace, entries, selected, host,
+												  actual) ;	// 局所検査の成功または拒否理由
+	context.expect( (error == 0U) == !expected.relativePath.empty(), scenario, __FILE__, __LINE__) ;
+	context.expect( actual == expected, scenario, __FILE__, __LINE__) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じNet選択の要求時起動KMDFとSYSを、実SetupAPIで読む正負の人工INFで検証する
+ * @param[in,out] context 宣言、対象OS、媒体一覧と実バイトの照合結果を集計する
+ * @note 架空CATの署名とサービス登録は行わず、先行署名検査後に使う局所検査を呼ぶ
+ */
+//------------------------------------------------------------------------------
+void testScopedNetKmdfService( TestContext &context)
+{
+	constexpr std::string_view DECLARATIONS =
+		"[DestinationDirs]\r\nDriverCopy=12\r\n"
+		"[Install.NT.Services]\r\nAddService=FixtureKernel,0x2,Kernel,KernelEvents\r\n"
+		"[Kernel]\r\nDisplayName=\"Fixture driver\"\r\n"
+		"ServiceType=1\r\nStartType=3\r\nErrorControl=1\r\nServiceBinary=%12%\\sample.sys\r\n"
+		"[KernelEvents]\r\nAddReg=KernelEventRegistry\r\n"
+		"[KernelEventRegistry]\r\nHKR,,TypesSupported,0x00010001,7\r\n"
+		"[Install.NT.Wdf]\r\nKmdfService=fixturekernel,KernelWdf\r\n"
+		"[KernelWdf]\r\nKmdfLibraryVersion=1.33\r\n"
+		"[OtherInstall.NT]\r\nCopyFiles=DriverCopy\r\n"
+		"[OtherInstall.NT.Services]\r\nAddService=OtherKernel,0x2,OtherService\r\n"
+		"[OtherService]\r\nServiceType=1\r\nStartType=3\r\nErrorControl=1\r\n"
+		"ServiceBinary=%12%\\sample.sys\r\n"
+		"[OtherInstall.NT.Wdf]\r\nKmdfService=otherkernel,OtherWdf\r\n"
+		"[OtherWdf]\r\nKmdfLibraryVersion=1.15\r\n" ;	// 別DDInstallも同じ局所契約を持つ
+	constexpr OfficialInfModelsPlatform TARGET{
+		10U, 0U, 26100U, PROCESSOR_ARCHITECTURE_AMD64, VER_NT_WORKSTATION, 0U} ;	// 公式対象の人工OS
+	constexpr InfDependencyContext HOST{10U,   0U, 26300U, IMAGE_FILE_MACHINE_AMD64,
+										false, 1U} ;					// 現在端末の人工OS
+	const std::array   ids{std::wstring( L"PCI\\VEN_1234&DEV_5678")} ;	// VALID_INF内の人工Hardware ID
+	IMAGE_DOS_HEADER   dos{} ;											// 実行しないSYSの先頭ヘッダー
+	IMAGE_NT_HEADERS64 pe{} ;											// 形式検査に必要なAMD64ヘッダー
+	dos.e_magic							  = IMAGE_DOS_SIGNATURE ;
+	dos.e_lfanew						  = sizeof( dos) ;
+	pe.Signature						  = IMAGE_NT_SIGNATURE ;
+	pe.FileHeader.Machine				  = IMAGE_FILE_MACHINE_AMD64 ;
+	pe.FileHeader.SizeOfOptionalHeader	  = sizeof( IMAGE_OPTIONAL_HEADER64) ;
+	pe.OptionalHeader.Magic				  = IMAGE_NT_OPTIONAL_HDR64_MAGIC ;
+	pe.OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES ;
+	std::string binary( sizeof( dos) + sizeof( pe), '\0') ;	// 元閉包に結び付ける人工SYSの全バイト
+	std::memcpy( binary.data(), &dos, sizeof( dos)) ;
+	std::memcpy( binary.data() + sizeof( dos), &pe, sizeof( pe)) ;
+	std::wstring binaryHash ;	// 正例のSYSバイトだけで計算した期待値
+	DRIVERCRATE_EXPECT( context, computeDriverContainerSha256( binary, binaryHash) == 0U) ;
+	const OfficialScopedNetworkSourceFile expected{
+		L"sample.sys", binaryHash, binary.size()} ;	// 成功時の元媒体・全バイト・完全SHA-256
+	std::uint64_t ordinal = 7110U ;					// 対照ごとに所有領域を分ける連番
+
+	/** @brief 元INFに適用する一つの独立した比較対照 */
+	struct Scenario {
+		/// 集計時に表示する対照名
+		std::string_view name ;
+		/// 正例で最初に見つかる置換元。空なら変更しない
+		std::string_view before ;
+		/// 置換後にSetupAPIと元バイト照合へ渡す宣言
+		std::string_view after ;
+		/// この対照に期待する成功
+		bool			 accepted{} ;
+	} ;
+	constexpr std::array CASES{
+		Scenario{"same selected KMDF with event section", "", "", true},
+		Scenario{"same selected KMDF without event section", ",Kernel,KernelEvents", ",Kernel",
+				 true},
+		Scenario{"older canonical KMDF library", "KmdfLibraryVersion=1.33",
+				 "KmdfLibraryVersion=1.15", true},
+		Scenario{"unrelated network mode label", "[Strings]\r\n",
+				 "[Strings]\r\n11a/b/g=\"11a/b/g\"\r\n", true},
+		Scenario{"different service", "KmdfService=fixturekernel", "KmdfService=other"},
+		Scenario{"non-associated service", "FixtureKernel,0x2", "FixtureKernel,0"},
+		Scenario{"two associated services", "[Kernel]\r\n",
+				 "AddService=OtherKernel,0x2,Kernel\r\n[Kernel]\r\n"},
+		Scenario{"extra KmdfService field", "fixturekernel,KernelWdf",
+				 "fixturekernel,KernelWdf,Extra"},
+		Scenario{"extra WDF directive", "[KernelWdf]", "UmdfService=Other,OtherWdf\r\n[KernelWdf]"},
+		Scenario{"WDF dependency", "[KernelWdf]",
+				 "Include=other.inf\r\nNeeds=Other.Wdf\r\n[KernelWdf]"},
+		Scenario{"duplicate library field", "KmdfLibraryVersion=1.33",
+				 "KmdfLibraryVersion=1.33\r\nKmdfLibraryVersion=1.33"},
+		Scenario{"extended library field", "KmdfLibraryVersion=1.33", "KmdfLibraryVersion=1.33,1"},
+		Scenario{"noncanonical library number", "KmdfLibraryVersion=1.33",
+				 "KmdfLibraryVersion=1.033"},
+		Scenario{"duplicate selected root", "[Install.NT]\r\n", "[Install.NT]\r\n[install.nt]\r\n"},
+		Scenario{"duplicate WDF envelope", "[Install.NT.Wdf]",
+				 "[Install.NT.Wdf]\r\n[install.nt.wdf]"},
+		Scenario{"duplicate service envelope", "[Kernel]\r\n", "[Kernel]\r\n[kernel]\r\n"},
+		Scenario{"duplicate library envelope", "[KernelWdf]", "[KernelWdf]\r\n[kernelwdf]"},
+		Scenario{"non-kernel service", "ServiceType=1", "ServiceType=16"},
+		Scenario{"non-demand service", "StartType=3", "StartType=2"},
+		Scenario{"invalid error control", "ErrorControl=1", "ErrorControl=4"},
+		Scenario{"unbound service binary", "%12%\\sample.sys", "%12%\\other.sys"},
+		Scenario{
+			"active coinstaller", "[OtherInstall.NT]",
+			"[Install.NT.CoInstallers]\r\nAddReg=CoReg\r\n"
+			"[CoReg]\r\nHKR,,CoInstallers32,0x00010000,\"fixture.dll,Entry\"\r\n[OtherInstall.NT]"},
+	} ; // 一条件ずつ変えて別の拒否理由を混入させない
+
+	// 一対照の間だけ元の期待証拠、人工ID、集計先と所有連番を借用する
+	const auto run = [&]( const Scenario &scenario, const std::string_view sys) {
+		std::string body = std::string{VALID_INF} + std::string{DECLARATIONS} ;	// 対照専用のINF
+		// 構文の負例では、指定した原宣言一箇所だけを変える
+		if( !scenario.before.empty()) {
+			const auto position = body.find( scenario.before) ;	// このfixtureで置換する始点
+			DRIVERCRATE_EXPECT( context, position != body.npos) ;
+			// 指定箇所がなければ偽のfixtureを作らず、先の失敗を保持する
+			if( position == body.npos) {
+				return ;
+			}
+
+			body.replace( position, scenario.before.size(), scenario.after) ;
+		}
+
+		OfficialDownloadWorkspace workspace ;	// 一対照だけが所有する保護領域
+		// 保護領域へ全元ファイルを保存できたことを確認する
+		const bool				  saved =
+			workspace.initialize( L"scoped-net-kmdf", ordinal++,
+								 OfficialWorkspaceMode::CURRENT_USER_INSPECTION) == 0U &&
+			writeWorkspaceFile( workspace, L"sample.inf", body) &&
+			writeWorkspaceFile( workspace, L"sample.cat", "unsigned") &&
+			writeWorkspaceFile( workspace, L"sample.sys", sys) ;
+		context.expect( saved, scenario.name, __FILE__, __LINE__) ;
+		// 元ファイルの保存失敗を選択検査の拒否と混同しない
+		if( !saved) {
+			return ;
+		}
+
+		std::vector entries{OfficialZipEntry{L"sample.inf", body.size(), {}},
+							OfficialZipEntry{L"sample.cat", 8U, {}},
+							OfficialZipEntry{expected.relativePath, expected.bytes,
+											 expected.sha256}} ;	// 元閉包の固定値
+		// INFとCATは対照ごとに固定し、SYSの期待ハッシュは正例の値を維持する
+		for( auto &entry : std::span( entries).first( 2U)) {
+			DRIVERCRATE_EXPECT(
+				context, computeFileSha256( workspace.path( entry.relativePath), entry.sha256) == 0U) ;
+		}
+
+		OfficialInfScopedModelsEvidence models ;	// SetupAPIが実元バイトから選んだ対象証拠
+		// 人工IDを含む実際のModels節と取得時のINFハッシュを結ぶ
+		const auto						modelError = readOfficialInfScopedModels(
+			 workspace, entries.front().relativePath, entries.front().sha256, &TARGET, ids, models) ;
+		context.expect( modelError == 0U, scenario.name, __FILE__, __LINE__) ;
+		// 公式Modelsの証拠を作れない対照は前提失敗として保持する
+		if( modelError != 0U) {
+			return ;
+		}
+
+		OfficialInfPackage selected ;	// 同じ元選択を上流で確定した状態を表す
+		selected.infRelativePath		= entries.front().relativePath ;
+		selected.catalogRelativePath	= entries[1].relativePath ;
+		selected.className				= L"Net" ;
+		selected.classGuid				= L"{4d36e972-e325-11ce-bfc1-08002be10318}" ;
+		selected.role					= DriverPlanRole::BASE_DRIVER ;
+		selected.selectedBasicSection	= L"Install" ;
+		selected.selectedInstallSection = L"Install.NT" ;
+		selected.sourceFiles			= {expected.relativePath} ;
+		selected.scopedModels			= std::move( models) ;
+		expectScopedNetKmdfService( context, scenario.name, workspace, entries, selected, HOST,
+								   scenario.accepted ? expected
+													 : OfficialScopedNetworkSourceFile{}) ;
+
+		// 原宣言を全て保持した正例で、選択、OSと閉包の変更だけを独立に重ねる
+		if( scenario.accepted && scenario.before.empty()) {
+			auto other					 = selected ;	// 元Modelsと別の実在DDInstallを指す対照
+			other.selectedBasicSection	 = L"OtherInstall" ;
+			other.selectedInstallSection = L"OtherInstall.NT" ;
+			expectScopedNetKmdfService( context, "different selected root", workspace, entries,
+									   other, HOST, {}) ;
+			other.selectedBasicSection = selected.selectedBasicSection ;
+			expectScopedNetKmdfService( context, "different resolved section", workspace, entries,
+									   other, HOST, {}) ;
+			other = selected ;
+			other.scopedModels->infSha256.assign( 64U, L'0') ;
+			expectScopedNetKmdfService( context, "different scoped INF hash", workspace, entries,
+									   other, HOST, {}) ;
+			other									  = selected ;
+			other.scopedModels->platform->buildNumber = 19045U ;
+			expectScopedNetKmdfService( context, "target lacks KMDF 1.33", workspace, entries, other,
+									   HOST, {}) ;
+			auto oldHost  = HOST ;	// 明示対象を維持し、現在OSの最小版だけを外す
+			oldHost.build = 19045U ;
+			expectScopedNetKmdfService( context, "host lacks KMDF 1.33", workspace, entries,
+									   selected, oldHost, {}) ;
+			expectScopedNetKmdfService( context, "missing SYS member", workspace,
+									   std::span( entries).first( 2U), selected, HOST, {}) ;
+			++entries.back().uncompressedSize ;
+			expectScopedNetKmdfService( context, "wrong SYS size", workspace, entries, selected,
+									   HOST, {}) ;
+			--entries.back().uncompressedSize ;
+			entries.push_back( OfficialZipEntry{L"SAMPLE.SYS", expected.bytes, expected.sha256}) ;
+			expectScopedNetKmdfService( context, "duplicate SYS member", workspace, entries,
+									   selected, HOST, {}) ;
+		}
+	} ;
+
+	// 各宣言の期待を一つずつ実元バイトへ適用する
+	for( const auto &scenario : CASES) {
+		run( scenario, binary) ;
+	}
+
+	auto changedBinary	 = binary ;	// 元サイズとAMD64形式を変えずに一バイトだけ置換する
+	changedBinary.back() = '\x01' ;
+	run( {"changed SYS bytes", "", ""}, changedBinary) ;
+}
+
 } // namespace
 
 //------------------------------------------------------------------------------
@@ -6466,6 +6842,7 @@ void runOfficialDriverPackageTests( TestContext &context)
 	testModelIdDeduplication( context) ;
 	testScopedModelsEvidence( context) ;
 	testScopedModelsInventory( context) ;
+	testScopedNetKmdfService( context) ;
 	testMtdStorageEffects( context) ;
 	testStorageServicePreserveString( context) ;
 	testDriverStoreAuxiliaryCommandSyntax( context) ;
@@ -6482,6 +6859,7 @@ void runOfficialDriverPackageTests( TestContext &context)
 	testRequiredNullCollectorImport( context) ;
 	testEmptyStringsMetadata( context) ;
 	testStandardComponentActions( context) ;
+	testFilelessStoreComponentContent( context) ;
 	testCollectorSystemServiceBudget( context) ;
 	testInheritedSystemContent( context) ;
 	testValidInfPackage( context) ;
@@ -6495,6 +6873,7 @@ void runOfficialDriverPackageTests( TestContext &context)
 	testInfContentRejections( context) ;
 	testArchitectureSpecificModelsSelection( context) ;
 	testDeviceIdentityMatching( context) ;
+	testLongInfActionLine( context) ;
 	testEmptyCoInstallerReferences( context) ;
 	testMaintenanceInfReferences( context) ;
 	testMaintenanceRelativeReferences( context) ;

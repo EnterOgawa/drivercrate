@@ -1,8 +1,8 @@
 //------------------------------------------------------------------------------
 /**
  * @file asus_catalog_parser.cpp
- * @brief ASUS公式support page parser実装
- * @version 01.06.03
+ * @brief ASUS公式support pageとOS別配布一覧のparser実装
+ * @version 01.08.00
  * @date 2026/09/04
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -37,13 +37,18 @@
  * Ver.01.06.01   Shunji Ogawa  2026/10/16 型と関数の契約コメントを宣言と実装へ対応付ける
  * Ver.01.06.02 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.06.03 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.07.00 Shunji Ogawa  2026/11/29  OS別一覧の機種別ドライバーZIP選択と再照合を追加
+ * Ver.01.07.01 Shunji Ogawa  2026/11/29  公式一覧要求と取得側の元機種名の検証を共有
+ * Ver.01.08.00 Shunji Ogawa  2026/11/30  公式パッケージ版の暦日形式と混在時の順位を検査
  * </pre>
  *
- * @note ASUS公式HTML内のNuxt JSONをscriptとして実行せず解析します。Schema、model、OS、originのいずれかが不明な場合は部分結果を公開しません
+ * @note ASUS公式HTML内のNuxt JSONとGetPDDriversのJSONを解析します。機種別ZIP選択は保留・停止時に部分結果を公開しません
  */
 //------------------------------------------------------------------------------
 
 #include "platform/asus_catalog_parser.h"
+#include "core/pending_reference_version.h"
+#include "platform/official_cdn_token.h"
 #include "platform/official_collector_public_text.h"
 
 #include <Windows.h>
@@ -106,6 +111,8 @@ constexpr std::size_t		MAXIMUM_ENTRIES			 = 256U ;				// 公開するarchive数�
 constexpr std::size_t		MAXIMUM_MODEL_CHARACTERS = 128U ;				// SMBIOS／page model名上限
 constexpr std::size_t		MAXIMUM_TEXT_CHARACTERS	 = 512U ;				// Category／title等の文字数上限
 constexpr std::size_t		MAXIMUM_URL_CHARACTERS	 = 2'048U ;				// Payload URL文字数上限
+// GetPDDrivers解析に渡すUTF-16 code unit上限。応答byte数は取得側で検査する
+constexpr std::size_t		MAXIMUM_MODEL_ZIP_JSON_CHARACTERS = 2U * 1024U * 1024U ;
 // 一配布物の取得計画へ許可する最大byte数
 constexpr std::uint64_t		MAXIMUM_PAYLOAD_BYTES = 4ULL * 1024ULL * 1024ULL * 1024ULL ;
 // 表示用概算sizeから取得上限を作る際の最小余裕byte数
@@ -574,22 +581,23 @@ enum class EntryParseResult {
  *
  * @param[in,out] control 新経路の制御。旧wrapperだけnull
  * @param[in] value ASUS pageの公開日
- * @return `YYYY/MM/DD`の構文と基本範囲を満たす場合は`true`
+ * @param[in] separator 年月日の固定区切り。公開日はslashです
+ * @return 四桁年、二桁月、二桁日の構文と基本範囲を満たす場合はtrue
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] bool isValidReleaseDate( CollectorParserContext *control,
-									  const std::wstring_view value)
+									  const std::wstring_view value, const wchar_t separator = L'/')
 {
 	collectorParserCheckpoint( control) ;
 	// 公開日の固定長と区切り位置が一致しない表記を拒否する
-	if( value.size() != 10U || value[4] != L'/' || value[7] != L'/') {
+	if( value.size() != 10U || value[4] != separator || value[7] != separator) {
 		return false ;
 	}
 
 	// Separator以外が全てASCII digitであることを確認する
 	for( std::size_t index = 0U; index < value.size(); ++index) {
 		collectorParserStep( control) ;
-		// 固定位置のslashは日付の数字検証から除く
+		// 固定位置の区切りは日付の数字検証から除く
 		if( index == 4U || index == 7U) {
 			continue ;
 		}
@@ -1016,7 +1024,7 @@ enum class EntryParseResult {
 /**
  * @brief WinRT JSON解析が上書きする復号後の重複propertyを拒否します
  * @param[in,out] control 新経路の制御。旧wrapperだけnull
- * @param[in] json 文法検証済みの有限Nuxt JSON
+ * @param[in] json 有限JSON。本文全体の文法は別途JSON parserで検証します
  * @return 全objectの復号済みkeyが各scope内で一意の場合true
  */
 //------------------------------------------------------------------------------
@@ -1031,7 +1039,7 @@ enum class EntryParseResult {
 		// 有限な階層を保持して巨大な入れ子入力を拒否する
 		if( json[offset] == L'{' || json[offset] == L'[') {
 			scopes.emplace_back() ;
-			// Nuxtの通常構造より深い本文を推測解決しない
+			// 一覧の通常構造より深い本文を推測解決しない
 			if( scopes.size() > 64U) {
 				collectorParserLimit( control) ;
 				return false ;
@@ -1258,16 +1266,17 @@ enum class EntryParseResult {
 /**
  * @brief 収集専用で公開日を実在する暦日へ限定します
  * @param[in,out] control 新経路の制御。旧wrapperだけnull
- * @param[in] value 公式表示のYYYY/MM/DD
+ * @param[in] value 公式表示の固定長の年月日
+ * @param[in] separator 公開日または暦日形式のパッケージ版の固定区切り
  * @return 年1以上、実在する日ならtrue
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] bool validCollectorDate( CollectorParserContext *control,
-									  const std::wstring_view value)
+									  const std::wstring_view value, const wchar_t separator = L'/')
 {
 	collectorParserCheckpoint( control) ;
 	// 旧通常parserの構文検証後だけ固定位置を読みます
-	if( !isValidReleaseDate( control, value)) {
+	if( !isValidReleaseDate( control, value, separator)) {
 		return false ;
 	}
 
@@ -2018,6 +2027,541 @@ CollectorParserResult parseAsusCollectorDriverPageHtmlControlled(
 	// 正常終了後だけ所有結果を呼出し側へ移動します
 	if( outcome.status == CollectorParserStatus::COMPLETED) {
 		result = std::move( parsed) ;
+	}
+
+	return outcome ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 既知のWindowsクライアントx64の選択肢を公式GetPDDriversのIDへ変換します
+ * @param[in] os 公式要求と行の検証に共通する選択肢
+ * @return 元の十進選択値。未知値の場合は空
+ */
+//------------------------------------------------------------------------------
+std::wstring_view asusModelDriverZipOsId( const AsusModelDriverZipOs os) noexcept
+{
+	// 列挙したクライアントx64の公式選択値だけを使います
+	switch( os) {
+		// Windows 10 x64の元値です
+		case AsusModelDriverZipOs::WINDOWS_10_X64:
+			return L"45" ;
+		// Windows 11 x64の元値です
+		case AsusModelDriverZipOs::WINDOWS_11_X64:
+			return L"52" ;
+	}
+
+	return {} ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief ASUS機種別ZIPの公式パッケージ版を表記形式と順位へ読み取ります
+ * @param[in] version 公式一覧または元行から借りたパッケージ版です
+ * @return 十進四要素又は実在するASCII YYYY.MM.DDの順位です。不正値は空です
+ * @note 端末で比較するドライバー版は元INFから読み取ります
+ */
+//------------------------------------------------------------------------------
+std::optional<AsusModelDriverZipPackageVersion> parseAsusModelDriverZipPackageVersion(
+	const std::wstring_view version)
+{
+	// 既存の四要素版は同じ桁上限と数値解釈を維持します
+	if( version.size() > 23U) {
+		return std::nullopt ;
+	}
+
+	const auto numeric = parseFourPartDriverVersion( version) ;	// 既存形式の比較値です
+	// 四要素版は暦日形式と区別します
+	if( numeric) {
+		return AsusModelDriverZipPackageVersion{*numeric, false} ;
+	}
+
+	// 暦日として成立しない三要素版は採用しません
+	if( !validCollectorDate( nullptr, version, L'.')) {
+		return std::nullopt ;
+	}
+
+	std::uint64_t date{} ;	// 実在する暦日だけをYYYYMMDDの数値にします
+	// 固定長の年月日を先頭から並べ、比較に不要な区切りを飛ばします
+	for( const auto ch : version) {
+		// 事前検査で確定したASCII数字だけを順位へ含めます
+		if( ch != L'.') {
+			date = date * 10U + static_cast<std::uint64_t>( ch - L'0') ;
+		}
+	}
+
+	return AsusModelDriverZipPackageVersion{date, true} ;
+}
+
+namespace {
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 直接のJSON propertyを元の型で取り出します
+ * @param[in] object propertyを持つGetPDDriversの元object
+ * @param[in] name 大小文字を保持する元field名
+ * @param[in] type 要求する実JSON型
+ * @return 同型の元property。欠落または型違いはnull
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] JsonValue modelZipField( const JsonObject &object, const std::wstring_view name,
+									  const JsonValueType type)
+{
+	// 存在が確認できたfieldだけを読み、型を補完しません
+	if( object.HasKey( name)) {
+		const auto value = object.GetNamedValue( name) ;	// 暗黙の型変換をしない元property
+		// 要求された型のvalueだけを呼出し側へ渡します
+		if( value.ValueType() == type) {
+			return value ;
+		}
+	}
+
+	return nullptr ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 系列照合用に元の文字列を型変換せず取り出します
+ * @param[in] object 元propertyを持つobject
+ * @param[in] name 大小文字を保持する元field名
+ * @return 元の文字列。欠落または型違いは空文字列
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] winrt::hstring modelZipString( const JsonObject &object, const std::wstring_view name)
+{
+	const auto value = modelZipField( object, name, JsonValueType::String) ;	// 元の文字列property
+	return value ? value.GetString() : winrt::hstring{} ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 配布行のGlobal pathを元の型のまま取り出します
+ * @param[in] row 公式分類に属する元行
+ * @return GetPDDriversのGlobal path。欠落または型違いは空文字列
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] winrt::hstring modelZipGlobalPath( const JsonObject &row)
+{
+	const auto download =
+		// 元の配布先object
+		modelZipField( row, L"DownloadUrl", JsonValueType::Object) ;
+	return download ? modelZipString( download.GetObject(), L"Global") : winrt::hstring{} ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 系列照合のために元Idまたは元pathの末尾名を借用します
+ * @param[in,out] control 元要求の制御
+ * @param[in] value 元Idまたはpath
+ * @param[in] separator 固定のIdまたはpath区切り
+ * @return 元末尾名。区切りがなければ元値全体
+ * @note 区切りが欠ける不正行でも系列接頭辞があれば後段で保留できます
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::wstring_view modelZipBasename( CollectorParserContext &control,
+												 const std::wstring_view value,
+												 const std::wstring_view separator)
+{
+	const auto last =
+		// 最後の区切り
+		collectorParserFindSet( &control, value, separator, false, true) ;
+	return last == value.npos ? value : value.substr( last + 1U) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Win10/11併記を許容し、公式タイトルの公開文字形状を検証します
+ * @param[in,out] control 元要求の制御
+ * @param[in] title 返却時に元値を保持する公式タイトル
+ * @return 有限で公開表示が可能なタイトルならtrue
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool validModelZipTitle( CollectorParserContext &control,
+									  const std::wstring_view title)
+{
+	// 不正文字と過大な値を表示検証用に複製しません
+	if( !isValidText( &control, title, MAXIMUM_TEXT_CHARACTERS)) {
+		return false ;
+	}
+
+	std::wstring				checked( title) ;						// 検査だけに使う複製。元の表示は保持します
+	constexpr std::wstring_view OS_LABEL = L"Windows 10/11" ;			// 保存公式行の二OS併記
+	const auto os = collectorParserFind( &control, title, OS_LABEL) ;	// 併記部分だけを対象にする
+	// 併記中のslashだけを共通の公開文字検証用の空白に置き換えます
+	if( os != title.npos) {
+		checked[os + std::wstring_view( L"Windows 10").size()] = L' ' ;
+	}
+
+	return collectorPublicText( &control, checked, MAXIMUM_TEXT_CHARACTERS) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 表記ごとの最高版を求め、表記変更をまたぐ場合は公式公開日で比較します
+ * @param[in,out] control 元要求の制御
+ * @param[in] files 要求分類の公式配布行
+ * @param[in] selector 機種・OS・系列を固定する借用設定
+ * @return 一意な最高版の元行を含むpair。保留時は行がnull
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::pair<AsusModelDriverZipHold, JsonObject> findModelZipRow(
+	CollectorParserContext &control, const JsonArray &files,
+	const AsusModelDriverZipSelector &selector)
+{
+	// 対象分類の実件数の上限超過を途中採用へ変換しません
+	if( files.Size() > MAXIMUM_RECORDS) {
+		collectorParserLimit( &control) ;
+	}
+
+	/**
+	 * @brief 同一の版形式で選んだ元行と同順位の有無を保持します
+	 */
+	struct VersionChoice {
+		/// 形式内の暫定最高版の元行です
+		JsonObject	  row{nullptr} ;
+		/// 同じ形式の中で比較する順位です
+		std::uint64_t order{} ;
+		/// 同じ最高版の元行を複数観測した場合にtrueです
+		bool		  tied{} ;
+	} ;
+	VersionChoice numeric ;		// 十進四要素の公式パッケージ版です
+	VersionChoice calendar ;	// 実在する年月日形式の公式パッケージ版です
+	// 系列の可能性がある行の版だけを比較し、候補の最高版を決定します
+	for( const auto &file : files) {
+		control.checkpoint() ;
+		// 行の公開系列を示すpropertyを持てない値は対象にしません
+		if( file.ValueType() != JsonValueType::Object) {
+			continue ;
+		}
+
+		const auto row	 = file.GetObject() ;				// 要求分類の元行
+		const auto title = modelZipString( row, L"Title") ;	// 系列判定用の元タイトル
+		const auto id	 = modelZipString( row, L"Id") ;	// 系列判定用の元Id
+		const auto path	 = modelZipGlobalPath( row) ;		// 系列判定用の元配布path
+		// 別系列と分かる行から版・hash等の根拠を求めません
+		if( !std::wstring_view( title).starts_with( selector.titlePrefix) &&
+		   !modelZipBasename( control, id, L"@").starts_with( selector.basenamePrefix) &&
+		   !modelZipBasename( control, path, L"/").starts_with( selector.basenamePrefix)) {
+			continue ;
+		}
+
+		const auto version = modelZipString( row, L"Version") ;					// 順位を決める元の版表記
+		const auto rank	   = parseAsusModelDriverZipPackageVersion( version) ;	// 表記と比較値です
+		// 最新の可能性が残る比較不能行を他の版で置き換えません
+		if( !rank) {
+			return {AsusModelDriverZipHold::INVALID_ROW, nullptr} ;
+		}
+
+		auto &choice = rank->calendar ? calendar : numeric ;	// 同じ版形式の候補だけを比較します
+		// より高い版を確認した場合は下位版の同値を曖昧さに数えません
+		if( !choice.row || rank->order > choice.order) {
+			choice = {row, rank->order, false} ;
+		}
+		// 先頭zero表記が異なっても数値で同値の最高版は区別できません
+		else if( rank->order == choice.order) {
+			choice.tied = true ;
+		}
+	}
+
+	auto *best = numeric.row ? &numeric : &calendar ;	// 単一形式では元の順位を使います
+	// 書式変更をまたぐ系列では両形式の最高版を公式公開日で比較します
+	if( numeric.row && calendar.row) {
+		// 同版の元行を掲載順で選んでから公開日を比較しません
+		if( numeric.tied || calendar.tied) {
+			return {AsusModelDriverZipHold::AMBIGUOUS, nullptr} ;
+		}
+
+		const auto numericDate =
+			// 四要素版の元公開日です
+			modelZipString( numeric.row, L"ReleaseDate") ;
+		const auto calendarDate =
+			// 暦日版の元公開日です
+			modelZipString( calendar.row, L"ReleaseDate") ;
+		// 比較に必要な公開日を版やfilenameから補完しません
+		if( !validCollectorDate( &control, numericDate) ||
+		   !validCollectorDate( &control, calendarDate)) {
+			return {AsusModelDriverZipHold::INVALID_ROW, nullptr} ;
+		}
+
+		// 異形式の最高版が同日なら前後関係を決めません
+		if( numericDate == calendarDate) {
+			return {AsusModelDriverZipHold::AMBIGUOUS, nullptr} ;
+		}
+
+		best = numericDate > calendarDate ? &numeric : &calendar ;
+	}
+
+	// 分類が空または別系列だけの場合は選択行を返しません
+	if( !best->row) {
+		return {AsusModelDriverZipHold::FAMILY_NOT_FOUND, nullptr} ;
+	}
+
+	// 同じ最高版を持つ複数行から一つへ推測して絞りません
+	if( best->tied) {
+		return {AsusModelDriverZipHold::AMBIGUOUS, nullptr} ;
+	}
+
+	return {AsusModelDriverZipHold::NONE, std::move( best->row)} ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 一意の最高版の元行を検証し、指定時に前回の元行との一致を確認します
+ * @param[in,out] control 元要求の制御
+ * @param[in] row 版の比較で一意に決まった公式配布行
+ * @param[in] selector 機種・OS・系列を固定する借用設定
+ * @param[in] osId 公式要求と同じ元OS値
+ * @param[in] expectedRow 任意の再照合元行。初回はnullptr
+ * @param[out] selected 全条件が成立した場合だけ返す所有行
+ * @return 選択成立または最初の固定保留理由
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] AsusModelDriverZipHold inspectModelZipRow(
+	CollectorParserContext &control, const JsonObject &row,
+	const AsusModelDriverZipSelector &selector, const std::wstring_view osId,
+	const AsusModelDriverZipRow *expectedRow, std::optional<AsusModelDriverZipRow> &selected)
+{
+	control.checkpoint() ;
+	const auto title	= modelZipString( row, L"Title") ;			// 元の公式タイトル
+	const auto id		= modelZipString( row, L"Id") ;				// OSとファイル名を持つ元Id
+	const auto path		= modelZipGlobalPath( row) ;				// 元の公式path
+	const auto idName	= modelZipBasename( control, id, L"@") ;	// Idが示すbasename
+	const auto pathName = modelZipBasename( control, path, L"/") ;	// 配布pathが示すbasename
+	const auto version	= modelZipString( row, L"Version") ;		// 順位を決めた元の版表記
+	const auto date		= modelZipString( row, L"ReleaseDate") ;	// 元公式公開日
+	// タイトルとIdの系列根拠がそろい、公開値が有効な最高版だけを採用します
+	if( !std::wstring_view( title).starts_with( selector.titlePrefix) ||
+	   !idName.starts_with( selector.basenamePrefix) || !validModelZipTitle( control, title) ||
+	   !collectorPublicText( &control, id, MAXIMUM_TEXT_CHARACTERS) ||
+	   !validCollectorDate( &control, date)) {
+		return AsusModelDriverZipHold::INVALID_ROW ;
+	}
+
+	const auto osReason = collectorRecordOs( &control, id, osId) ;	// 元Idの第5 fieldを照合する
+	// 最高版が別OSなら要求との不一致を保持します
+	if( osReason == AsusCollectorRowReason::OTHER_OS) {
+		return AsusModelDriverZipHold::OS_MISMATCH ;
+	}
+
+	// Idの七つの要素がそろわない行を配布元へ結びません
+	if( osReason != AsusCollectorRowReason::ACCEPTED) {
+		return AsusModelDriverZipHold::INVALID_ROW ;
+	}
+
+	// 大文字小文字を含めて名前が異なるpathと共通CDN契約外のpathを拒否します
+	if( pathName != idName || path.size() > 512U ||
+	   !validAsusAnonymousCdnPlan( {std::wstring( selector.model),
+								   std::wstring( std::wstring_view( path)), L"asus",
+								   AsusAnonymousCdnPurpose::MODEL_DRIVER_ZIP})) {
+		return AsusModelDriverZipHold::INVALID_PATH ;
+	}
+
+	const auto hashField =
+		// 元hashの型を保持する
+		modelZipField( row, L"sha256", JsonValueType::String) ;
+	// 未掲載と、非文字列で掲載された無効値を区別します
+	if( !hashField) {
+		return row.HasKey( L"sha256") ? AsusModelDriverZipHold::INVALID_HASH
+									 : AsusModelDriverZipHold::HASH_NOT_PUBLISHED ;
+	}
+
+	const auto	 rawHash = hashField.GetString() ;	// 公開された大小文字を含む元hash
+	std::wstring normalizedHash ;					// 実byte照合に渡す正規化SHA-256
+	// 空文字列の公表欄から照合できるhashを合成しません
+	if( rawHash.empty()) {
+		return AsusModelDriverZipHold::HASH_NOT_PUBLISHED ;
+	}
+
+	// 全64桁のASCII hexが成立した場合だけ記録します
+	if( !normalizeSha256( &control, rawHash, normalizedHash)) {
+		return AsusModelDriverZipHold::INVALID_HASH ;
+	}
+
+	const auto label = modelZipString( row, L"FileSize") ;	// 受信量に関与しない掲載表示
+	std::optional<std::wstring> displaySize ;				// 元表示が有効なときだけ保持する
+	// 欠測・非文字列・不正表示は参考情報なしとして扱います
+	if( collectorPublicText( &control, label, 64U)) {
+		displaySize.emplace( std::wstring_view( label)) ;
+	}
+
+	AsusModelDriverZipRow parsed{.model			  = std::wstring( selector.model),
+								 .os			  = selector.os,
+								 .category		  = std::wstring( selector.category),
+								 .id			  = std::wstring( std::wstring_view( id)),
+								 .title			  = std::wstring( std::wstring_view( title)),
+								 .version		  = std::wstring( std::wstring_view( version)),
+								 .releaseDate	  = std::wstring( std::wstring_view( date)),
+								 .globalPath	  = std::wstring( std::wstring_view( path)),
+								 .publishedSha256 = std::wstring( std::wstring_view( rawHash)),
+								 .sha256		  = std::move( normalizedHash),
+								 .displaySize	  = std::move( displaySize)} ;	// 再照合に使う元公開値
+	// 最高版の元公開値または公表hashの表記が期待値と異なる場合は保留します
+	if( (expectedRow != nullptr && parsed != *expectedRow) ||
+	   (!selector.expectedPublishedSha256.empty() &&
+		parsed.publishedSha256 != selector.expectedPublishedSha256)) {
+		return AsusModelDriverZipHold::ROW_CHANGED ;
+	}
+
+	selected = std::move( parsed) ;
+	return AsusModelDriverZipHold::NONE ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief GetPDDriversの成功応答を機種と分類の元値へ結び、唯一の分類だけを走査します
+ * @param[in,out] control 元要求の制御
+ * @param[in] json 有限の公式UTF-16 JSON。取得元は呼出し側で確認します
+ * @param[in] selector 機種・OS・分類・系列を固定する借用設定
+ * @param[in] expectedRow 任意の再照合元行。初回はnullptr
+ * @param[out] selected 全条件が成立した場合だけ返す所有行
+ * @return 選択成立または最初の固定保留理由
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] AsusModelDriverZipHold selectModelZipJson(
+	CollectorParserContext &control, const std::wstring_view json,
+	const AsusModelDriverZipSelector &selector, const AsusModelDriverZipRow *expectedRow,
+	std::optional<AsusModelDriverZipRow> &selected)
+{
+	const auto	 osId = asusModelDriverZipOsId( selector.os) ;	// 一覧要求と行で共通する元OS値
+	std::wstring normalizedExpectedHash ;						// 任意の元hashの構文検証用
+	// 区分と系列を指定しない要求や、元hashとして不正な期待値を受理しません
+	if( osId.empty() || !isSupportedDriverCategory( selector.category) ||
+	   !validAsusModelDriverZipModel( selector.model) ||
+	   !collectorPublicText( &control, selector.titlePrefix, MAXIMUM_TEXT_CHARACTERS) ||
+	   !collectorPublicText( &control, selector.basenamePrefix, MAXIMUM_TEXT_CHARACTERS) ||
+	   (!selector.expectedPublishedSha256.empty() &&
+		!normalizeSha256( &control, selector.expectedPublishedSha256, normalizedExpectedHash))) {
+		return AsusModelDriverZipHold::INVALID_SELECTOR ;
+	}
+
+	// 過大な本文を解析・切捨てしません
+	if( json.size() > MAXIMUM_MODEL_ZIP_JSON_CHARACTERS) {
+		collectorParserLimit( &control) ;
+	}
+
+	try {
+		// WinRTが解釈する前に埋込みNUL、深すぎる構造、重複propertyを拒否します
+		if( json.empty() || collectorParserFind( &control, json, L'\0') != json.npos ||
+		   !collectorUniqueKeys( &control, json)) {
+			return AsusModelDriverZipHold::INVALID_RESPONSE ;
+		}
+
+		control.checkpoint() ;
+		const auto root = JsonObject::Parse( winrt::hstring( json)) ;	// 元の直接JSON object
+		control.checkpoint() ;
+		const auto data =
+			// 成功時の元一覧object
+			modelZipField( root, L"Result", JsonValueType::Object) ;
+		// 失敗応答または対象の結果objectがない本文から候補を作りません
+		if( modelZipString( root, L"Status") != L"SUCCESS" || !data) {
+			return AsusModelDriverZipHold::INVALID_RESPONSE ;
+		}
+
+		const auto body	 = data.GetObject() ;					// 同一応答の機種・分類を保持するobject
+		const auto model = modelZipString( body, L"Model") ;	// 応答が表示する元の機種名
+		const auto groups =
+			// 実際に走査する分類配列
+			modelZipField( body, L"Obj", JsonValueType::Array) ;
+		// 返却機種と分類配列に明示の型がある場合だけ照合します
+		if( !collectorPublicText( &control, model, 64U) || !groups) {
+			return AsusModelDriverZipHold::INVALID_RESPONSE ;
+		}
+
+		// 旧Nuxtの検索用正規化keyを使わず、公式要求の元表記と完全比較します
+		if( std::wstring_view( model) != selector.model) {
+			return AsusModelDriverZipHold::MODEL_MISMATCH ;
+		}
+
+		const auto categories = groups.GetArray() ;	// 実分類数で有限上限を検査する配列
+		// 掲載される数値を推測せず、実際に走査する配列を制限します
+		if( categories.Size() > MAXIMUM_CATEGORIES) {
+			collectorParserLimit( &control) ;
+		}
+
+		JsonObject category{nullptr} ;	// 元表示が完全に一致する唯一の分類
+		// 全分類を確認し、同名の分類が後に出ても先の分類で成功させません
+		for( const auto &item : categories) {
+			control.step() ;
+			// 分類名を持てない対象外要素をまともな分類に置き換えません
+			if( item.ValueType() != JsonValueType::Object) {
+				continue ;
+			}
+
+			const auto group = item.GetObject() ;	// 一つの元分類
+			// 別分類の配布行や付随値を対象系列の判断に混ぜません
+			if( std::wstring_view( modelZipString( group, L"Name")) != selector.category) {
+				continue ;
+			}
+
+			// 同じ名前の分類が複数なら出典を一意に決められません
+			if( category) {
+				return AsusModelDriverZipHold::AMBIGUOUS ;
+			}
+
+			category = group ;
+		}
+
+		// 正式な元分類に所属する行だけを選択します
+		if( !category) {
+			return AsusModelDriverZipHold::CATEGORY_NOT_FOUND ;
+		}
+
+		const auto files =
+			// 選択分類の元配布行
+			modelZipField( category, L"Files", JsonValueType::Array) ;
+		// 選択分類の配布一覧がない本文を空一覧に置き換えません
+		if( !files) {
+			return AsusModelDriverZipHold::INVALID_RESPONSE ;
+		}
+
+		const auto [hold, best] =
+			// 一意な最高版と元の選択理由
+			findModelZipRow( control, files.GetArray(), selector) ;
+		return best ? inspectModelZipRow( control, best, selector, osId, expectedRow, selected)
+					: hold ;
+	} catch( const winrt::hresult_error &failure) {
+		// 既知のJSON文法失敗だけを本文不正にし、基盤エラーは原値を伝播します
+		if( failure.code() != WEB_E_INVALID_JSON_STRING &&
+		   failure.code() != WEB_E_INVALID_JSON_NUMBER) {
+			throw ;
+		}
+
+		return AsusModelDriverZipHold::INVALID_RESPONSE ;
+	}
+}
+
+} // namespace
+
+//------------------------------------------------------------------------------
+/**
+ * @brief GetPDDrivers公式JSONから指定系列の元ZIP一行を有限に選択し、指定時は元行を再照合します
+ * @param[in] json 同じ元要求へ返ったUTF-16 JSON。公式出典は呼出し側で確認します
+ * @param[in] selector 機種・OS・分類・系列を固定する借用設定
+ * @param[in,out] control 元要求の必須制御
+ * @param[out] result 選択行または固定保留理由。停止・上限・基盤障害では既定値
+ * @param[in] expectedRow 再照合で一致が必要な元行。初回の選択ではnullptr
+ * @return 解析手順の型付き終了。完了時の元行の有無はresultが示します
+ * @pre 呼出しthreadでCOM apartmentが初期化されていること
+ * @note タイトル・ID・配布pathのいずれかが系列を示す行を確認し、不正行から旧版へ戻しません。通信や本体取得許可を発行しません
+ */
+//------------------------------------------------------------------------------
+CollectorParserResult parseAsusModelDriverZipListControlled(
+	const std::wstring_view json, const AsusModelDriverZipSelector &selector,
+	OfficialCollectorHttpControl &control, AsusModelDriverZipSelection &result,
+	const AsusModelDriverZipRow *expectedRow)
+{
+	AsusModelDriverZipSelection parsed ;	// 元制御の完了点まで行を公開しない所有結果
+	const auto outcome = runCollectorParser( control, [&]( CollectorParserContext &context) {
+		parsed.hold = selectModelZipJson( context, json, selector, expectedRow, parsed.row) ;
+		return parsed.hold != AsusModelDriverZipHold::INVALID_SELECTOR &&
+			   parsed.hold != AsusModelDriverZipHold::INVALID_RESPONSE ;
+	}) ; // 呼出し中だけ借りた入力と所有結果を同じ制御で処理します
+	// 停止・上限・障害の場合は途中で得た行や以前の呼出しの結果を返しません
+	if( outcome.status == CollectorParserStatus::COMPLETED ||
+	   outcome.status == CollectorParserStatus::REJECTED) {
+		result = std::move( parsed) ;
+	} else {
+		result = {} ;
 	}
 
 	return outcome ;

@@ -2,7 +2,7 @@
 /**
  * @file signed_index_codec_internal.h
  * @brief 署名wrapperと未署名候補が共有する値codecを定義します
- * @version 01.11.00
+ * @version 01.16.00
  * @date 2026/10/23
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -34,6 +34,11 @@
  * Ver.01.10.00 Shunji Ogawa  2026/11/25  本文と私有追加欄の共通検査を宣言
  * Ver.01.10.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
  * Ver.01.11.00 Shunji Ogawa  2026/11/27  私有添付欄に限る規約の判定を共有
+ * Ver.01.12.00 Shunji Ogawa  2026/11/28  公開用Catalog追加欄の原配布と適用集合の検査を宣言
+ * Ver.01.13.00 Shunji Ogawa  2026/11/28  公開用Catalogの有効な全対象を残す共通判定を宣言
+ * Ver.01.14.00 Shunji Ogawa  2026/11/29  機種別ZIP専用マニフェストの署名前検査を宣言
+ * Ver.01.15.00 Shunji Ogawa  2026/11/29  通常収集候補から二段リンク規約の元行を選ぶ入口を宣言
+ * Ver.01.16.00 Shunji Ogawa  2026/12/04  収集合成に既存Catalogの対象競合検査を提供
  * </pre>
  * @note 値の検査だけです。認証receipt、信頼鍵、通信能力を作りません
  * @see docs/adr/0396-collector-distribution-pipeline-connection.md
@@ -41,6 +46,7 @@
 //------------------------------------------------------------------------------
 #pragma once
 #include "platform/official_driver_package.h"
+#include "platform/signed_index_manifest.h"
 #include "platform/signed_index_records.h"
 #include <chrono>
 #include <cstddef>
@@ -160,6 +166,22 @@ struct DecodedCollectorScopedModelsEvidence {
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 機種別ZIP専用マニフェストを署名前に共通の閉形式で検査します
+ * @param[in] raw 呼出し中に借用する最大64KiBの原UTF-8です
+ * @param[in] base 原マニフェストと原GZipの検査を終えた親v2の値です。鍵IDをここに固定します
+ * @param[in] nowUtc 親と機種別索引の元期限を確認するUTCです
+ * @return 親との照合と実SHA-256の計算に成功すると原UTF-8を含む未認証値を、失敗時はnulloptを返します
+ * @throws std::bad_alloc 値検査又は原UTF-8の保持に必要なメモリを確保できません
+ * @pre 同じ時刻でvalidateUnsignedPublicationCandidateによる親v2の値検査を済ませます
+ * @see docs/adr/0611-asus-model-driver-zip-acquisition.md
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::optional<AsusModelZipIndexManifestData>
+decodeUnsignedAsusModelZipIndexManifestData( std::string_view raw, const IndexManifestData &base,
+											std::chrono::sys_seconds nowUtc) ;
+
+//------------------------------------------------------------------------------
+/**
  * @brief 実GZip byteを同じhash/容量/圧縮率/CRC規則で検査します
  * @param[in] manifest 呼出側が意味検査済みの値です。認証の有無を表しません
  * @param[in] compressed 最大32MiBの実byteです
@@ -237,6 +259,48 @@ struct DecodedCollectorScopedModelsEvidence {
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 追加欄の共通構造を検査し、公開できる公式Catalogの原配布・全対象に閉じます
+ * @param[in] manifest 同じ圧縮へ結合した原マニフェストです
+ * @param[in] baseSources 同asset本文の元取得元集合です
+ * @param[in] baseRecords 同asset本文の構造検査済みレコードです
+ * @param[in] transport 同じ元圧縮から検査したDCの運搬結果です
+ * @param[in] nowUtc 署名時の現在UTC又は再検査対象の認証済み原発行UTCです
+ * @return 共通構造、元配布証拠と各OS範囲の全対象を確かめた場合だけ元行を返します
+ * @pre Windows最低buildの根拠を含む場合は呼出しworkerのMTAで検査します
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] IndexSupplementRecordsResult decodePublicationCatalogRecordsData(
+	const IndexManifestData &manifest, std::span<const IndexRecordSource> baseSources,
+	std::span<const IndexDistributionRecord> baseRecords,
+	const IndexAssetSupplementResult		&transport,
+	std::optional<std::chrono::sys_seconds>	 nowUtc) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 原配布とOS範囲ごとに、元公式対象を満たす有効なCatalog行を選びます
+ * @param[in] records 共通codecで構造を検査したCatalog行です
+ * @param[in] cutoff 構成する各行の元期限がこの時刻より後の場合だけ利用します
+ * @return 同じ公式対象を満たす一組ごとの元行位置です。不完全な組は返しません
+ * @note 原取得元との照合、公開用途や欄全体の重複の検査は署名前の共通検査で行います
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::vector<std::vector<std::size_t>> completePublicationCatalogGroups(
+	std::span<const IndexDistributionRecord> records, std::chrono::sys_seconds cutoff) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 検査済みCatalog二行を同じ索引に入れた場合の対象競合を確認します
+ * @param[in] retained 合成対象に残る以前の元Catalog行です
+ * @param[in] incoming 同じ配布物から検査した今回の元Catalog行です
+ * @return 共通の対象検査が二行の併存を拒否する場合trueです
+ * @note 原行、配布範囲、公開権限を変更しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool catalogAssemblyScopeConflict( const IndexDistributionRecord &retained,
+												const IndexDistributionRecord &incoming) ;
+
+//------------------------------------------------------------------------------
+/**
  * @brief DMの元証拠・期限・重複と同じ本文の合計枠を照合します
  * @param[in] manifest 元assetに結合済みのmanifestです
  * @param[in] baseSources 同asset本文の検査済み取得元です
@@ -264,6 +328,20 @@ struct DecodedCollectorScopedModelsEvidence {
 [[nodiscard]] DecodedIndexRecords decodePendingCollectorSupplement(
 	std::span<const std::byte> utf8, std::chrono::sys_seconds expiry,
 	std::chrono::sys_seconds nowUtc) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 通常収集の追加欄を再検査し、二段リンク規約の専用用途に適合する元行を選びます
+ * @param[in] utf8 局所世代1の追加欄の展開原バイトです
+ * @param[in] earliest 元の全行の最短期限です
+ * @param[in] checked 元行の取得根拠を評価する確認済みUTCです
+ * @return 共通検査と専用用途検査が成功したときの原行と、その行が参照する原取得元です。該当なしは成功と空集合を返します
+ * @note 正常完了と発行根拠の判定は呼出し側が行います。この値は認証や公開の権限を持ちません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] DecodedIndexRecords decodePendingLinkedTermsIndexRows(
+	std::span<const std::byte> utf8, std::chrono::sys_seconds earliest,
+	std::chrono::sys_seconds checked) noexcept ;
 
 //------------------------------------------------------------------------------
 /**

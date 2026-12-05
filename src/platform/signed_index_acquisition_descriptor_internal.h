@@ -2,7 +2,7 @@
 /**
  * @file signed_index_acquisition_descriptor_internal.h
  * @brief 署名索引の取得descriptorに限定した共通型読取りと整合検査を宣言します
- * @version 01.06.00
+ * @version 01.07.00
  * @date 2026/10/12
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -29,6 +29,7 @@
  * Ver.01.04.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.05.00 Shunji Ogawa  2026/11/22  専用欄の正規配布票と用途を共有
  * Ver.01.06.00 Shunji Ogawa  2026/11/22  私有収集が使用するZIP規約宣言の読み取りを追加
+ * Ver.01.07.00 Shunji Ogawa  2026/12/02  原SFXに結合したCopyINF配置の閉読取りを追加
  * </pre>
  *
  * @note Network、DNS、grant、同意、候補や導入許可は発行しません
@@ -41,6 +42,11 @@
 #include "platform/signed_index_records.h"
 #include <string>
 #include <string_view>
+
+namespace drivercrate {
+/** @brief 元SFXと検査用のCopyINF配置に結ぶ内容条件 */
+struct OfficialCopyInfPlacement ;
+}
 
 namespace drivercrate::signed_index_acquisition {
 
@@ -101,6 +107,17 @@ void						   requireEvidenceUrl( std::string_view value) ;
 //------------------------------------------------------------------------------
 [[nodiscard]] OfficialResourceContentPlan readResourcePayloadPlan(
 	DescriptorReader &reader, std::optional<OfficialAnonymousCdnPlan> &anonymousCdn) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元SFXの内容検査用の配置を閉じたJSONから読む
+ * @param[in] raw 呼出し中だけ借用する原JSON
+ * @return 原SFX・元INF・全配置の完全名を保持する内容条件
+ * @throws signed_index_json::Failure<IndexRecordsStatus> 構造、相対名、hashまたは親の不一致
+ * @note 公式性・取得・署名・適用性・導入を許可しない
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] OfficialCopyInfPlacement	 readCopyInfPlacementValue( std::string_view raw) ;
 
 //------------------------------------------------------------------------------
 /**

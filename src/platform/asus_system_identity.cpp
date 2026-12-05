@@ -2,7 +2,7 @@
 /**
  * @file asus_system_identity.cpp
  * @brief ASUS公式support page用local system識別実装
- * @version 01.02.02
+ * @version 01.03.00
  * @date 2026/09/04
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -31,6 +31,7 @@
  * Ver.01.02.00 Shunji Ogawa  2026/09/24  公開modelからの非registry公式page要求を追加
  * Ver.01.02.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.02.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.03.00 Shunji Ogawa  2026/11/29  機種別ZIP用にSystem情報を補わない基板観測を追加
  * </pre>
  *
  * @note Local SMBIOS表示値をASUS modelへfail-closedで照合します。外部送信値は製品表示名一つに限定し、serial numberやPnP IDを読み取りません
@@ -464,15 +465,17 @@ bool makeAsusPublicModelSupportPageRequest( const std::wstring_view publicModel,
 
 //------------------------------------------------------------------------------
 /**
- * @brief Local registryからASUS support page要求に必要な表示値だけを取得する。Local registryからASUS support page要求を取得する
- *        。Serverを除外後、serialを含まない五つのregistry値だけを読み、純粋な要求構築処理へ渡す
- * @param[out] request ASUS clientの場合のmodel、OS名、固定公式URL。 ASUS clientの場合のmodel、OS、page URL
- * @param[out] applicable ASUS clientとして安全に識別できた場合は`true`。 ASUS clientの場合は`true`
- * @return 判定成功時は0、ASUS端末の必須値欠落またはWin32失敗時はHRESULT。 判定成功時は0、必須値またはWin32失敗時はHRESULT
- * @note Windows Serverでは追加registry値を読まず対象外とする
+ * @brief Local registryの決まった製造元と型番を公式サポートページの構築処理に渡します
+ * @param[in] boardOnly 基板用配布についてSystem側の情報を読まず補完もしない場合trueです
+ * @param[out] request ASUSクライアントの型番、OS、固定公式ページです
+ * @param[out] applicable 元の構成でASUSクライアントを確認できた場合だけtrueです
+ * @return 観測または対象外は0、読取り失敗または必須値が不正なら元HRESULTです
+ * @note Windows Serverを対象外とし、通信もserialの読取りも行いません
  */
 //------------------------------------------------------------------------------
-NativeError readLocalAsusSupportPageRequest( AsusSupportPageRequest &request, bool &applicable)
+[[nodiscard]] static NativeError readLocalAsusRequest( const bool			  boardOnly,
+													  AsusSupportPageRequest &request,
+													  bool					 &applicable)
 {
 	request	   = {} ;
 	applicable = false ;
@@ -487,11 +490,15 @@ NativeError readLocalAsusSupportPageRequest( AsusSupportPageRequest &request, bo
 		std::wstring boardManufacturer ;	// SMBIOS BaseBoard Manufacturer表示値
 		std::wstring boardProduct ;			// SMBIOS BaseBoard Product表示値
 		std::wstring buildText ;			// Windows CurrentBuildNumber原文
-		// SystemManufacturerの読取りから後続の端末照合へ引き継ぐ診断値
-		NativeError	 error = readOptionalRegistryString( HKEY_LOCAL_MACHINE, BIOS_KEY,
-														L"SystemManufacturer", systemManufacturer) ;
+		NativeError	 error{} ;				// 読取りの最初の失敗を後続の端末照合へ引き継ぐ値です
+		// 完成機向けの探索だけでSystemの製造元と型番を使います
+		if( !boardOnly) {
+			error = readOptionalRegistryString( HKEY_LOCAL_MACHINE, BIOS_KEY, L"SystemManufacturer",
+											   systemManufacturer) ;
+		}
+
 		// 先行段階が成功した場合だけ次の処理へ進み、最初の失敗原因を後続の結果で上書きしない
-		if( error == 0) {
+		if( !boardOnly && error == 0) {
 			error = readOptionalRegistryString( HKEY_LOCAL_MACHINE, BIOS_KEY, L"SystemProductName",
 											   systemProduct) ;
 		}
@@ -538,6 +545,33 @@ NativeError readLocalAsusSupportPageRequest( AsusSupportPageRequest &request, bo
 		applicable = false ;
 		return static_cast<NativeError>( E_OUTOFMEMORY) ;
 	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 既存の公式ページ探索用に端末内のASUS完成機または基板の型番を確認します
+ * @param[out] request 確定した型番、OS、固定公式ページです
+ * @param[out] applicable 対象のASUSクライアントを確認できた場合だけtrueです
+ * @return 観測または対象外は0、読取り失敗または必須値が不正なら元HRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError readLocalAsusSupportPageRequest( AsusSupportPageRequest &request, bool &applicable)
+{
+	return readLocalAsusRequest( false, request, applicable) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief ASUSマザーボードの公開型番とクライアントOSの区分を端末内で確認します
+ * @param[out] request 対象機種の場合だけ確認した型番、OS、固定公式ページを持ちます
+ * @param[out] applicable ASUS製基板と有効な型番を確認できたときだけtrueです
+ * @return 観測または対象外は0、読取り失敗または必須値が不正なら元HRESULTです
+ * @note 完成機のSystemProductNameで基板型番を補わず、通信は行いません
+ */
+//------------------------------------------------------------------------------
+NativeError readLocalAsusBoardSupportPageRequest( AsusSupportPageRequest &request, bool &applicable)
+{
+	return readLocalAsusRequest( true, request, applicable) ;
 }
 
 } // namespace drivercrate

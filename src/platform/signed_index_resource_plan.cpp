@@ -2,7 +2,7 @@
 /**
  * @file signed_index_resource_plan.cpp
  * @brief descriptor-v2の閉じた親範囲計画をstrict readerで読む
- * @version 01.01.02
+ * @version 01.02.00
  * @date 2026/11/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -22,13 +22,17 @@
  * Ver.01.01.00 Shunji Ogawa  2026/11/03  匿名CDNの同record二要求と有限予約を接続
  * Ver.01.01.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.01.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.02.00 Shunji Ogawa  2026/12/02  元SFXとCopyINFの配置をstrict readerへ接続
  * </pre>
  * @note 元申告を読むだけで、取得・由来・署名・適合・導入を許可しない
  */
 //------------------------------------------------------------------------------
 #include "platform/signed_index_acquisition_descriptor_internal.h"
+#include "platform/official_driver_closure.h"
 #include <Windows.h>
+#include <algorithm>
 #include <array>
+#include <set>
 #include <utility>
 
 namespace drivercrate::signed_index_acquisition {
@@ -53,6 +57,97 @@ std::wstring   resourceWide( const std::string &text)
 								static_cast<int>( text.size()), value.data(), size) == size,
 			BAD) ;
 	return value ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 7zの元memberを指すスラッシュ区切りの原名を読む
+ * @param[in,out] reader 既存の厳格なJSON読取り器
+ * @return 一意なWindows相対名。区切り以外の表記を保持する
+ * @throws signed_index_json::Failure<IndexRecordsStatus> 絶対名、空要素、危険な構文を含む
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::wstring readCopyInfPath( DescriptorReader &reader)
+{
+	const auto raw = reader.text( 260U) ;	// 元7zが扱う名前の長さに揃える
+	require(
+		!raw.empty() && !raw.starts_with( '/') && !raw.ends_with( '/') &&
+			raw.find_first_of( "\\:*\"?<>|") == raw.npos &&
+			std::ranges::all_of(
+				raw, []( const unsigned char value) { return value >= 0x20U && value <= 0x7eU ; }),
+		BAD) ;
+
+	std::string_view rest{raw} ;	// まだ検査していない構成名だけを借りる
+	// 全構成名を一度ずつ読んで、Windows名の末尾補正や親移動を拒否する
+	while( !rest.empty()) {
+		const auto slash	 = rest.find( '/') ;			// この構成名の終端
+		const auto component = rest.substr( 0U, slash) ;	// 変換前の元名
+		require( !component.empty() && !component.ends_with( '.') && !component.ends_with( ' '), BAD) ;
+		// 最後の構成名を検査したら終了する
+		if( slash == rest.npos) {
+			break ;
+		}
+
+		rest.remove_prefix( slash + 1U) ;
+	}
+
+	auto path = resourceWide( raw) ;	// Windows側で完全名として比較する所有名
+	std::ranges::replace( path, L'/', L'\\') ;
+	return path ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 配置のSHA-256を従来の小文字hex文法で検査して保持する
+ * @param[in,out] reader 厳格なJSON読取り器
+ * @return 64桁の原SHA-256
+ * @throws signed_index_json::Failure<IndexRecordsStatus> 原hexの長さまたは文法が不正
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::wstring readCopyInfHash( DescriptorReader &reader)
+{
+	const auto hash = reader.text( 64U) ;	// 元SFXまたは展開memberの原hex
+	static_cast<void>( signed_index_json::decodeHash( hash, BAD)) ;
+	return {hash.begin(), hash.end()} ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 一つの元memberの配置と実byteハッシュを読み取る
+ * @param[in,out] reader 既存の厳格なJSON読取り器
+ * @return 元・配置先と元hashを保持する三つ組
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] OfficialCopyInfSourceMember readCopyInfMember( DescriptorReader &reader)
+{
+	constexpr std::array<std::string_view, 3U> FIELDS{"originalPath", "targetPath",
+													  "sha256"} ;	// 一配置の必須field
+	OfficialCopyInfSourceMember				   member ;				// 全fieldが揃うまで返さない元の一配置
+	reader.object( FIELDS, [&]( const std::size_t index) {
+		// hashには相対名を入れず、小文字hexの文法だけを認める
+		if( index == 2U) {
+			member.sha256 = readCopyInfHash( reader) ;
+		} else {
+			(index == 0U ? member.originalPath : member.targetPath) = readCopyInfPath( reader) ;
+		}
+	}) ;
+	return member ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief ASCII相対名の重複照合に用いる大小比較用の値を作る
+ * @param[in] path 字句検査済みの元完全名のコピー
+ * @return Windowsの大小を区別しない照合に使う比較値
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::wstring copyInfComparisonPath( std::wstring path)
+{
+	std::ranges::transform( path, path.begin(), []( const wchar_t character) {
+		return static_cast<wchar_t>( character >= L'A' && character <= L'Z' ? character - L'A' + L'a'
+																		   : character) ;
+	}) ;
+	return path ;
 }
 //------------------------------------------------------------------------------
 /**
@@ -298,5 +393,62 @@ OfficialResourceContentPlan readResourcePayloadPlan(
 		}
 	}) ;
 	return value ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元SFXの内容検査用の配置を閉じたJSONから読む
+ * @param[in] raw 呼出し中だけ借用する原JSON
+ * @return 原SFX・元INF・全配置の完全名を保持する内容条件
+ * @throws signed_index_json::Failure<IndexRecordsStatus> 構造、相対名、hashまたは親の不一致
+ * @note 公式性・取得・署名・適用性・導入を許可しない
+ */
+//------------------------------------------------------------------------------
+OfficialCopyInfPlacement readCopyInfPlacementValue( const std::string_view raw)
+{
+	constexpr std::array<std::string_view, 3U> FIELDS{"archiveSha256", "rootInf",
+													  "members"} ;	// 元SFXに結ぶ一申告の必須field
+	DescriptorReader		 reader( raw, BAD, 32U * 1024U, 4U) ;	// 明示した一配置のJSONだけを読む
+	OfficialCopyInfPlacement placement ;							// 全検証前に公開しない原申告
+	reader.object( FIELDS, [&]( const std::size_t index) {
+		// 元SFXのhashを別の文字列型へ置き換えない
+		if( index == 0U) {
+			placement.archiveSha256 = readCopyInfHash( reader) ;
+		}
+		// 選択INFは完全相対名として読む
+		else if( index == 1U) {
+			placement.rootInf = readCopyInfPath( reader) ;
+		} else {
+			reader.array(
+				24U, [&] { placement.members.push_back( readCopyInfMember( reader)) ; },
+				IndexRecordsStatus::COUNT_LIMIT) ;
+		}
+	}) ;
+	reader.finish() ;
+
+	const auto root		 = copyInfComparisonPath( placement.rootInf) ;	// 大小を除く元選択
+	const auto parentEnd = root.find_last_of( L'\\') ;					// 元INFの親区切り
+	require( parentEnd != root.npos && root.ends_with( L".inf") && !placement.members.empty(), BAD) ;
+	const std::wstring_view parent{root.data(), parentEnd} ;	// 全配置が属する基準の親
+	std::set<std::wstring>	originals ;							// 同じ原memberの使い回しを拒否する集合
+	std::set<std::wstring>	targets ;							// Windowsで重なる配置先を拒否する集合
+	// 同名の別候補を探索せず、明示の元leafと基本INFの親を全行で結ぶ
+	for( const auto &member : placement.members) {
+		auto	   original = copyInfComparisonPath( member.originalPath) ;	// 重複検査だけの元比較値
+		auto	   target = copyInfComparisonPath( member.targetPath) ;		// 重複検査だけの配置先比較値
+		const auto originalEnd = original.find_last_of( L'\\') ;			// 元memberの親区切り
+		const auto targetEnd   = target.find_last_of( L'\\') ;				// 配置先の親区切り
+		require( originalEnd != original.npos && targetEnd != target.npos &&
+					std::wstring_view( target).substr( 0U, targetEnd) == parent && target != root &&
+					original != target &&
+					std::wstring_view( original).substr( originalEnd + 1U) ==
+						std::wstring_view( target).substr( targetEnd + 1U),
+				BAD) ;
+		require( originals.insert( std::move( original)).second &&
+					targets.insert( std::move( target)).second,
+				BAD) ;
+	}
+
+	return placement ;
 }
 } // namespace drivercrate::signed_index_acquisition

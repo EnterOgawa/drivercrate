@@ -2,7 +2,7 @@
 /**
  * @file collector_inspection_acquisition.h
  * @brief 外部台帳の一recordを生存検査取得へ接続する収集専用境界
- * @version 01.05.03
+ * @version 01.21.00
  * @date 2026/10/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -30,6 +30,23 @@
  * Ver.01.05.01 Shunji Ogawa  2026/11/05  静的取得と定義専用固定queryの契約を区別
  * Ver.01.05.02 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.05.03 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.06.00 Shunji Ogawa  2026/11/17  同Catalog updateの可視詳細版を非権限で共有照合
+ * Ver.01.07.00 Shunji Ogawa  2026/11/19  三頁形式のredirect禁止を宣言
+ * Ver.01.08.00 Shunji Ogawa  2026/11/20  同Catalog更新の配布対象Hardware IDの読取りを宣言
+ * Ver.01.09.00 Shunji Ogawa  2026/11/20  Catalog定義の必須対象と取得前の集合照合を宣言
+ * Ver.01.10.00 Shunji Ogawa  2026/11/20  一致した公式対象表の原順序と大小文字の返却を宣言
+ * Ver.01.11.00 Shunji Ogawa  2026/11/20  固定PCI検索語の配布対象照合を明記
+ * Ver.01.12.00 Shunji Ogawa  2026/11/20  Server 2025向けのCatalog製品条件と版を宣言
+ * Ver.01.13.00 Shunji Ogawa  2026/11/21  可視Server製品名による詳細バージョンの確認を対象版に結合
+ * Ver.01.14.00 Shunji Ogawa  2026/11/23  同じ元アンカーからの限定転送条件を保持
+ * Ver.01.15.00 Shunji Ogawa  2026/11/23  私有版別EXEの公開長を元二頁の再照合へ結合
+ * Ver.01.16.00 Shunji Ogawa  2026/11/23  初回選択と取得直前で固定GooGet索引の読取りを共有
+ * Ver.01.16.01 Shunji Ogawa  2026/11/24  公開メタデータのWCH固定API用途を契約に明記
+ * Ver.01.17.00 Shunji Ogawa  2026/11/24  元掲載と再照合した一段転送ZIPの取得先を保持
+ * Ver.01.18.00 Shunji Ogawa  2026/11/24  二つの公式掲載を同じCAB取得と封印へ結合
+ * Ver.01.19.00 Shunji Ogawa  2026/11/29  ASUS機種別ZIPの公式一覧を読む定義用入口を追加
+ * Ver.01.20.00 Shunji Ogawa  2026/11/29  ASUS機種別ZIPの元行と原期限を一回の封印取得へ結合
+ * Ver.01.21.00 Shunji Ogawa  2026/12/02  同じ収集中の本体の共有状態を借用
  * </pre>
  *
  * @note 同期収集workerで所有し、公開JSONから取得証拠を復元しない
@@ -38,20 +55,33 @@
 //------------------------------------------------------------------------------
 #pragma once
 #include "platform/official_acquisition.h"
+#include "platform/official_cdn_token.h"
 #include "platform/secret_official_url.h"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+namespace winrt::Windows::Data::Json {
+struct JsonObject ;
+}
+
 namespace drivercrate {
+struct CollectorAsusModelDriverZipList ;
 struct CollectorDefinitionRequest ;
 struct CollectorDefinitionMetadataObservation ;
 struct CollectorDefinitionPublicMetadata ;
+struct CollectorGooGetPolicy ;
+struct CollectorGooGetSelection ;
+struct PublicReleaseIndexSelection ;
+struct CollectorSharedMediaUse ;
+enum class ServerIndexRelease ;
+enum class AsusModelDriverZipOs ;
 inline constexpr std::wstring_view COLLECTOR_INSPECTION_PROVIDER_ID =
 	L"collector-inspection" ;	// 既存workspaceの24文字内で製品Providerに登録しない収集scope
 inline constexpr std::uint64_t COLLECTOR_INSPECTION_MAXIMUM_BYTES =
@@ -82,6 +112,87 @@ struct CollectorInspectionSource {
 [[nodiscard]] bool validateCollectorInspectionSource( const CollectorInspectionSource &source) ;
 //------------------------------------------------------------------------------
 /**
+ * @brief Catalog詳細の四要素ASCII版を補完せず数値字句だけ正規化します
+ * @param[in] literal 借用する最大23文字の四要素版です。各要素は16bitで全ゼロを拒否します
+ * @param[out] normalized 成功時の所有四要素版です。失敗時は空です
+ * @return 完全な非ゼロ四要素版だけtrueです。取得や内容検査の権限は発行しません
+ * @note 同期・非通信・再入可能で、例外を外へ出しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool normalizeCollectorCatalogDetailVersion( std::wstring_view literal,
+														  std::wstring	   &normalized) noexcept ;
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じupdateの一意な可視IDと詳細版を有限HTMLから照合します
+ * @param[in] html 借用するNULなし最大2Mi UTF-16 code unitの原HTMLです
+ * @param[in] expectedUpdateId 元検索行と要求URLへ結ぶ36文字のGUIDです
+ * @param[out] normalizedVersion 成功時だけ所有四要素版を返し、失敗時は空です
+ * @return 一意な可視spanと同GUIDで成功0、不正/欠落/正規化不能はE_INVALIDARG、HTML走査の割当失敗はE_OUTOFMEMORYです
+ * @pre 入力の借用範囲は出力string内部を参照しません
+ * @note 同期・非通信・再入可能です。取得証拠や内容/導入資格を作らず例外を外へ出しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError readCollectorCatalogDetailVersion(
+	std::wstring_view html, std::wstring_view expectedUpdateId,
+	std::wstring &normalizedVersion) noexcept ;
+//------------------------------------------------------------------------------
+/**
+ * @brief 同更新の可視製品欄から対応するServer向けの正規版を確認する
+ * @param[in] html 最大2 Mi UTF-16 code unitの元Catalog詳細HTMLです
+ * @param[in] expectedUpdateId 通常順位で選んだ同じ更新のGUIDです
+ * @param[in] release 定義が単独で宣言したServerのリリース
+ * @return 単独AMD64と対応する製品欄が一致するときだけ正規四要素版
+ * @pre 呼出し側で対象を指定のWindows Server単独に限定する
+ * @throws std::bad_alloc 比較本文を確保できません
+ * @throws std::regex_error 固定比較式を処理できません
+ * @note 読み取り結果は配布メタデータです。実端末の適用性や取得許可を発行しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::optional<std::wstring> readCollectorCatalogServerProductVersion(
+	std::wstring_view html, std::wstring_view expectedUpdateId, ServerIndexRelease release) ;
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ更新のPackage Details表から配布対象Hardware IDを読み取る
+ * @param[in] html NULなし最大2 Mi UTF-16 code unitの元詳細HTML
+ * @param[in] expectedUpdateId 検索結果と取得先が指定した同更新の完全GUID
+ * @param[out] hardwareIds 成功時だけ元順・元caseの完全ID、失敗時は空
+ * @return 成功0、本文・更新・表の不一致はE_INVALIDARG、割当て失敗はE_OUTOFMEMORY
+ * @pre 入力は出力配列が所有する文字列を参照していないこと
+ * @note 同期の非通信処理で、配布物や端末への適用性を認定しない
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError readCollectorCatalogSupportedHardwareIds(
+	std::wstring_view html, std::wstring_view expectedUpdateId,
+	std::vector<std::wstring> &hardwareIds) noexcept ;
+//------------------------------------------------------------------------------
+/**
+ * @brief Catalog定義に明示された必須対象Hardware IDを検査する
+ * @param[in] discovery 定義の探索設定を同期中だけ借用する
+ * @return 宣言があればASCII小文字の昇順の完全ID集合、省略時は空集合
+ * @throws winrt::hresult_error 別形式、空配列、重複、不正なID、許可されないPCI検索語の場合
+ * @throws std::bad_alloc 出力または比較用の割当て失敗
+ * @note 固定PCI検索語はCatalogの元起点と明示配布対象の完全一致を要求する
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::vector<std::wstring> readRequiredCollectorCatalogHardwareIds(
+	const winrt::Windows::Data::Json::JsonObject &discovery) ;
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じCatalog更新の配布対象を定義の完全ID集合と照合する
+ * @param[in] html 最大2 Mi UTF-16 code unitの元詳細HTML
+ * @param[in] expectedUpdateId 確認する同更新の完全GUID
+ * @param[in] requiredIds 読取り関数が返した非空の小文字昇順の対象集合
+ * @param[out] originalIds 指定時、一致した原表の順序・大小文字を保持する出力
+ * @return 完全一致なら0、別集合ならERROR_REVISION_MISMATCHのHRESULT、本文不正ならE_INVALIDARG
+ * @note 取得権限を発行せず、同じ集合内の順序とASCII caseだけを比較から除く
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError verifyCollectorCatalogHardwareIds(
+	std::wstring_view html, std::wstring_view expectedUpdateId,
+	const std::vector<std::wstring> &requiredIds,
+	std::vector<std::wstring>		*originalIds = nullptr) noexcept ;
+//------------------------------------------------------------------------------
+/**
  * @brief 静的HTMLの有効な一意anchorを確認する
  * @param[in] html 実本文またはfixture。最大2 Mi UTF-16 code unit
  * @param[in] source 非通信検査を通る対象定義
@@ -89,8 +200,8 @@ struct CollectorInspectionSource {
  * @note Comment・script・style・template・noscript内を根拠にしない
  */
 //------------------------------------------------------------------------------
-[[nodiscard]] bool verifyCollectorInspectionLink( std::wstring_view				  html,
-												 const CollectorInspectionSource &source) ;
+[[nodiscard]] bool		  verifyCollectorInspectionLink( std::wstring_view				 html,
+														const CollectorInspectionSource &source) ;
 
 //------------------------------------------------------------------------------
 /**
@@ -268,17 +379,47 @@ public:
 	 * @brief 定義resolver向けの未認証公開本文を同じ通常HTTPで取得します
 	 * @param[in] url 登録済み公開起点またはCatalogの有限endpointです
 	 * @param[in] host 同じ定義のexact公開hostです
-	 * @param[in] modelJson 閉model APIのJSON用途だけtrueです
+	 * @param[in] collectorJson 閉model API、固定GooGet索引またはWCHの固定公式APIをJSONで取得する場合true
 	 * @param[out] raw 成功時だけ原byteです。取得権限ではありません
 	 * @param[out] text 成功時だけ厳密UTF-8復号結果です
 	 * @param[out] observation 同じ原HTTPの時刻/hashです
 	 * @param[out] transfer 失敗時も実要求/byteを保持します
 	 * @param[in] cancellation 所有callerの期限/取消しです
+	 * @param[in] allowRedirects 旧形式の同一origin二回までの追随を許す場合trueです
 	 * @return 元HTTPのHRESULTです。Cacheや封印proofを復元しません
 	 */
 	[[nodiscard]] NativeError readDefinitionMetadata(
-		std::wstring_view url, std::wstring_view host, bool modelJson, std::vector<std::byte> &raw,
+		std::wstring_view url, std::wstring_view host, bool collectorJson,
+		std::vector<std::byte> &raw, std::wstring &text,
+		CollectorInspectionPageObservation &observation, CollectorHttpTransferObservation &transfer,
+		const HttpCancellationCallback &cancellation, bool allowRedirects = true) ;
+	/**
+	 * @brief 定義の機種とOSで指定したASUS公式ドライバー一覧を一度読み取ります
+	 * @param[in] model 符号化前の元公式機種名です
+	 * @param[in] os 元要求に結ぶWindowsクライアントx64の公式選択肢です
+	 * @param[out] raw 成功時だけ同じJSON応答の原byteです。失敗時は空です
+	 * @param[out] text 成功時だけ厳密UTF-8から復号した原本文です
+	 * @param[out] observation 成功したHTTP応答の原時刻・hash・固定URLです
+	 * @param[out] transfer 失敗時も実要求数と応答診断を保持します
+	 * @param[in] cancellation 同じworkerの期限と取消しです
+	 * @return 固定URLから転送なしで全受信した場合は0、拒否はHRESULTです
+	 * @note 一覧の照合と本体取得の許可は後段で扱います
+	 */
+	[[nodiscard]] NativeError readAsusModelDriverZipList(
+		std::wstring_view model, AsusModelDriverZipOs os, std::vector<std::byte> &raw,
 		std::wstring &text, CollectorInspectionPageObservation &observation,
+		CollectorHttpTransferObservation &transfer, const HttpCancellationCallback &cancellation) ;
+	/**
+	 * @brief 固定GooGet索引を一度だけ取得し、同じ原応答の一意な配布を選びます
+	 * @param[in] policy 固定取得元と対象パッケージの定義です
+	 * @param[out] selected 成功時の原索引観測と配布値。失敗時は空です
+	 * @param[out] transfer 成否を問わず同じHTTPの観測です
+	 * @param[in] cancellation 同じworkerの期限と協調停止です
+	 * @return 選択成功時0、取得、対象不明、形式、取消しはHRESULTです
+	 * @note リダイレクトを認めず、本体の取得や取得権限の発行を行いません
+	 */
+	[[nodiscard]] NativeError readDefinitionGooGetIndex(
+		const CollectorGooGetPolicy &policy, CollectorGooGetSelection &selected,
 		CollectorHttpTransferObservation &transfer, const HttpCancellationCallback &cancellation) ;
 	/**
 	 * @brief 一回取得の使用状態とHTTP境界の二重管理を防ぐため、コピー構築を禁止する
@@ -320,8 +461,11 @@ public:
 	 * @param[in] cancellation 元runの固定期限/取消し照会
 	 * @param[out] result 実取得の元結果。metadata拒否時は取得しません
 	 * @param[out] metadata 同じI/Oの実要求数/byte/status
-	 * @param[out] confirmed 任意の同取得で確認済み公開metadata。秘密URLと取得能力を含みません
+	 * @param[out] confirmed 同取得で確認済み公開metadata。対象集合付きCatalogでは必須。失敗時は空
+	 * @param[in] companion nullなら単一取得。非nullなら同じ元CABと異なる元掲載を示す第二定義
+	 * @param[out] companionConfirmed 第二の原詳細と配布票の観測。第二定義指定時に必須で、失敗時は空
 	 * @return 全固定成功0、入力/HTTP/metadata/取得の元HRESULT
+	 * @pre 二つのmetadata出力は別領域です。どちらの定義も同期呼出し中だけ借用します
 	 * @note 管理workspaceの所有/待機/予算/同意は外側callerが要求前に検査します
 	 */
 	[[nodiscard]] NativeError acquireDefinition(
@@ -329,7 +473,9 @@ public:
 		OfficialAcquisitionSession &session, OfficialDownloadWorkspace &workspace,
 		IOfficialNetworkCostReader &costReader, const HttpCancellationCallback &cancellation,
 		OfficialAcquisitionResult &result, CollectorDefinitionMetadataObservation &metadata,
-		CollectorDefinitionPublicMetadata *confirmed = nullptr) ;
+		CollectorDefinitionPublicMetadata *confirmed		  = nullptr,
+		const CollectorDefinitionRequest  *companion		  = nullptr,
+		CollectorDefinitionPublicMetadata *companionConfirmed = nullptr) ;
 	/**
 	 * @brief 同じ実起点GETの成功観測を同期借用します
 	 * @return 次の破棄まで有効な原byte観測です。入力JSONから復元しません
@@ -360,18 +506,67 @@ public:
 private:
 	friend class OfficialAcquisitionSession ;
 	friend class CollectorRegistryJobRunner ;
+	friend class CollectorDefinitionNativeStep ;
+	/**
+	 * @brief 同じ公式一覧で再照合した機種別ZIPを、原期限内に一回だけ封印取得します
+	 * @param[in] scanSessionId 初期化済みの元取得sessionと一致する非零IDです
+	 * @param[in] live 呼出し中だけ借用する、元行と一致した固定公式一覧の観測です
+	 * @param[in] latestObservedAtUtc 共有取得に参加する公式一覧のうち最後に観測したUTC秒です
+	 * @param[in] validUntilUtc 参加する元選択のうち最も早い排他的なUTC期限です
+	 * @param[in,out] session 元取得証拠を所有する同一workerのsessionです
+	 * @param[in,out] workspace 同sessionで初期化した本人専用の空保護領域です
+	 * @param[in,out] costReader TokenHQと本体の各送信前に確認する元回線照会です
+	 * @param[in] cancellation 同じworkerの固定期限と協調停止を返す非blocking関数です
+	 * @param[out] result 公表SHA-256を照合した封印結果です。失敗時も非秘密の元補助HTTP診断を保持します
+	 * @return 取得と原期限照合の成功時は0、拒否や取得の失敗時は元HRESULTです
+	 * @note 通常収集が行う元一覧と元選択の完全照合後だけ呼び出します。匿名URLは同じ同期取得中だけ所有します
+	 */
+	[[nodiscard]] NativeError acquireAsusModelDriverZip(
+		ScanSessionId scanSessionId, const CollectorAsusModelDriverZipList &live,
+		std::chrono::sys_seconds latestObservedAtUtc, std::chrono::sys_seconds validUntilUtc,
+		OfficialAcquisitionSession &session, OfficialDownloadWorkspace &workspace,
+		IOfficialNetworkCostReader &costReader, const HttpCancellationCallback &cancellation,
+		OfficialAcquisitionResult &result) ;
+	/**
+	 * @brief 確認済みのASUS公開元配布を、今回の匿名CDNのexact targetに一回だけ解決します
+	 * @param[in] plan 呼出し中だけ借用する、公開機種・元パス・取得用途です
+	 * @param[in] cancellation 同じworkerの固定期限と協調停止です
+	 * @param[in] checkpoint TokenHQ送信と応答中、解決結果確定の時刻・停止を照合します
+	 * @param[in,out] auxiliary 同じPOSTの実要求数、本文量、HTTP状態です。要求の構成に失敗した場合は不変です
+	 * @return 解決と有効期限照合が成立すれば0、元HTTPまたは検証のHRESULTです
+	 * @pre 呼出し側が公式の元配布と対象用途を照合し、同取得のUTC枠を初期化済みです
+	 * @note 成功時だけ期限を短縮し、秘密URLの所有権をこの取得adapterへ移します
+	 */
+	[[nodiscard]] NativeError resolveDefinitionAsusCdn(
+		const OfficialAnonymousCdnPlan &plan, const HttpCancellationCallback &cancellation,
+		const std::function<NativeError()> &checkpoint,
+		OfficialAuxiliaryHttpObservation   &auxiliary) ;
 	/**
 	 * @brief 同CDN取得scopeのUTC秒を返します
 	 * @return 有効なUTC Unix秒。不正時計は0です
 	 */
 	[[nodiscard]] std::uint64_t definitionUtcNow() const ;
 	/**
+	 * @brief 私有三頁形式を元HTTPで再読して通常取得の導線を確認します
+	 * @param[in] definition 同一scopeの外部定義と未認証選択です
+	 * @param[in] cancellation 同じ取得の期限・取消しです
+	 * @param[in,out] metadata 実要求数・本文量・HTTP状態だけを加算します
+	 * @param[out] html 照合後の元配布表だけです。失敗は空です
+	 * @param[out] confirmed 同一照合が成功した元三頁です。失敗は空です
+	 * @return 全照合成功0、拒否又は元HTTPエラーです
+	 * @note 私有収集engineを含む場合だけ定義します。取得許可と内容証拠は既処理からだけ発行します
+	 */
+	[[nodiscard]] NativeError	verifyDefinitionReleaseIndex(
+		  const CollectorDefinitionRequest &definition, const HttpCancellationCallback &cancellation,
+		  CollectorDefinitionMetadataObservation &metadata, std::wstring &html,
+		  std::shared_ptr<const PublicReleaseIndexSelection> &confirmed) ;
+	/**
 	 * @brief 元scopeの時計と取消しを実send直前に再検査します
 	 * @param[in] cancellation 同じworkerの協調停止です
 	 * @return 開始可能0、時計後退・期限・取消しの元HRESULTです
 	 */
-	[[nodiscard]] NativeError	definitionCheckpoint(
-		  const HttpCancellationCallback &cancellation) const ;
+	[[nodiscard]] NativeError definitionCheckpoint(
+		const HttpCancellationCallback &cancellation) const ;
 	/**
 	 * @brief 私有runの実PAGEを確定し、同じ元取得境界で一jobだけ取得します
 	 * @param[in] scanSessionId 同じsessionに固定した0でないID
@@ -482,10 +677,16 @@ private:
 	bool							   pageReusedInRun_{} ;
 	/// 今回の保守jobが固定したpayload容量上限です
 	std::uint64_t					   maximumBytes_{} ;
+	/// 実二頁で再照合した元EXEの公開長。通常形式では空
+	std::optional<std::uint64_t>	   reviewedPayloadBytes_ ;
 	/// 実byteと比較する今回の公開hashです。空は未公開です
 	std::wstring					   publishedSha256_ ;
 	/// 同runの公表SHA-512。旧static取得では空です
 	std::wstring					   publishedSha512_ ;
+	/// 同じ公式アンカーからの一回転送でだけ許可する公開hostです
+	std::wstring					   payloadRedirectHost_ ;
+	/// 審査済みZIPでだけ保持する元301の完全転送先です。従来のEXE形式では空です
+	std::wstring					   reviewedZipRedirectUrl_ ;
 	/// 元canonical URLと同modelへ解決した秘密URL。一回の取得だけで保持します
 	SecretOfficialUrl				   definitionCdn_ ;
 	/// model取得scopeの原UTC開始秒。0は非CDNです
@@ -502,5 +703,9 @@ private:
 	bool							   payloadAttempted_{} ;
 	/// 同じ共通HTTPの全保存成功時だけtrue
 	bool							   payloadVerified_{} ;
+	/// 複数頁で照合した元URLからのredirectを禁止する
+	bool							   exactPayloadUrl_{} ;
+	/// 同じ収集だけが渡す非所有の共有状態です。従来経路と未指定のときはnullです
+	CollectorSharedMediaUse			  *sharedMediaUse_{} ;
 } ;
 } // namespace drivercrate

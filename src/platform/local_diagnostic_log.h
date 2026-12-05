@@ -2,7 +2,7 @@
 /**
  * @file local_diagnostic_log.h
  * @brief EXE隣へ保存する匿名数値診断の有界入口
- * @version 01.04.15
+ * @version 01.08.00
  * @date 2026/11/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -39,6 +39,10 @@
  * Ver.01.04.13 Shunji Ogawa  2026/11/13  847p9の型付きSYSTEM全作用と全選択資格を接続
  * Ver.01.04.14 Shunji Ogawa  2026/11/14  導入後の推奨表示から処理済み対象だけを除外
  * Ver.01.04.15 Shunji Ogawa  2026/11/14  startupの実行中製品版を閉じた数値列へ追加
+ * Ver.01.05.00 Shunji Ogawa  2026/11/29  機種別索引の匿名観測を固定イベントに追加
+ * Ver.01.06.00 Shunji Ogawa  2026/11/29  機種別索引の対象範囲と期限到達の件数欄を追加
+ * Ver.01.07.00 Shunji Ogawa  2026/11/29  二段規約索引の匿名取得結果のイベントを追加
+ * Ver.01.08.00 Shunji Ogawa  2026/11/29  公式Catalog別配布の匿名観測イベントを追加
  * </pre>
  * @note 保存不能は通常処理へ伝播しません。文字列本文や端末identityを受けません
  * @see docs/adr/0427-local-anonymous-scan-diagnostics.md
@@ -53,7 +57,7 @@
 
 namespace drivercrate {
 // 同じApp起動と追加診断を識別する固定改訂値です。製品版とは別です
-inline constexpr std::uint32_t LOCAL_DIAGNOSTIC_REVISION = 12U ;
+inline constexpr std::uint32_t LOCAL_DIAGNOSTIC_REVISION = 14U ;
 
 namespace local_diagnostic_detail {
 struct Access ;
@@ -119,6 +123,12 @@ enum class DiagnosticEvent {
 	PREPARATION_BEGIN_REJECTED,
 	/// 保護失敗に結合した本人判断と一回の続行です
 	RESTORE_CONTINUATION,
+	/// 機種別索引の端末可否・通信・認証結果です
+	INDEX_ASUS_MODEL_ZIP,
+	/// 二段規約索引の固定匿名取得と同じ親への認証結果です
+	INDEX_LINKED_TERMS,
+	/// 公式Catalog別配布の固定取得と既存領域との合算検査です
+	INDEX_CATALOG_OVERFLOW,
 } ;
 
 /** @brief 診断列の閉じた名前集合。値は整数だけです */
@@ -181,11 +191,11 @@ enum class DiagnosticField {
 	RELATIONS,
 	/// 関係のあるopaque device数です
 	RELATED_DEVICES,
-	/// 一意な公開ID照合関係数です
+	/// 公開IDに一意に照合できた関係または機種別索引行の件数です
 	MATCHED,
-	/// 非一意関係数です
+	/// 一意に決まらない関係または機種別索引行の件数です
 	NON_UNIQUE,
-	/// 未判定関係数です
+	/// 判定できなかった関係または機種別索引行の件数です
 	UNDETERMINED,
 	/// 未判定に含まれる部分positive関係数です
 	PARTIAL_POSITIVE,
@@ -371,6 +381,10 @@ enum class DiagnosticField {
 	APP_VERSION_MINOR,
 	/// 実行中製品版のpatchです
 	APP_VERSION_PATCH,
+	/// 機種とOSの条件に合う機種別索引行の件数です。期限到達行を含みます
+	SCOPED,
+	/// 機種とOSの条件に合う行のうち、原期限に達した件数です
+	EXPIRED,
 } ;
 
 /** @brief 保存状態です。実行権限/driverの成否には使いません */

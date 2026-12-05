@@ -2,7 +2,7 @@
 /**
  * @file official_cdn_token.h
  * @brief 匿名CDN解決の公開文脈とsession限定結果を定義する
- * @version 01.00.02
+ * @version 01.02.00
  * @date 2026/11/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -22,9 +22,12 @@
  * Ver.01.00.00 Shunji Ogawa  2026/11/03  新規作成
  * Ver.01.00.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.00.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.01.00 Shunji Ogawa  2026/11/29  機種別ドライバーZIPの公開文脈を追加
+ * Ver.01.02.00 Shunji Ogawa  2026/11/29  公式一覧と取得に共通する元機種名検証を宣言
  * </pre>
  * @note 公開文脈自体に取得能力はなく、response/tokenは永続化しない
  * @see docs/adr/0431-session-only-anonymous-cdn-resolution.md
+ * @see docs/adr/0611-asus-model-driver-zip-acquisition.md
  */
 //------------------------------------------------------------------------------
 #pragma once
@@ -35,20 +38,29 @@
 #include <string_view>
 
 namespace drivercrate {
+/** @brief 確認済み配布元が選ぶ匿名CDNの公開文脈 */
+enum class AsusAnonymousCdnPurpose {
+	/// 既存のリソース取得と同じASCII機種名の文脈
+	PE_RESOURCE_CONTAINER,
+	/// 公式OS別一覧に結ぶ通常ドライバーZIPの文脈
+	MODEL_DRIVER_ZIP
+} ;
 /** @brief 署名recordが持つ公開path/modelの限定protocol */
 struct OfficialAnonymousCdnPlan {
-	/// 原metadataのASCII model selector
-	std::wstring model ;
+	/// 符号化前の公式metadataのASCII機種名
+	std::wstring			model ;
 	/// 固定payload origin配下の原path
-	std::wstring path ;
+	std::wstring			path ;
 	/// 保存一次JSのproduction systemCode
-	std::wstring systemCode ;
+	std::wstring			systemCode ;
+	/// ZIPの文脈に限り機種名の内部ASCII空白を受理する用途
+	AsusAnonymousCdnPurpose purpose{AsusAnonymousCdnPurpose::PE_RESOURCE_CONTAINER} ;
 	/**
 	 * @brief 共有可能な元取得policyだけを比較する
 	 * @param[in] other 別recordの元policy
 	 * @return 全原値が等しい場合true
 	 */
-	bool		 operator==( const OfficialAnonymousCdnPlan &other) const = default ;
+	bool					operator==( const OfficialAnonymousCdnPlan &other) const = default ;
 } ;
 /** @brief 補助HTTPの閉じた非秘密実数。TLS/headerの回線量ではない */
 struct OfficialAuxiliaryHttpObservation {
@@ -126,7 +138,15 @@ struct OfficialAnonymousCdnResolution {
 } ;
 //------------------------------------------------------------------------------
 /**
- * @brief 現固定protocolの公開値を有限文法へ検査する
+ * @brief 機種別ZIP一覧とCDN取得が共有する符号化前の公開機種名を検証します
+ * @param[in] model 公式の元表記です。ASCII空白を含め、URLの符号化前の値です
+ * @return 1～64文字の許可されたASCIIで両端に空白がなければtrueです
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool		   validAsusModelDriverZipModel( std::wstring_view model) noexcept ;
+//------------------------------------------------------------------------------
+/**
+ * @brief 固定protocolの公開値を指定用途の有限文法へ検査する
  * @param[in] plan 元recordの公開文脈
  * @return 現protocolで表現可能ならtrue
  */
@@ -134,7 +154,7 @@ struct OfficialAnonymousCdnResolution {
 [[nodiscard]] bool		   validAsusAnonymousCdnPlan( const OfficialAnonymousCdnPlan &plan) noexcept ;
 //------------------------------------------------------------------------------
 /**
- * @brief 元path/modelから唯一のpublic canonical URLを作る
+ * @brief 元pathと機種名を公式の第一段の符号化で公開GET URLへ結ぶ
  * @param[in] plan 検査済み公開文脈
  * @return 正常時の元URL。不成立なら空
  */

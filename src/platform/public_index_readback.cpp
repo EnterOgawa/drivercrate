@@ -2,7 +2,7 @@
 /**
  * @file public_index_readback.cpp
  * @brief 固定公開索引の原byte匿名照合を既存HTTPとnative codecへ接続します
- * @version 01.04.00
+ * @version 01.09.00
  * @date 2026/10/20
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -26,9 +26,16 @@
  * Ver.01.03.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.03.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.04.00 Shunji Ogawa  2026/11/28  版ごとの固定索引入口を原署名に結合
+ * Ver.01.05.00 Shunji Ogawa  2026/11/28  匿名取得で公式Catalog追加欄の元配布と全対象を再検査
+ * Ver.01.06.00 Shunji Ogawa  2026/11/29  機種別の三入口と認証済み親v2を同じ匿名照合へ接続
+ * Ver.01.07.00 Shunji Ogawa  2026/11/29  二段リンク規約の三入口と認証済み親v2を同じ匿名照合へ接続
+ * Ver.01.08.00 Shunji Ogawa  2026/11/29  Catalog追加配布の固定三入口と子の全原行の有効期限を照合
+ * Ver.01.09.00 Shunji Ogawa  2026/12/02  配置付きSFXの固定三入口と同じ親に結ぶ元署名を照合
  * </pre>
  * @note 全取得byteと期限付きCDN URLはRAMだけに保持し、永続storeを開きません
  * @see docs/adr/0385-public-anonymous-index-readback.md
+ * @see docs/adr/0617-parent-bound-index-for-linked-download-terms.md
+ * @see docs/adr/0619-parent-bound-index-for-catalog-overflow.md
  */
 //------------------------------------------------------------------------------
 #include "core/index_capacity_limits.h"
@@ -36,7 +43,11 @@
 #include "platform/index_distribution_trust.h"
 #include "platform/official_file_verifier.h"
 #include "platform/signed_index_asset_bytes.h"
+#include "platform/signed_index_asus_model_zip.h"
+#include "platform/signed_index_manifest.h"
+#include "platform/signed_index_manifest_internal.h"
 #include "platform/signed_index_records.h"
+#include "platform/unsigned_index_candidate.h"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -263,11 +274,17 @@ PublicIndexReadbackReport public_index_readback_detail::Access::execute(
 	std::uint32_t resourceSendsBefore{} ;							// 同resource開始直前の実送信数です
 	std::uint64_t resourceBytesBefore{} ;							// 同resource開始直前のprobe込み受信量です
 	try {
-		// 製品または完全fixtureの依存を満たすまで通信しません
+		// 排他的な公開用途を指定した数です。従来本文は0です
+		const auto purposes = static_cast<unsigned>( services.requireCatalog) +
+							  static_cast<unsigned>( services.asusParent != nullptr) +
+							  static_cast<unsigned>( services.linkedTermsParent != nullptr) +
+							  static_cast<unsigned>( services.catalogOverflowParent != nullptr) +
+							  static_cast<unsigned>( services.copyInfParent != nullptr) ;
+		// 公開用途が一つに定まり、時計と固定依存がそろうまで通信しません
 		if( !services.utcNow || !services.monotonicNow || services.trust.empty() ||
 		   milliseconds == 0U || milliseconds > 90000U || envelope.empty() ||
 		   envelope.size() > INDEX_ENVELOPE_MAX_BYTES || gzip.empty() ||
-		   gzip.size() > MAXIMUM_GZIP_BYTES ||
+		   gzip.size() > MAXIMUM_GZIP_BYTES || purposes > 1U ||
 		   services.operationStarted.has_value() != services.operationStartedAtUtc.has_value()) {
 			return result ;
 		}
@@ -332,16 +349,58 @@ PublicIndexReadbackReport public_index_readback_detail::Access::execute(
 		}
 
 		result.failureStage = PublicIndexFailureStage::TRUST ;
-		auto expected		= signed_index_detail::authenticateWithTrustKeys(
-			  envelope, now(), std::nullopt,
-			  services.trust) ;	// 自己申告trustを読みません
+		SignedIndexManifestResult		   expected ;		// 通常版と個別期限版の原署名です
+		AsusModelZipIndexManifestResult	   expectedAsus ;	// 同じ親v2へ結ぶ機種別の原署名です
+		// 同じ親v2へ結ぶ二段リンク規約の原署名です
+		LinkedTermsIndexManifestResult	   expectedLinkedTerms ;
+		// 同じ親v2へ結ぶCatalog追加配布の原署名です
+		CatalogOverflowIndexManifestResult expectedCatalogOverflow ;
+		CopyInfIndexManifestResult		   expectedCopyInf ;	// 同じ親v2に結ぶ配置付きSFXの原署名
+		NativeError						   signatureError{} ;	// 最初の署名検査の元診断です
+		const auto						   useExpected = [&]( const auto &authenticated) {
+			signatureError = authenticated.error ;
+			// 署名と元圧縮長が成立した場合だけ、後続の期限照合へ進めます
+			if( authenticated.manifest &&
+			   authenticated.manifest->data().asset.sizeBytes == gzip.size()) {
+				expires = authenticated.manifest->data().expiresAtUtc ;
+			}
+		} ; // 同期中だけ各認証結果の参照と検査出力を借用します
+		// 親が明示された場合は、同じ鍵と親の実GZipに結ぶ専用形式だけを受けます
+		if( services.asusParent) {
+			expectedAsus = signed_index_detail::authenticateAsusModelZipIndexWithTrustKeys(
+				envelope, *services.asusParent, now(), services.trust) ;
+			useExpected( expectedAsus) ;
+		}
+		// 二段リンク規約は用途固有の署名と同じ親v2の原GZipに結びます
+		else if( services.linkedTermsParent) {
+			expectedLinkedTerms = signed_index_detail::authenticateLinkedTermsIndexWithTrustKeys(
+				envelope, *services.linkedTermsParent, now(), services.trust) ;
+			useExpected( expectedLinkedTerms) ;
+		}
+		// Catalog追加配布は用途固有の署名と同じ親v2の原GZipに結びます
+		else if( services.catalogOverflowParent) {
+			expectedCatalogOverflow =
+				signed_index_detail::authenticateCatalogOverflowIndexWithTrustKeys(
+					envelope, *services.catalogOverflowParent, now(), services.trust) ;
+			useExpected( expectedCatalogOverflow) ;
+		}
+		// 配置付きSFXの専用署名も同じ公開世代の親v2へ結合する
+		else if( services.copyInfParent) {
+			expectedCopyInf = signed_index_detail::authenticateCopyInfIndexWithTrustKeys(
+				envelope, *services.copyInfParent, now(), services.trust) ;
+			useExpected( expectedCopyInf) ;
+		} else {
+			expected = signed_index_detail::authenticateWithTrustKeys( envelope, now(), std::nullopt,
+																	  services.trust) ;
+			useExpected( expected) ;
+		}
+
 		// 未認証tagと32MiBを超すassetではURLを導出しません
-		if( !expected.manifest || expected.manifest->data().asset.sizeBytes != gzip.size()) {
-			result.nativeError = nonzero( expected.error) ;
+		if( !expires) {
+			result.nativeError = nonzero( signatureError) ;
 			return finish() ;
 		}
 
-		expires = expected.manifest->data().expiresAtUtc ;
 		std::vector<std::byte> raw ;	// 各resource終了時にだけ再利用するRAMです
 		// 三roleを固定順に取得し、最初の失敗で後続を未着手のまま残します
 		for( std::size_t index = 0U; index < result.resources.size(); ++index) {
@@ -355,15 +414,63 @@ PublicIndexReadbackReport public_index_readback_detail::Access::execute(
 										 ? PublicIndexFailureStage::CURRENT
 										 : (index == 1U ? PublicIndexFailureStage::MANIFEST_ASSET
 														: PublicIndexFailureStage::GZIP_ASSET) ;
-			const auto error =
-				index == 0U
-					? client.getSignedIndexCurrent( control, raw, resource.httpStatus,
-												   expected.manifest->data().schemaVersion)
-					: (index == 1U ? client.getSignedIndexManifestAsset( *expected.manifest, control,
-																		raw, resource.httpStatus)
-								   : client.getSignedIndexAsset(
-										 *expected.manifest, control, raw,
-										 resource.httpStatus)) ;	// 私有typed roleだけです
+			// 署名済み用途で固定HTTP入口を一つだけ選びます
+			const auto error = [&] {
+				// 機種別では親v2から構築した認証型でReleaseを指定します
+				if( expectedAsus.manifest) {
+					return index == 0U ? client.getAsusModelZipIndexCurrent( control, raw,
+																			resource.httpStatus)
+						   : index == 1U
+							   ? client.getAsusModelZipIndexManifestAsset(
+									 *expectedAsus.manifest, control, raw, resource.httpStatus)
+							   : client.getAsusModelZipIndexAsset( *expectedAsus.manifest, control,
+																  raw, resource.httpStatus) ;
+				}
+
+				// 二段リンク規約では親v2に結び付けた専用の固定三入口を使います
+				if( expectedLinkedTerms.manifest) {
+					return index == 0U ? client.getLinkedTermsIndexCurrent( control, raw,
+																		   resource.httpStatus)
+						   : index == 1U
+							   ? client.getLinkedTermsIndexManifestAsset(
+									 *expectedLinkedTerms.manifest, control, raw,
+									 resource.httpStatus)
+							   : client.getLinkedTermsIndexAsset( *expectedLinkedTerms.manifest,
+																 control, raw, resource.httpStatus) ;
+				}
+
+				// Catalog追加配布では認証済み親に結んだ専用の固定三入口を使います
+				if( expectedCatalogOverflow.manifest) {
+					return index == 0U	 ? client.getCatalogOverflowIndexCurrent( control, raw,
+																				 resource.httpStatus)
+						   : index == 1U ? client.getCatalogOverflowIndexManifestAsset(
+											   *expectedCatalogOverflow.manifest, control, raw,
+											   resource.httpStatus)
+										 : client.getCatalogOverflowIndexAsset(
+											   *expectedCatalogOverflow.manifest, control, raw,
+											   resource.httpStatus) ;
+				}
+
+				// 同じ認証済みの専用タグから固定三入口だけを読み戻す
+				if( expectedCopyInf.manifest) {
+					return index == 0U
+							   ? client.getCopyInfIndexCurrent( control, raw, resource.httpStatus)
+						   : index == 1U
+							   ? client.getCopyInfIndexManifestAsset(
+									 *expectedCopyInf.manifest, control, raw, resource.httpStatus)
+							   : client.getCopyInfIndexAsset( *expectedCopyInf.manifest, control,
+															 raw, resource.httpStatus) ;
+				}
+
+				return index == 0U
+						   ? client.getSignedIndexCurrent( control, raw, resource.httpStatus,
+														  expected.manifest->data().schemaVersion)
+						   : (index == 1U
+								  ? client.getSignedIndexManifestAsset( *expected.manifest, control,
+																	   raw, resource.httpStatus)
+								  : client.getSignedIndexAsset( *expected.manifest, control, raw,
+															   resource.httpStatus)) ;
+			}() ;
 			resource.sends		   = control.sends - sendsBefore ;
 			resource.receivedBytes = control.receivedBytes - bytesBefore ;
 			const auto wanted	   = index == 2U ? gzip : envelope ;	// 原二fileのbyteだけです
@@ -406,8 +513,7 @@ PublicIndexReadbackReport public_index_readback_detail::Access::execute(
 			resource.state		  = PublicIndexResourceState::COMPLETE ;
 			const auto currentUtc = now() ;	// HTTP待機後の現在時刻です
 			// 処理中期限、UTC後退、取消しを次resourceより先に拒否します
-			if( !currentUtc || *currentUtc >= expected.manifest->data().expiresAtUtc ||
-			   control.checkpoint() != 0U) {
+			if( !currentUtc || *currentUtc >= *expires || control.checkpoint() != 0U) {
 				result.nativeError	= nonzero( control.stopped) ;
 				result.failureStage = PublicIndexFailureStage::TIME ;
 				return finish() ;
@@ -415,12 +521,53 @@ PublicIndexReadbackReport public_index_readback_detail::Access::execute(
 
 			// Currentと固定manifestを同じ署名codecへ通します
 			if( index != 2U) {
-				const auto authenticated = signed_index_detail::authenticateWithTrustKeys(
-					bytesView( raw), currentUtc, std::nullopt,
-					services.trust) ;	// 同compiledまたはfixture trustです
+				// 認証型の成否を、元診断のまま共通のresource処理へ戻します
+				const auto readbackSignatureError = [&]() -> NativeError {
+					// 同じ親に結ぶ署名を両方の元envelopeで確認します
+					if( services.asusParent) {
+						// 読み戻した機種別の原文を、引き継いだ親と再照合します
+						const auto authenticated =
+							signed_index_detail::authenticateAsusModelZipIndexWithTrustKeys(
+								bytesView( raw), *services.asusParent, currentUtc, services.trust) ;
+						return authenticated.manifest ? 0U : nonzero( authenticated.error) ;
+					}
+
+					// 二段リンク規約の原文を、引き継いだ親と再照合します
+					if( services.linkedTermsParent) {
+						// 専用署名の元認証結果です
+						const auto authenticated =
+							signed_index_detail::authenticateLinkedTermsIndexWithTrustKeys(
+								bytesView( raw), *services.linkedTermsParent, currentUtc,
+								services.trust) ;
+						return authenticated.manifest ? 0U : nonzero( authenticated.error) ;
+					}
+
+					// Catalog追加配布の原文を、引き継いだ親と再照合します
+					if( services.catalogOverflowParent) {
+						const auto authenticated =
+							signed_index_detail::authenticateCatalogOverflowIndexWithTrustKeys(
+								bytesView( raw), *services.catalogOverflowParent, currentUtc,
+								services.trust) ;	// 専用署名の元認証結果です
+						return authenticated.manifest ? 0U : nonzero( authenticated.error) ;
+					}
+
+					// 配置付きSFXは固定入口とReleaseの双方の原署名を同じ親へ結合する
+					if( services.copyInfParent) {
+						const auto authenticated =
+							signed_index_detail::authenticateCopyInfIndexWithTrustKeys(
+								bytesView( raw), *services.copyInfParent, currentUtc,
+								services.trust) ;	// 専用署名の原認証結果
+						return authenticated.manifest ? 0U : nonzero( authenticated.error) ;
+					}
+
+					const auto authenticated = signed_index_detail::authenticateWithTrustKeys(
+						bytesView( raw), currentUtc, std::nullopt,
+						services.trust) ;	// 通常版の原署名です
+					return authenticated.manifest ? 0U : nonzero( authenticated.error) ;
+				}() ;
 				// Byte一致後でも暗号検査を省略しません
-				if( !authenticated.manifest) {
-					result.nativeError	= nonzero( authenticated.error) ;
+				if( readbackSignatureError != 0U) {
+					result.nativeError	= readbackSignatureError ;
 					result.failureStage = PublicIndexFailureStage::TRUST ;
 					return finish() ;
 				}
@@ -428,27 +575,102 @@ PublicIndexReadbackReport public_index_readback_detail::Access::execute(
 		}
 
 		result.failureStage = PublicIndexFailureStage::CONTENT ;
-		const auto asset	= authenticateIndexAssetBytes( *expected.manifest, raw,
-														  // 原gzip/hash/展開検査です
-														  now()) ;
-		// 元codecの拒否をHTTP200で上書きしません
-		if( !asset.receipt) {
-			result.nativeError = nonzero( asset.error) ;
-			return finish() ;
-		}
+		// 機種別GZipの全行と元親を検査し、通常本文のcodecへ渡しません
+		if( expectedAsus.manifest) {
+			const auto contentUtc = now() ;	// 全GZipを検査する実時刻です
+			// 時刻が失われた場合も同じ元証拠を利用できません
+			if( !contentUtc) {
+				return finish() ;
+			}
 
-		const auto records =
-			// 原recordsの同codecです
-			readSignedIndexRecords( *asset.receipt, now()) ;
-		// 未評価recordや壊れたschemaを確認成功へ変換しません
-		if( !records.receipt) {
-			result.nativeError = nonzero( records.error) ;
-			return finish() ;
+			// 元ハッシュや全行の拒否をHTTP成功で上書きしません
+			if( !authenticateAsusModelZipIndex( *expectedAsus.manifest, raw, *contentUtc)) {
+				result.nativeError = nonzero( 0U) ;
+				return finish() ;
+			}
+		}
+		// レコードの別配布を、同じ親の通常本文と公式Catalog欄に結んで検査します
+		else if( expectedLinkedTerms.manifest || expectedCatalogOverflow.manifest ||
+				expectedCopyInf.manifest) {
+			const auto contentUtc = now() ;	// 親と専用GZipの両方に適用する実時刻です
+			// 不明な時計で専用索引の内容を確認しません
+			if( !contentUtc) {
+				return finish() ;
+			}
+
+			const auto *expectedParent = services.copyInfParent ? services.copyInfParent
+										 : services.catalogOverflowParent
+											 ? services.catalogOverflowParent
+											 : services.linkedTermsParent ;	// 認証済み親v2です
+			const auto	parent		   = readSignedIndexRecords( *expectedParent,
+																contentUtc) ;	// 親GZipの通常本文です
+			// 親の認証済みGZipから通常本文の検査が成立して初めて専用本文へ進みます
+			if( !parent.receipt) {
+				result.nativeError = nonzero( parent.error) ;
+				return finish() ;
+			}
+
+			const auto supplement =
+				// 認証済みの用途に対応する実GZipと全原行の検査です
+				expectedCopyInf.manifest ? readSignedCopyInfIndex( *expectedCopyInf.manifest, raw,
+																  *parent.receipt, *contentUtc)
+				: expectedCatalogOverflow.manifest
+					? readSignedCatalogOverflowIndex( *expectedCatalogOverflow.manifest, raw,
+													 *parent.receipt, *contentUtc)
+					: readSignedLinkedTermsIndex( *expectedLinkedTerms.manifest, raw,
+												 *parent.receipt, *contentUtc) ;
+			// 認証済みの元GZipと全原行がそろわない場合は取得一致だけで成功にしません
+			if( supplement.contents.status != IndexRecordsStatus::SCHEMA_VALIDATED) {
+				result.nativeError = nonzero( supplement.contents.error) ;
+				return finish() ;
+			}
+
+			// 新規公開の読戻しを、本文を受理した親と子の全原行の期限までに完了する
+			if( expectedCatalogOverflow.manifest || expectedCopyInf.manifest) {
+				// 公開用途の検査を通った全行の元期限を最終確認の上限へ反映します
+				for( const auto &row : supplement.contents.records) {
+					*expires =
+						std::min( *expires, row.acquisitionDescriptor->attestation->validUntilUtc) ;
+				}
+			}
+		} else {
+			const auto asset = authenticateIndexAssetBytes( *expected.manifest, raw,
+														   // 原gzip/hash/展開検査です
+														   now()) ;
+			// 元codecの拒否をHTTP200で上書きしません
+			if( !asset.receipt) {
+				result.nativeError = nonzero( asset.error) ;
+				return finish() ;
+			}
+
+			const auto records =
+				// 原recordsの同codecです
+				readSignedIndexRecords( *asset.receipt, now()) ;
+			// 未評価recordや壊れたschemaを確認成功へ変換しません
+			if( !records.receipt) {
+				result.nativeError = nonzero( records.error) ;
+				return finish() ;
+			}
+
+			// 通常公開で公式Catalogを予定した場合は、匿名の同原GZipで追加欄も照合します
+			if( services.requireCatalog) {
+				const auto &manifest =
+					// 匿名取得と一致した原署名の発行時刻です
+					expected.manifest->data() ;
+				// 公式Catalogの全対象を元発行時の条件で確認します
+				const auto publication = validateUnsignedPublicationCandidate(
+					manifest.manifestBytes, raw, manifest.publishedAtUtc, manifest.schemaVersion) ;
+				// 一部失効後でも原構造を検査し、旧本文だけを追加欄の読戻し成功にしません
+				if( !asset.receipt->hasSupplementFrame() || !publication.receipt) {
+					result.nativeError = nonzero( publication.error) ;
+					return finish() ;
+				}
+			}
 		}
 
 		const auto finalUtc = now() ;	// 全codec後に同じ期限を再確認します
 		// 最終期限ちょうどでも成功させません
-		if( !finalUtc || *finalUtc >= expected.manifest->data().expiresAtUtc) {
+		if( !finalUtc || *finalUtc >= *expires) {
 			result.nativeError	= HRESULT_FROM_WIN32( ERROR_INVALID_TIME) ;
 			result.failureStage = PublicIndexFailureStage::TIME ;
 			return finish() ;
@@ -530,21 +752,38 @@ PublicIndexReadbackReport public_index_readback_detail::Access::forTest(
  * @param[in] operationStarted 保護reader開始前に一度だけ採取した単調開始です
  * @param[in] operationStartedAtUtc 同じ入口で採取した元UTCです
  * @param[in] cancellation 同じ親workerの協調取消しです。省略時は既存CLI動作です
+ * @param[in] requireCatalog 公式Catalog追加欄の公開用途を原発行時点で検査する場合trueです
+ * @param[in] asusParent 機種別の場合だけ、同じ公開世代の認証済み親v2実GZipを借用します
+ * @param[in] linkedTermsParent 二段リンク規約専用の場合だけ、同じ公開世代の認証済み親v2実GZipを借用します
+ * @param[in] catalogOverflowParent Catalog追加配布専用の場合だけ、同じ公開世代の認証済み親v2実GZipを借用します
+ * @param[in] copyInfParent 配置付きSFX専用の場合だけ、同じ公開世代の認証済み親v2実GZipを借用する
  * @return 元診断、部分resource、同時計の実観測だけです
+ * @pre 親がある場合は、固定配布鍵の署名と元GZipを呼出元で認証済みです
  * @note 同期worker専用です。保存、cache、credential、任意URL入力はありません
+ * requireCatalogと各親指定の合計は一つまでです
+ * Catalog追加配布と配置付きSFXは終了時点で子の全原行の有効期限内であることを要求します
  */
 //------------------------------------------------------------------------------
 PublicIndexReadbackReport readbackFixedPublicIndex(
 	const std::string_view envelope, const std::string_view gzip, const std::uint32_t milliseconds,
 	const std::chrono::steady_clock::time_point operationStarted,
 	const std::chrono::sys_seconds				operationStartedAtUtc,
-	const HttpCancellationCallback			   &cancellation) noexcept
+	const HttpCancellationCallback &cancellation, const bool requireCatalog,
+	const AuthenticatedIndexAssetBytes *asusParent,
+	const AuthenticatedIndexAssetBytes *linkedTermsParent,
+	const AuthenticatedIndexAssetBytes *catalogOverflowParent,
+	const AuthenticatedIndexAssetBytes *copyInfParent) noexcept
 {
 	try {
 		public_index_readback_detail::Services services ;	// 製品の固定依存だけです
 		services.trust				   = index_distribution_trust::TRUST_KEYS ;
 		services.operationStarted	   = operationStarted ;
 		services.operationStartedAtUtc = operationStartedAtUtc ;
+		services.requireCatalog		   = requireCatalog ;
+		services.asusParent			   = asusParent ;
+		services.linkedTermsParent	   = linkedTermsParent ;
+		services.catalogOverflowParent = catalogOverflowParent ;
+		services.copyInfParent		   = copyInfParent ;
 		services.utcNow				   = []() {
 			   return std::optional<std::chrono::sys_seconds>{
 				   std::chrono::floor<std::chrono::seconds>( std::chrono::system_clock::now())} ;

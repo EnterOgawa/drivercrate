@@ -2,7 +2,7 @@
 /**
  * @file storage_inf_effects_internal.cpp
  * @brief 元storage全作用を型/所有scopeと安定service観測へ結びます
- * @version 01.41.00
+ * @version 01.42.00
  * @date 2026/11/15
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -63,6 +63,7 @@
  * Ver.01.39.00 Shunji Ogawa  2026/11/27  Display補助の現用SCM構成を保護付き実EXEへ照合
  * Ver.01.40.00 Shunji Ogawa  2026/11/27  Display登録処理が読むSoftwareComponentクラスを観測
  * Ver.01.41.00 Shunji Ogawa  2026/11/27  選択DisplayのOpenCL登録値と共有の旧マーカーを観測
+ * Ver.01.42.00 Shunji Ogawa  2026/12/03  音声子の旧署名と共有COM・サービスの現用観測を結合
  * </pre>
  *
  * @note 既SYSTEM policyを変更せず、PACKAGEは同由来のまま扱います。実registry/SCM変更はありません
@@ -927,10 +928,12 @@ NativeError readAutoLoggerSecurity( HKEY key, bool autoLoggerParent, DWORD &even
  * @param[in] parent 読み取り対象の正規親
  * @param[in] name 親の直接の子キー名
  * @param[in] direct 同じ子をREG_OPTION_OPEN_LINKで開いた通常キー。確認済みリンクならnull
+ * @param[in] view 子を開いた元レジストリビューです
  * @return 参照が通常キーとして成立すれば0、不明なリンクや元のエラーはHRESULT
  */
 //------------------------------------------------------------------------------
-NativeError requireOrdinaryAutoLoggerKey( HKEY parent, const wchar_t *name, HKEY direct)
+NativeError requireOrdinaryAutoLoggerKey( HKEY parent, const wchar_t *name, HKEY direct,
+										 REGSAM view = KEY_WOW64_64KEY)
 {
 	// 通常キーの予約値を先に読み、未知リンクのターゲットを開かない
 	if( direct) {
@@ -943,9 +946,9 @@ NativeError requireOrdinaryAutoLoggerKey( HKEY parent, const wchar_t *name, HKEY
 		}
 	}
 
-	HKEY	   raw{} ;	// 通常の名前解決で読める同じ位置
+	HKEY						raw{} ;	// 通常の名前解決で読める同じ位置
 	// 通常の名前解決で同じ子を開いた結果
-	const auto opened = RegOpenKeyExW( parent, name, 0U, KEY_READ | KEY_WOW64_64KEY, &raw) ;
+	const auto					opened = RegOpenKeyExW( parent, name, 0U, KEY_READ | view, &raw) ;
 	const AutoLoggerRegistryKey ordinary{raw} ;	// 通常openの確認用ハンドル
 	// ターゲットを持たないリンクを正式な不存在へ変えない
 	if( opened != ERROR_SUCCESS) {
@@ -4250,6 +4253,444 @@ NativeError readDisplayType1RegistrySnapshot( HDEVINFO devices, SP_DEVINFO_DATA 
 
 		made.controlSet = std::move( state.controlSet) ;
 		snapshot		= std::move( made) ;
+		return 0U ;
+	} catch( const std::bad_alloc &) {
+		return E_OUTOFMEMORY ;
+	}
+}
+
+namespace {
+/** @brief 同じWOW64ビューで監視するCOMキーを読取り中だけ所有します */
+class AudioComponentComView {
+public:
+	/**
+	 * @brief 指定されたルートとビューで固定のCOM階層を開く読取りを構成します
+	 * @param[in] root 既定のHKLMまたはHKCUです
+	 * @param[in] view Windowsの64ビットまたは32ビットの選択フラグです
+	 * @param[in] changed 読取りとキーの保持を終えるまで借用する変更通知です
+	 */
+	AudioComponentComView( HKEY root, REGSAM view, HANDLE changed) noexcept
+		: root_( root), view_( view), changed_( changed)
+	{
+	}
+
+	/**
+	 * @brief 同じビューで親から順に監視し、通常キーの存在と保護を確認します
+	 * @param[in] path HKLM、HKCUからの完全相対キーです
+	 * @param[out] key 非所有ハンドルです。正式不在または失敗時はnullです
+	 * @return 読取りと保護の確認で0、その他はHRESULTです
+	 */
+	NativeError open( const std::wstring &path, HKEY &key)
+	{
+		key = nullptr ;
+		// 不存在も同じ世代の観測として保ち、別の名前解決を試しません
+		if( const auto held = keys_.find( path) ; held != keys_.end()) {
+			key = held->second.get() ;
+			return 0U ;
+		}
+
+		const auto separator = path.rfind( L'\\') ;										// 開く葉と直近の保持親の境界です
+		const auto leaf = path.substr( separator == path.npos ? 0U : separator + 1U) ;	// 一つの葉です
+		HKEY	   parent = root_ ;														// トップレベルの標準ルートです
+		// 任意の中間リンクをたどらないため、先に直接の親を保護付きで開きます
+		if( separator != path.npos) {
+			const auto error = open( path.substr( 0U, separator), parent) ;	// 親の読取り診断です
+			// 親の不存在はその全配下の正式不存在です。エラーの場合はそのまま伝えます
+			if( error != 0U || !parent) {
+				return error ;
+			}
+		}
+
+		AutoLoggerRegistryKey opened ;	// 同期検査中に保持する一つのキーです
+		// 機械側は同じ書込み主体と保護を確認してから値を読みます
+		if( root_ == HKEY_LOCAL_MACHINE) {
+			StorageRegistryReadState watch{changed_, {}, 0U} ;	// 元キーの変更通知です
+			std::vector<std::byte>	 security ;					// 保護読取り時の記述子です
+			// 機械側の同じキーの保護と監視を確認した読取り結果です
+			const auto				 error = readProtectedStorageKey( parent, leaf.c_str(),
+																	 StorageRegistryReadRole::ABSENCE_ALLOWED,
+																	 watch, opened, security) ;
+			// 保護や読取りの失敗は不存在として返しません
+			if( error != 0U) {
+				return error ;
+			}
+		} else {
+			HKEY	   raw{} ;	// 同一ユーザーの通常キーのハンドルです
+			// HKCUのClassesだけはWindows標準のプロファイル別の対応を使います
+			const bool classes = same( path, L"SOFTWARE\\Classes") ;
+			// 現ユーザーの同じビューで開いた元の結果です
+			const auto status = RegOpenKeyExW(
+				parent, leaf.c_str(), classes ? 0U : REG_OPTION_OPEN_LINK, KEY_READ | view_, &raw) ;
+			opened.reset( raw) ;
+			// 現利用者側で同じGUIDが作成された場合も検出できるよう親を監視します
+			if( status == ERROR_SUCCESS) {
+				// 元ユーザーのキーが読み終わるまで変更を観測する設定結果です
+				const auto watch = RegNotifyChangeKeyValue(
+					raw, FALSE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, changed_,
+					TRUE) ;
+				// 監視できないキーや標準Classes以外のリンクは照合できません
+				if( watch != ERROR_SUCCESS) {
+					return HRESULT_FROM_WIN32( watch) ;
+				}
+
+				// 任意の子リンクの解決先を他のCOM登録の不在証拠に使いません
+				if( !classes) {
+					// 標準の名前解決と同じ通常キーであることを確認した診断です
+					const auto error =
+						requireOrdinaryAutoLoggerKey( parent, leaf.c_str(), raw, view_) ;
+					// 直接の通常キーの確認が失敗した場合は元診断を保持します
+					if( error != 0U) {
+						return error ;
+					}
+				}
+			}
+			// 明示的な不存在以外は競合を確認できない失敗として返します
+			else if( status != ERROR_FILE_NOT_FOUND) {
+				return HRESULT_FROM_WIN32( status) ;
+			}
+		}
+
+		key = opened.get() ;
+		keys_.emplace( path, std::move( opened)) ;
+		return 0U ;
+	}
+
+private:
+	/// 読取り中だけ借用する固定のレジストリルートです
+	HKEY										  root_ ;
+	/// 同じルートで用いるWOW64の選択です
+	REGSAM										  view_ ;
+	/// 全親と葉の観測中だけ借用する変更通知です
+	HANDLE										  changed_ ;
+	/// 読取り後も変更を検出できるよう全確認済みキーを保持します
+	std::map<std::wstring, AutoLoggerRegistryKey> keys_ ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 署名済みの二つのCOM登録が同じキーまたは値に作用するか比較します
+ * @param[in] left 旧作用または候補作用です
+ * @param[in] right 比較する同じ形式の登録です
+ * @return Windowsの同一住所と種別ならtrueです
+ */
+//------------------------------------------------------------------------------
+bool sameAudioComAddress( const SelectedComponentComWrite &left,
+						 const SelectedComponentComWrite &right)
+{
+	return same( left.subkey, right.subkey) && same( left.name, right.name) &&
+		   (left.type == REG_NONE) == (right.type == REG_NONE) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 旧宣言の文字列または正確な旧Storeパスに現在登録の原値を照合します
+ * @param[in] actual 現在の機械側レジストリの元型と全バイトです
+ * @param[in] expected 旧署名が宣言する同じ住所の作用です
+ * @param[in] directory 同じ元CATで検証した旧Driver Storeの親です
+ * @param[in] windows 同じWindowsの正式なルートです
+ * @return 型、文字列、または展開後の配置が旧宣言に一致する場合trueです
+ */
+//------------------------------------------------------------------------------
+bool matchesAudioComValue( const DisplayType1RegistryValue &actual,
+						  const SelectedComponentComWrite &expected, const std::wstring &directory,
+						  std::wstring_view windows)
+{
+	// キー作成は名前のない文字列値から区別します
+	if( actual.type != expected.type || expected.type == REG_NONE) {
+		return actual.type == expected.type && actual.bytes.empty() ;
+	}
+
+	// 署名の文字列型と実際のUTF-16終端を確認し、NUL後方の追加バイトを認めません
+	if( actual.bytes.empty() || actual.bytes.size() % sizeof( wchar_t) != 0U) {
+		return false ;
+	}
+
+	std::wstring text( actual.bytes.size() / sizeof( wchar_t), L'\0') ;	// 元の終端を含む値です
+	std::memcpy( text.data(), actual.bytes.data(), actual.bytes.size()) ;
+	// 読取り専用でも終端を補完して比較しません
+	if( text.find( L'\0') != text.size() - 1U) {
+		return false ;
+	}
+
+	text.pop_back() ;
+	// リテラルは登録の住所と違い、元データの全表記が一致することを求めます
+	if( expected.type == REG_SZ) {
+		return text == expected.value ;
+	}
+
+	constexpr std::wstring_view ROOT = L"%SystemRoot%" ;	// Windows起点の唯一の動的表記です
+	// 任意の環境変数を展開せず、既に取得したWindowsの正規ルートだけへ結びます
+	if( text.size() > ROOT.size() && text[ROOT.size()] == L'\\' &&
+	   same( std::wstring_view{text}.substr( 0U, ROOT.size()), ROOT)) {
+		text.replace( 0U, ROOT.size(), windows) ;
+	}
+
+	// 元署名と同じ旧Storeディレクトリまたは元媒体の完全位置です
+	const auto path = expected.value.empty() ? directory : directory + L"\\" + expected.value ;
+	return expected.type == REG_EXPAND_SZ && same( text, path) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 候補のCOM全対象を、旧登録の実型と候補だけの明示的な不存在に照合します
+ * @param[in] old 旧署名が宣言するすべてのCOM作用です
+ * @param[in] candidate 候補署名が宣言するすべてのCOM作用です
+ * @param[in] directory 旧Storeで確認した全媒体の共通親です
+ * @param[in] windows 同じWindowsの正式なルートです
+ * @param[in] machine 64ビット機械側の監視付き読み取りです
+ * @param[in] user64 現利用者の64ビットビューです
+ * @param[in] user32 現利用者の32ビットビューです
+ * @param[out] state 同じ候補作用順に照合した現用値です。失敗時は呼出し側で破棄します
+ * @return 全所有と不存在を確認して0、不一致・読取り失敗はHRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError observeAudioComponentCom( std::span<const SelectedComponentComWrite> old,
+									 std::span<const SelectedComponentComWrite> candidate,
+									 const std::wstring &directory, std::wstring_view windows,
+									 AudioComponentComView &machine, AudioComponentComView &user64,
+									 AudioComponentComView		   &user32,
+									 RegisteredAudioComponentState &state)
+{
+	constexpr std::wstring_view ROOT = L"SOFTWARE\\Classes\\" ;	// HKCRの機械側と本人側の直接位置です
+	// 元の旧作用はすべて同じ住所に一度だけ現れることを確認します
+	for( const auto &prior : old) {
+		// 旧キーの占有を知らないまま候補の別名へ置換しません
+		if( std::ranges::count_if( candidate, [&]( const auto &target) {
+			   return sameAudioComAddress( prior, target) ;
+		   }) != 1) {
+			return UNSUPPORTED ;
+		}
+	}
+
+	state.comValues.reserve( candidate.size()) ;
+	// 同じ旧登録と候補が参照する全住所だけを決められた順で読みます
+	for( const auto &target : candidate) {
+		const auto category = target.subkey.find( L'\\') ;	// 登録分類と一つのGUIDの境目です
+		// 別のルート、親移動と空のGUIDを機器の作用へ含めません
+		if( category == target.subkey.npos || !isSafeOfficialArchiveMember( target.subkey, L'\\') ||
+		   std::ranges::count_if( candidate, [&]( const auto &peer) {
+			   return sameAudioComAddress( peer, target) ;
+		   }) != 1) {
+			return INVALID ;
+		}
+
+		const auto guidEnd = target.subkey.find( L'\\', category + 1U) ;	// 同じGUID枝の末尾です
+		// 現ユーザーの同じGUID登録の根を一次確認する完全相対位置です
+		const auto branch = std::wstring{ROOT} + target.subkey.substr( 0U, guidEnd) ;
+		HKEY	   key{} ;								// 同じCOM住所で開いた現在キーです
+		auto	   error = user64.open( branch, key) ;	// 現利用者側に同じGUIDが存在するかの診断です
+		// 機械側より優先され得る利用者側の同一枝があれば混在を止めます
+		if( error == 0U && !key) {
+			error = user32.open( branch, key) ;
+		}
+
+		// 利用者側の競合や読取り失敗を正規の機械側所有に読み替えません
+		if( error != 0U || key) {
+			return error != 0U ? error : static_cast<NativeError>( E_ACCESSDENIED) ;
+		}
+
+		error = machine.open( std::wstring{ROOT} + target.subkey, key) ;
+		// 正規の観測に失敗した場合は機械側を不存在として扱いません
+		if( error != 0U) {
+			return error ;
+		}
+
+		auto &value = state.comValues.emplace_back() ;	// 値の正式不存在も保持します
+		// キー作成では既定値を問い合わせず、キーそのものの有無を保持します
+		if( target.type == REG_NONE) {
+			// 既存キーは長さ0の構造的な観測として記録します
+			if( key) {
+				value.emplace() ;
+			}
+		} else {
+			error = readDisplayType1RegistryValue( key, target.name.c_str(), value) ;
+		}
+
+		const auto prior = std::ranges::find_if( old, [&]( const auto &entry) {
+			return sameAudioComAddress( entry, target) ;
+		}) ; // 候補が更新する同じ旧署名の住所です
+		// 新設は不存在、旧登録は元のタイプと値に完全一致する場合だけ許します
+		if( error != 0U ||
+		   (prior == old.end()
+				? value.has_value()
+				: (!value || !matchesAudioComValue( *value, *prior, directory, windows)))) {
+			return error != 0U ? error : static_cast<NativeError>( E_ACCESSDENIED) ;
+		}
+	}
+
+	return 0U ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 現用音声サービスを旧署名で確認した実行ファイルと自動開始の宣言に照合します
+ * @param[in] old 旧署名で確認したサービス名・表示名・説明と開始条件を持つ元作用です
+ * @param[in] executable 旧CATで確認した実行ファイルの正規Store絶対位置です
+ * @param[in] held 元CAT確認時に取得した同じ実行ファイルの保護とハッシュです
+ * @param[out] state 追加のサービス設定を含むSCMの元構成です。失敗時は呼出し側で破棄します
+ * @return 所有・基本作用・実ファイルの一致で0、その他はHRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError observeAudioComponentService( const SelectedComponentInfEffects &old,
+										 const std::wstring				   &executable,
+										 const ProtectedExecutableSnapshot &held,
+										 AuxiliaryStorageServiceSnapshot   &state)
+{
+	auto error = readDisplayAuxiliaryScmSnapshot( old.serviceName, state) ;	// 実SCMの完全な読取りです
+	// 既存サービスが読み取れなければ別の設定を旧署名の所有元として扱いません
+	if( error != 0U) {
+		return error ;
+	}
+
+	const auto &config = state.config ;	// 保護を照合したSCMの基本構成と追加設定です
+	const auto &status = state.status ;	// 同じサービスの安定した現在状態です
+	// 旧INFが固定した基本作用と既定アカウントを現在構成に結びます
+	if( !same( config.name, old.serviceName) || config.type != SERVICE_WIN32_OWN_PROCESS ||
+	   config.start != SERVICE_AUTO_START || config.errorControl != SERVICE_ERROR_NORMAL ||
+	   config.tag != 0U || !config.group.empty() || config.display != old.serviceDisplayName ||
+	   config.description != old.serviceDescription ||
+	   (!same( config.account, L"LocalSystem") && !same( config.account, L".\\LocalSystem") &&
+		!same( config.account, L"NT AUTHORITY\\SYSTEM"))) {
+		return UNSUPPORTED ;
+	}
+
+	// プロセスの起動・停止が進行中であれば、切替前の元登録を確定しません
+	if( status.type != SERVICE_WIN32_OWN_PROCESS || status.checkpoint != 0U ||
+	   status.waitHint != 0U ||
+	   (status.state != SERVICE_RUNNING && status.state != SERVICE_STOPPED) ||
+	   (status.state == SERVICE_RUNNING) != (status.processId != 0U)) {
+		return HRESULT_FROM_WIN32( ERROR_RETRY) ;
+	}
+
+	ProtectedExecutableSnapshot binary ;	// 対象外のファイルを使わず再取得したStore元実体です
+	error = readRegisteredDriverStoreExecutableSnapshot( config.binary, executable, binary) ;
+	// 同じパスでも旧CAT検証時と実ファイル・保護が異なる状態を拒否します
+	if( error != 0U || binary != held) {
+		return error != 0U ? error : static_cast<NativeError>( TRUST_E_BAD_DIGEST) ;
+	}
+
+	// 稼働中だけプロセスの実イメージを同じ署名済みファイル位置へ照合します
+	if( status.state == SERVICE_RUNNING) {
+		// 同じSCMが示すPIDの実イメージだけを読み取るハンドルの所有者です
+		const std::unique_ptr<std::remove_pointer_t<HANDLE>, decltype( &CloseHandle)> process{
+			OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, status.processId), &CloseHandle} ;
+		std::array<wchar_t, MAX_PATH> image{} ;				// プロセスが実際に実行する元位置です
+		DWORD size = static_cast<DWORD>( image.size()) ;	// Windowsの入力容量と実文字数です
+		// 自プロセスと異なる実行元の内容をSCMパスで代用しません
+		if( !process || !QueryFullProcessImageNameW( process.get(), 0U, image.data(), &size)) {
+			return HRESULT_FROM_WIN32( GetLastError()) ;
+		}
+
+		// 確認できた同じ旧Storeの完全パスだけを現在実行中として扱います
+		if( size >= image.size() || !same( std::wstring_view{image.data(), size}, executable)) {
+			return HRESULT_FROM_WIN32( ERROR_RETRY) ;
+		}
+	}
+
+	return 0U ;
+}
+} // namespace
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ旧署名で確認した現在のサービスと候補が変更する共有COMを照合します
+ * @param[in] registered 現用選択と全媒体が同じ旧CATに結び付いた元登録です
+ * @param[in] candidate 同じ機能に対する署名付き更新候補の作用です
+ * @param[out] state 成功時だけ安定した現用観測です。失敗時は空です
+ * @return 元登録と現在の所有が一致する場合0、競合、変更又は読取りの失敗はHRESULTです
+ * @note 読取り専用です。追加のSCM設定を記録し、依存・回復設定の保持や導入を許可しません
+ */
+//------------------------------------------------------------------------------
+NativeError readRegisteredAudioComponentState( const RegisteredSoftwareComponentPackage &registered,
+											  const SelectedComponentInfEffects		   &candidate,
+											  RegisteredAudioComponentState			   &state)
+{
+	state				  = {} ;
+	const auto &old		  = registered.selectedEffects ;				// 旧CATに結び付く元選択一件です
+	const auto	parentEnd = registered.storeInf.find_last_of( L'\\') ;	// 保持した旧INFの親の終端です
+	// 旧署名と同じ標準INF・サービスを確認した候補の有界な作用だけを比較します
+	if( !old || !registered.catalogFile.existing || !registered.storeFile.existing ||
+	   registered.storeFile.existing->sha256 != old->infSha256 ||
+	   candidate.infSha256.size() != 64U || old->inboxSha256.size() != 64U ||
+	   candidate.inboxSha256 != old->inboxSha256 || !same( candidate.inboxStore, old->inboxStore) ||
+	   !same( candidate.serviceName, old->serviceName) ||
+	   old->sourceFiles.size() != registered.copiedFiles.size() ||
+	   parentEnd == registered.storeInf.npos || old->comWrites.empty() ||
+	   old->comWrites.size() > candidate.comWrites.size() || candidate.comWrites.size() > 512U) {
+		return E_INVALIDARG ;
+	}
+
+	try {
+		std::array<wchar_t, MAX_PATH> systemRoot{} ;	// Windows APIが返す正規ルートです
+		const auto					  length = GetSystemWindowsDirectoryW( systemRoot.data(),
+																		  // 元ルートの実文字数です
+																		  static_cast<UINT>( systemRoot.size())) ;
+		// レジストリの%SystemRoot%を呼出し環境の任意値へ展開しません
+		if( length == 0U || length >= systemRoot.size()) {
+			return HRESULT_FROM_WIN32( length == 0U ? GetLastError() : ERROR_INSUFFICIENT_BUFFER) ;
+		}
+
+		const auto found = std::ranges::find_if( old->sourceFiles, [&]( const auto &leaf) {
+			return same( leaf, old->serviceBinary) ;
+		}) ; // 元CATで所有を確認した同じサービス実行ファイルです
+		// 元署名の唯一の実行ファイルを確認してから実SCMを照会します
+		if( found == old->sourceFiles.end()) {
+			return INVALID ;
+		}
+
+		// 選択済みの旧コピーと同じ順の実ファイル証拠の位置です
+		const auto	ordinal = static_cast<std::size_t>( found - old->sourceFiles.begin()) ;
+		const auto &held = registered.copiedFiles[ordinal] ;	// 元CAT照合と同時に読んだ同じ実体です
+		const auto	directory =
+			// 全コピーの旧Store配置です
+			registered.storeInf.substr( 0U, parentEnd) ;
+		const auto executable = directory + L"\\" + *found ;	// 同じ旧StoreのSCM実行ファイルです
+		RegisteredAudioComponentState made ;					// 全体が同時に成立した場合だけ返す結果です
+		// 現用SCMと実行ファイルが同じ旧署名に結び付くかの診断です
+		auto error = observeAudioComponentService( *old, executable, held, made.service) ;
+		// 現用SCMを確認できない状態で共有登録の一部を成功として返しません
+		if( error != 0U) {
+			return error ;
+		}
+
+		const StorageRegistryChangeEvent changed{	// 全保持キーからの同期中の変更通知です
+												 CreateEventW( nullptr, TRUE, FALSE, nullptr)} ;
+		// 元COMの読取り中に状態が変わらないことを確認できる場合だけ進みます
+		if( !changed) {
+			return HRESULT_FROM_WIN32( GetLastError()) ;
+		}
+
+		AudioComponentComView machine{HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY,
+									  // 機械側です
+									  changed.get()} ;
+		AudioComponentComView user64{HKEY_CURRENT_USER, KEY_WOW64_64KEY,
+									 // 本人64ビットです
+									 changed.get()} ;
+		AudioComponentComView user32{HKEY_CURRENT_USER, KEY_WOW64_32KEY,
+									 // 本人32ビットです
+									 changed.get()} ;
+		error =
+			observeAudioComponentCom( old->comWrites, candidate.comWrites, directory,
+									 {systemRoot.data(), length}, machine, user64, user32, made) ;
+		// COMの対象や保護が異なる場合は同じ作用を確定しません
+		if( error != 0U) {
+			return error ;
+		}
+
+		AuxiliaryStorageServiceSnapshot fresh ;	// COMの保持中に同じ元SCMを読んだ再観測です
+		error = observeAudioComponentService( *old, executable, held, fresh) ;
+		// SCMの全設定と稼働実体に変更があれば比較し直します
+		if( error != 0U || fresh != made.service) {
+			return error != 0U ? error : HRESULT_FROM_WIN32( ERROR_RETRY) ;
+		}
+
+		const auto changedResult = WaitForSingleObject( changed.get(), 0U) ;	// 保持したCOMの変更です
+		// 観測の途中で作成・置換・保護変更があった結果は渡しません
+		if( changedResult != WAIT_TIMEOUT) {
+			return HRESULT_FROM_WIN32( changedResult == WAIT_FAILED ? GetLastError() : ERROR_RETRY) ;
+		}
+
+		state = std::move( made) ;
 		return 0U ;
 	} catch( const std::bad_alloc &) {
 		return E_OUTOFMEMORY ;

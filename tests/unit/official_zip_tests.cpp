@@ -2,7 +2,7 @@
 /**
  * @file official_zip_tests.cpp
  * @brief 公式ZIP package安全展開単体試験実装
- * @version 01.01.00
+ * @version 01.02.00
  * @date 2026/09/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -34,6 +34,7 @@
  * Ver.01.00.02 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.00.03 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.01.00 Shunji Ogawa  2026/11/22  規約メンバーの原バイト・指定文・ヘッダー不一致を回帰
+ * Ver.01.02.00 Shunji Ogawa  2026/11/30  指定EXE一件の展開上限と途中失敗時の回収を回帰
  * </pre>
  *
  * @note Minizでmemory上に架空ZIPを生成し、networkや実driverへ依存せず検証します。保護workspace外のpathは作成しません
@@ -540,6 +541,156 @@ void testOfficialZipNotice( TestContext &context)
 	}
 }
 
+//------------------------------------------------------------------------------
+/**
+ * @brief 指定した通常EXEだけに拡張上限を適用し、取消し時に所有fileを回収することを確認する
+ * @param[in,out] context Assertion件数と失敗内容の集計先
+ */
+//------------------------------------------------------------------------------
+void testSelectedExecutableLimitsAndCancellation( TestContext &context)
+{
+	constexpr std::wstring_view SELECTED = L"bundle\\driver.EXE" ;	// 照合に使う元の大文字小文字
+	const std::string			executable( 128U * 1024U, 'x') ;	// Deflateの複数出力を作る架空byte
+	const ZipFixtureEntry		entries[]{{"bundle/driver.EXE", executable},
+										  {"readme.txt", "note"}} ;	// 選択EXE一件と通常上限内の隣接file
+	std::vector<std::byte>		archive ;							// 選択EXEを含む人工ZIP
+	DRIVERCRATE_EXPECT( context, createZipFixture( entries, archive)) ;
+	OfficialZipExtractionPolicy policy = DEFAULT_POLICY ;	// 小さい値で個別上限の違いを再現する
+	policy.maximumSingleFileBytes	   = 64U ;
+	OfficialDownloadWorkspace workspace ;	// 展開と回収を確認する保護領域
+	DRIVERCRATE_EXPECT( context, workspace.initialize( L"zip-test", 3) == 0) ;
+	const auto selectedPath = workspace.path( SELECTED) ;		// 展開対象の保護領域内path
+	const auto siblingPath	= workspace.path( L"readme.txt") ;	// 選択対象外の保護領域内path
+	std::vector<OfficialZipEntry> ordinary ;					// 従来の全通常file展開結果
+	DRIVERCRATE_EXPECT( context, extractOfficialZip( archive, policy, workspace, ordinary) ==
+									HRESULT_FROM_WIN32( ERROR_FILE_TOO_LARGE)) ;
+	DRIVERCRATE_EXPECT( context, ordinary.empty()) ;
+
+	OfficialZipEntry extracted{L"previous.exe", 1U, L"previous"} ;	// 失敗時に消去する以前の出力
+	DRIVERCRATE_EXPECT( context, extractOfficialZipSelectedExecutable(
+									archive, policy, SELECTED, workspace, extracted,
+									[] { return true ; }) == HRESULT_FROM_WIN32( ERROR_CANCELLED)) ;
+	DRIVERCRATE_EXPECT( context, extracted.relativePath.empty() &&
+									extracted.uncompressedSize == 0U && extracted.sha256.empty()) ;
+	DRIVERCRATE_EXPECT( context,
+					   GetFileAttributesW( selectedPath.c_str()) == INVALID_FILE_ATTRIBUTES) ;
+
+	bool	   cancelledDuringWrite{} ;	// 一部のbyteが作成済みであることを照会で検出したか
+	const auto cancelDuringWrite = [&selectedPath, &cancelledDuringWrite]() {
+		WIN32_FILE_ATTRIBUTE_DATA attributes{} ;	// 作成途中のfileの属性と長さ
+		// 先行チャンクがディスクへ書かれた時点で次の展開を止める
+		cancelledDuringWrite = GetFileAttributesExW( selectedPath.c_str(), GetFileExInfoStandard,
+													&attributes) != FALSE &&
+							   attributes.nFileSizeLow != 0U ;
+		return cancelledDuringWrite ;
+	} ;
+	DRIVERCRATE_EXPECT( context, extractOfficialZipSelectedExecutable(
+									archive, policy, SELECTED, workspace, extracted,
+									cancelDuringWrite) == HRESULT_FROM_WIN32( ERROR_CANCELLED)) ;
+	DRIVERCRATE_EXPECT( context, cancelledDuringWrite && extracted.relativePath.empty()) ;
+	DRIVERCRATE_EXPECT( context,
+					   GetFileAttributesW( selectedPath.c_str()) == INVALID_FILE_ATTRIBUTES) ;
+
+	auto totalPolicy = policy ;	// 指定EXEだけでは収まるが全項目では超える合計上限
+	totalPolicy.maximumTotalExpandedBytes = executable.size() ;
+	DRIVERCRATE_EXPECT( context, extractOfficialZipSelectedExecutable( archive, totalPolicy, SELECTED,
+																	 workspace, extracted) ==
+									HRESULT_FROM_WIN32( ERROR_FILE_TOO_LARGE)) ;
+	DRIVERCRATE_EXPECT( context,
+					   GetFileAttributesW( selectedPath.c_str()) == INVALID_FILE_ATTRIBUTES) ;
+
+	const ZipFixtureEntry oversizedSibling[]{
+		{"bundle/driver.EXE", executable},
+		{"other.exe", executable}} ;	// 指定外のEXEにも通常個別上限が有効な対照
+	std::vector<std::byte> rejected ;	// 選択外の違反を含む人工ZIP
+	DRIVERCRATE_EXPECT( context, createZipFixture( oversizedSibling, rejected)) ;
+	DRIVERCRATE_EXPECT( context, extractOfficialZipSelectedExecutable( rejected, policy, SELECTED,
+																	 workspace, extracted) ==
+									HRESULT_FROM_WIN32( ERROR_FILE_TOO_LARGE)) ;
+	DRIVERCRATE_EXPECT( context,
+					   GetFileAttributesW( selectedPath.c_str()) == INVALID_FILE_ATTRIBUTES) ;
+
+	std::wstring expectedSha256 ;	// 元の架空byteの識別用hash
+	DRIVERCRATE_EXPECT( context, computeBytesSha256( executable, expectedSha256) == 0) ;
+	DRIVERCRATE_EXPECT( context, extractOfficialZipSelectedExecutable( archive, policy, SELECTED,
+																	 workspace, extracted) == 0) ;
+	DRIVERCRATE_EXPECT( context, extracted.relativePath == SELECTED &&
+									extracted.uncompressedSize == executable.size() &&
+									extracted.sha256 == expectedSha256) ;
+	DRIVERCRATE_EXPECT( context,
+					   GetFileAttributesW( selectedPath.c_str()) != INVALID_FILE_ATTRIBUTES) ;
+	DRIVERCRATE_EXPECT( context, GetFileAttributesW( siblingPath.c_str()) == INVALID_FILE_ATTRIBUTES) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 指定EXEの元名、全entryの構造、同じ選択fileのCRCを検証する
+ * @param[in,out] context Assertion件数と失敗内容の集計先
+ */
+//------------------------------------------------------------------------------
+void testSelectedExecutablePathAndIntegrity( TestContext &context)
+{
+	constexpr std::wstring_view SELECTED = L"bundle\\driver.exe" ;	// 完全一致の相対名
+	constexpr ZipFixtureEntry	ENTRIES[]{
+		  {"bundle/driver.exe", "sfx"},
+		  {"readme.txt", "note"}} ;			// 元ローカルヘッダーの位置を確認できる小さい人工ZIP
+	OfficialDownloadWorkspace workspace ;	// 不成立の出力を残さないことを確認する保護領域
+	DRIVERCRATE_EXPECT( context, workspace.initialize( L"zip-test", 4) == 0) ;
+	const auto			   selectedPath = workspace.path( SELECTED) ;	// 選択対象の絶対出力先
+	std::vector<std::byte> archive ;									// 構造・CRC改変の基準となる人工ZIP
+	DRIVERCRATE_EXPECT( context, createZipFixture( ENTRIES, archive)) ;
+	OfficialZipEntry extracted{} ;	// 拒否時に空を保つ展開結果
+	// 階層または大文字小文字が違う名前はどれも選択を成立させない
+	for( const auto absent : {L"bundle\\driver.EXE", L"other\\driver.exe", L"driver.exe"}) {
+		DRIVERCRATE_EXPECT( context, extractOfficialZipSelectedExecutable(
+										archive, DEFAULT_POLICY, absent, workspace, extracted) ==
+										HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND)) ;
+	}
+
+	// 拡張子、path構文、区切りが正規のEXE名でない指定を拒否する
+	for( const auto invalid : {L"readme.txt", L"..\\driver.exe", L"bundle/driver.exe"}) {
+		DRIVERCRATE_EXPECT( context,
+						   extractOfficialZipSelectedExecutable( archive, DEFAULT_POLICY, invalid,
+																workspace, extracted) != 0) ;
+	}
+
+	constexpr ZipFixtureEntry DUPLICATE[]{
+		{"bundle/driver.exe", "sfx"},
+		{"bundle/Driver.exe", "duplicate"}} ;	// case差のみのWindows上の衝突
+	std::vector<std::byte> changed ;			// 個別の破損を再現する別の人工ZIP
+	DRIVERCRATE_EXPECT( context, createZipFixture( DUPLICATE, changed)) ;
+	DRIVERCRATE_EXPECT( context, extractOfficialZipSelectedExecutable(
+									changed, DEFAULT_POLICY, SELECTED, workspace, extracted) ==
+									HRESULT_FROM_WIN32( ERROR_DUP_NAME)) ;
+
+	constexpr std::size_t LOCAL_NAME_OFFSET = 30U ;							// ZIPローカルヘッダー直後の名前位置
+	const auto dataOffset	 = LOCAL_NAME_OFFSET + ENTRIES[0].path.size() ;	// 先頭memberの本文位置
+	const bool fixtureLayout = archive.size() > dataOffset &&
+							   archive[26] == static_cast<std::byte>( ENTRIES[0].path.size()) &&
+							   archive[27] == std::byte{0} && archive[28] == std::byte{0} &&
+							   // extra fieldなしの既知形式
+							   archive[29] == std::byte{0} ;
+	DRIVERCRATE_EXPECT( context, fixtureLayout) ;
+	// 中央情報を残してローカル名と本文を別々に変更する
+	if( fixtureLayout) {
+		changed					   = archive ;
+		changed[LOCAL_NAME_OFFSET] = std::byte{'x'} ;
+		DRIVERCRATE_EXPECT( context,
+						   extractOfficialZipSelectedExecutable( changed, DEFAULT_POLICY, SELECTED,
+																workspace, extracted) != 0) ;
+		changed = archive ;
+		changed[dataOffset] ^= std::byte{1} ;
+		DRIVERCRATE_EXPECT( context,
+						   extractOfficialZipSelectedExecutable( changed, DEFAULT_POLICY, SELECTED,
+																workspace, extracted) != 0) ;
+	}
+
+	DRIVERCRATE_EXPECT( context, extracted.relativePath.empty() &&
+									extracted.uncompressedSize == 0U && extracted.sha256.empty()) ;
+	DRIVERCRATE_EXPECT( context,
+					   GetFileAttributesW( selectedPath.c_str()) == INVALID_FILE_ATTRIBUTES) ;
+}
+
 } // namespace
 
 //------------------------------------------------------------------------------
@@ -557,6 +708,8 @@ void runOfficialZipTests( TestContext &context)
 	testWindowsZipSeparators( context) ;
 	testZipLimitsAndIntegrity( context) ;
 	testOfficialZipNotice( context) ;
+	testSelectedExecutableLimitsAndCancellation( context) ;
+	testSelectedExecutablePathAndIntegrity( context) ;
 }
 
 } // namespace drivercrate::test

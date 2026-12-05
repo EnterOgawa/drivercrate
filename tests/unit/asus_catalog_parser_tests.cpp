@@ -1,8 +1,8 @@
 //------------------------------------------------------------------------------
 /**
  * @file asus_catalog_parser_tests.cpp
- * @brief ASUS公式Web parser単体試験実装
- * @version 01.06.03
+ * @brief ASUS公式WebとOS別配布一覧parserの単体試験実装
+ * @version 01.07.01
  * @date 2026/09/04
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -36,9 +36,11 @@
  * Ver.01.06.01 Shunji Ogawa  2026/10/02  AI依存を撤去し非AI共通処理と試験を維持
  * Ver.01.06.02 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.06.03 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.07.00 Shunji Ogawa  2026/11/29  OS別一覧の元ZIP行選択と再照合のfixtureを追加
+ * Ver.01.07.01 Shunji Ogawa  2026/11/30  混在するパッケージ版の順位と暦日再照合を検証
  * </pre>
  *
- * @note 架空Nuxt flattened JSONだけを使用し、model、OS、origin、hashの拒否を確認します。Payloadを取得または実行しません
+ * @note 架空Nuxtおよび直接JSONでmodel、OS、区分、系列、path、hashを検証します。実通信を行いません
  */
 //------------------------------------------------------------------------------
 
@@ -927,6 +929,307 @@ void testControlledAsus( TestContext &context)
 						 .status == CollectorParserStatus::REJECTED) ;
 }
 
+//------------------------------------------------------------------------------
+/**
+ * @brief GetPDDriversに対応する架空の元配布行を作ります
+ * @param[in] osId 元行の公式OS値。試験で不正な元値も渡します
+ * @param[in] version 公式表示の架空ドライバー版
+ * @param[in] basename Idとpathが共有する架空ZIPファイル名
+ * @return 既知の固定ASCII値から作った元行の直接JSON
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::wstring makeModelZipRow( const std::wstring_view osId,
+										   const std::wstring_view version,
+										   const std::wstring_view basename)
+{
+	std::wstring row = LR"({"Id":"1@66@6@2@)" ;	// 製品識別のテスト専用Id前半
+	row += osId ;
+	row += L"@22@" ;
+	row += basename ;
+	row += LR"(","Title":"Fictional UCM Driver V)" ;
+	row += version ;
+	row += LR"( for Windows 10/11 64-bit.","Version":")" ;
+	row += version ;
+	row += LR"(","ReleaseDate":"2028/02/29","FileSize":"0 KB","sha256":")" ;
+	row += SHA256 ;
+	row += LR"(","DownloadUrl":{"Global":"/pub/ASUS/board/USB/)" ;
+	row += basename ;
+	row += LR"(","China":""},"Description":"Unrelated optional field"})" ;
+	return row ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 公式直接JSONを分類・行の異常を注入できるfixtureとして組み立てます
+ * @param[in] rows 配列に置く一件以上の元行。複数の場合はcomma区切り
+ * @param[in] extraGroups 主分類に続けて置く対象外または重複分類
+ * @return 本番parserの受理形状に合わせた架空機種のJSON
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::wstring makeModelZipList( const std::wstring_view rows,
+											const std::wstring_view extraGroups = {})
+{
+	std::wstring json =	// 元一覧との結合に使用する架空機種と分類
+		LR"({"Status":"SUCCESS","Result":{"Model":"Studio Fictional WiFi","Count":99,"Obj":[{"Name":"USB","Count":99,"Files":[)" ;
+	json += rows ;
+	json += L"]}" ;
+	json += extraGroups ;
+	json += LR"(]},"Message":""})" ;
+	return json ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 管理fixtureの一箇所だけ元値を変異させます
+ * @param[in,out] context Assertion集計先
+ * @param[in] input 変異の基準にする架空JSON
+ * @param[in] from 最初の対象文字列
+ * @param[in] to 置き換える内容。空なら元値を除去
+ * @return 変更したJSON。対象不在では追加のfixture failureを記録します
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::wstring mutateModelZipFixture( TestContext &context, std::wstring input,
+												 const std::wstring_view from,
+												 const std::wstring_view to)
+{
+	const auto offset = input.find( from) ;	// 変更を一件だけ行う対象位置
+	DRIVERCRATE_EXPECT( context, offset != input.npos) ;
+	// fixture自体の誤りで範囲外を編集しません
+	if( offset != input.npos) {
+		input.replace( offset, from.size(), to) ;
+	}
+
+	return input ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 直接JSONでWin10/11の元行、数値版順、不正行の保留と元行の再照合を検証します
+ * @param[in,out] context Assertion集計先
+ */
+//------------------------------------------------------------------------------
+void testAsusModelDriverZipSelection( TestContext &context)
+{
+	using Os	 = AsusModelDriverZipOs ;	// 公式一覧OSを表す短い試験用型名
+	using Hold	 = AsusModelDriverZipHold ;	// 固定保留理由の試験用型名
+	using Status = CollectorParserStatus ;	// 解析実行の終了分類の試験用型名
+	constexpr AsusModelDriverZipSelector WIN_11{.model		 = L"Studio Fictional WiFi",
+												.os			 = Os::WINDOWS_11_X64,
+												.category	 = L"USB",
+												.titlePrefix = L"Fictional UCM Driver V",
+												.basenamePrefix =
+													L"DRV_UCM_Fictional_V"} ;	// 版を含まない系列設定
+	constexpr std::wstring_view			 LOWER_HASH =
+		L"def73029462651e78b30791c9e6edb2e99f86755b2334f942612a50467761cb5" ;	// 小文字照合値
+	const auto oldRow =
+		// 旧版の元行
+		makeModelZipRow( L"52", L"1.2.3.9", L"DRV_UCM_Fictional_V1239.zip") ;
+	const auto newRow	= makeModelZipRow( L"52", L"1.2.3.010",
+										  L"DRV_UCM_Fictional_V123010.zip") ;	// 先頭zero付きの新版
+	const auto latest	= makeModelZipList( newRow) ;							// 公式の対象系列一件だけが公開された一覧
+	const auto combined = makeModelZipList(
+		oldRow + L"," + newRow + LR"(,null,{"Title":"Different Driver","Version":null})",
+		LR"(,{"Name":"Audio","Files":false})") ;	// 対象外の同分類行と別分類の不正値
+	AsusModelDriverZipSelection result ;			// 各試行が更新する所有結果
+	const auto run = [&]( const std::wstring_view json, const AsusModelDriverZipSelector &selector,
+						 const AsusModelDriverZipRow *expected = nullptr) {
+		ParserTestControl control ;	// 試行ごとの独立した解析制御
+		return parseAsusModelDriverZipListControlled( json, selector, control, result, expected)
+			.status ;
+	} ; // この試験内だけAssertion対象の結果を借用します
+	const auto expectHold = [&]( const std::wstring_view json, const Hold hold,
+								const Status status = Status::COMPLETED) {
+		DRIVERCRATE_EXPECT( context, run( json, WIN_11) == status) ;
+		DRIVERCRATE_EXPECT( context, result.hold == hold && !result.row) ;
+	} ; // 各拒否が元公開行を残さないことを確認します
+
+	DRIVERCRATE_EXPECT( context, asusModelDriverZipOsId( Os::WINDOWS_10_X64) == L"45") ;
+	DRIVERCRATE_EXPECT( context, asusModelDriverZipOsId( Os::WINDOWS_11_X64) == L"52") ;
+	DRIVERCRATE_EXPECT( context, asusModelDriverZipOsId( static_cast<Os>( 91)).empty()) ;
+	DRIVERCRATE_EXPECT( context, run( combined, WIN_11) == Status::COMPLETED) ;
+	DRIVERCRATE_EXPECT( context, result.hold == Hold::NONE && result.row) ;
+	// 所有行がない内部回帰で後続の参照を失敗させません
+	if( !result.row) {
+		return ;
+	}
+
+	const auto expected = *result.row ;	// 元行の完全一致再照合に使う保存値
+	DRIVERCRATE_EXPECT( context, expected.model == WIN_11.model && expected.os == WIN_11.os &&
+									expected.category == L"USB") ;
+	DRIVERCRATE_EXPECT( context, expected.id == L"1@66@6@2@52@22@DRV_UCM_Fictional_V123010.zip" &&
+									expected.globalPath ==
+										L"/pub/ASUS/board/USB/DRV_UCM_Fictional_V123010.zip") ;
+	DRIVERCRATE_EXPECT(
+		context, expected.title == L"Fictional UCM Driver V1.2.3.010 for Windows 10/11 64-bit." &&
+					 expected.version == L"1.2.3.010" && expected.releaseDate == L"2028/02/29") ;
+	DRIVERCRATE_EXPECT( context, expected.publishedSha256 == SHA256 &&
+									expected.sha256 == LOWER_HASH &&
+									expected.displaySize == L"0 KB") ;
+	DRIVERCRATE_EXPECT( context, run( latest, WIN_11, &expected) == Status::COMPLETED &&
+									result.hold == Hold::NONE && result.row == expected) ;
+	DRIVERCRATE_EXPECT( context,
+					   run( makeModelZipList( newRow + L"," + oldRow), WIN_11) == Status::COMPLETED &&
+						   result.row == expected) ;
+
+	auto win10 = WIN_11 ;	// 同じ配布系列の別OS要求
+	win10.os   = Os::WINDOWS_10_X64 ;
+	const auto win10Json =
+		// 元のOS位置だけ変更する
+		mutateModelZipFixture( context, latest, L"@52@", L"@45@") ;
+	DRIVERCRATE_EXPECT( context, run( win10Json, win10) == Status::COMPLETED && result.row &&
+									result.row->os == Os::WINDOWS_10_X64 &&
+									result.row->globalPath == expected.globalPath) ;
+	expectHold( win10Json, Hold::OS_MISMATCH) ;
+	expectHold( mutateModelZipFixture( context, latest, L"@6@2@52@22@", L"@52@2@45@22@"),
+			   Hold::OS_MISMATCH) ;
+	expectHold( mutateModelZipFixture( context, latest, L"@6@2@52@22@", L"@x@2@52@22@"),
+			   Hold::INVALID_ROW) ;
+	expectHold( mutateModelZipFixture( context, latest, WIN_11.model, L"Studio FICTIONAL WiFi"),
+			   Hold::MODEL_MISMATCH) ;
+	expectHold( mutateModelZipFixture( context, latest, L"\"USB\"", L"\"Audio\""),
+			   Hold::CATEGORY_NOT_FOUND) ;
+	expectHold( makeModelZipList( LR"({"Title":"Different Driver"})"), Hold::FAMILY_NOT_FOUND) ;
+	expectHold( makeModelZipList( newRow, LR"(,{"Name":"USB","Files":[]})"), Hold::AMBIGUOUS) ;
+	expectHold( makeModelZipList( newRow + L"," + newRow), Hold::AMBIGUOUS) ;
+	const auto tied =
+		// 数値版が同じ別元行
+		makeModelZipRow( L"52", L"1.2.3.10", L"DRV_UCM_Fictional_V12310.zip") ;
+	expectHold( makeModelZipList( newRow + L"," + tied), Hold::AMBIGUOUS) ;
+
+	const auto missingHash = mutateModelZipFixture( context, newRow, L"\"sha256\":",
+												   L"\"NoHash\":") ;	// 新版の公開hash欠落
+	expectHold( makeModelZipList( oldRow + L"," + missingHash), Hold::HASH_NOT_PUBLISHED) ;
+	expectHold( makeModelZipList( missingHash + L"," + oldRow), Hold::HASH_NOT_PUBLISHED) ;
+	const auto historical = mutateModelZipFixture( context, oldRow, L"\"sha256\":",
+												  L"\"NoHash\":") ;	// 下位版の公開hash欠落
+	DRIVERCRATE_EXPECT( context, run( makeModelZipList( historical + L"," + newRow), WIN_11) ==
+										Status::COMPLETED &&
+									result.row == expected) ;
+	DRIVERCRATE_EXPECT( context,
+					   run( makeModelZipList( newRow + L"," + historical + L"," + historical),
+						   WIN_11) == Status::COMPLETED &&
+						   result.row == expected) ;
+	expectHold( mutateModelZipFixture( context, latest, SHA256, L"false hash"), Hold::INVALID_HASH) ;
+	const auto wrongVersion =
+		mutateModelZipFixture( context, newRow, LR"("Version":"1.2.3.010")",
+							  LR"("Version":"1.2.3.65536")") ;	// 最高版を判定できない不正値
+	expectHold( makeModelZipList( oldRow + L"," + wrongVersion), Hold::INVALID_ROW) ;
+	const auto calendar =
+		makeModelZipRow( L"52", L"2028.02.29",
+						L"DRV_UCM_Fictional_V20280229.zip") ;	// 実在する元パッケージ版です
+	const auto oldCalendar =
+		makeModelZipRow( L"52", L"2027.12.31",
+						L"DRV_UCM_Fictional_V20271231.zip") ;	// 同形式の下位版です
+	const auto earlierNumeric = mutateModelZipFixture( context, newRow, L"2028/02/29",
+													  L"2028/02/28") ;	// 書式変更前の公式公開日です
+	const auto mixed		  = makeModelZipList( earlierNumeric + L"," + oldCalendar + L"," +
+												 calendar) ;	// 公式形式の混在です
+	DRIVERCRATE_EXPECT( context, run( mixed, WIN_11) == Status::COMPLETED && result.row &&
+									result.row->version == L"2028.02.29") ;
+	// 暦日版でも元文字列・元ハッシュまで完全に再照合します
+	if( result.row) {
+		const auto expectedCalendar = *result.row ;	// 元選択を同じ一覧へ結びます
+		DRIVERCRATE_EXPECT( context, run( mixed, WIN_11, &expectedCalendar) == Status::COMPLETED &&
+										result.row == expectedCalendar) ;
+		const auto changedCalendar = mutateModelZipFixture(
+			context, calendar, SHA256, LOWER_HASH) ;	// 同じハッシュの公表表記を変えます
+		DRIVERCRATE_EXPECT( context, run( makeModelZipList( earlierNumeric + L"," + changedCalendar),
+										WIN_11, &expectedCalendar) == Status::COMPLETED &&
+										result.hold == Hold::ROW_CHANGED && !result.row) ;
+	}
+
+	expectHold( makeModelZipList( newRow + L"," + calendar), Hold::AMBIGUOUS) ;
+	expectHold( makeModelZipList( earlierNumeric + L"," + calendar + L"," + calendar),
+			   Hold::AMBIGUOUS) ;
+	const auto laterNumeric = mutateModelZipFixture(
+		context, newRow, L"2028/02/29", L"2028/03/01") ;	// 四要素版の方が後日公開の対照です
+	DRIVERCRATE_EXPECT( context, run( makeModelZipList( calendar + L"," + laterNumeric), WIN_11) ==
+										Status::COMPLETED &&
+									result.row && result.row->version == L"1.2.3.010") ;
+	expectHold(
+		makeModelZipList( makeModelZipRow( L"52", L"2027.02.29", L"DRV_UCM_Fictional_V20270229.zip")),
+		Hold::INVALID_ROW) ;
+	expectHold( mutateModelZipFixture( context, latest, L"2028/02/29", L"2027/02/29"),
+			   Hold::INVALID_ROW) ;
+	expectHold( mutateModelZipFixture( context, latest, WIN_11.titlePrefix, L"Other Device Driver V"),
+			   Hold::INVALID_ROW) ;
+	expectHold(
+		mutateModelZipFixture( context, latest, L"@22@DRV_UCM_Fictional", L"@22@DRV_UCM_Other"),
+		Hold::INVALID_ROW) ;
+	expectHold( mutateModelZipFixture( context, latest, L"/USB/DRV_UCM", L"/USB/drv_UCM"),
+			   Hold::INVALID_PATH) ;
+	expectHold( mutateModelZipFixture( context, latest, L"/USB/DRV_UCM", L"/../DRV_UCM"),
+			   Hold::INVALID_PATH) ;
+	expectHold( mutateModelZipFixture( context, latest, L"/USB/DRV_UCM", L"/%2e%2e/DRV_UCM"),
+			   Hold::INVALID_PATH) ;
+	expectHold(
+		mutateModelZipFixture( context, latest, L".zip\",\"China\"", L".zip?extra=1\",\"China\""),
+		Hold::INVALID_PATH) ;
+	expectHold( mutateModelZipFixture( context, latest, L"SUCCESS", L"FAIL"), Hold::INVALID_RESPONSE,
+			   Status::REJECTED) ;
+	expectHold( mutateModelZipFixture( context, latest, L"\"Files\":[", L"\"Other\":["),
+			   Hold::INVALID_RESPONSE, Status::REJECTED) ;
+	expectHold( mutateModelZipFixture( context, latest, L"\"Title\":",
+									 LR"("T\u0069tle":"duplicate","Title":)"),
+			   Hold::INVALID_RESPONSE, Status::REJECTED) ;
+	expectHold( L"[not-json]", Hold::INVALID_RESPONSE, Status::REJECTED) ;
+
+	auto pinned					   = WIN_11 ;	// 公表されたhashの表記を含めて固定する追加条件
+	pinned.expectedPublishedSha256 = SHA256 ;
+	DRIVERCRATE_EXPECT( context, run( latest, pinned) == Status::COMPLETED && result.row == expected) ;
+	pinned.expectedPublishedSha256 = LOWER_HASH ;
+	DRIVERCRATE_EXPECT( context, run( latest, pinned) == Status::COMPLETED &&
+									result.hold == Hold::ROW_CHANGED && !result.row) ;
+	pinned.expectedPublishedSha256 = L"wrong-length" ;
+	DRIVERCRATE_EXPECT( context, run( latest, pinned) == Status::REJECTED &&
+									result.hold == Hold::INVALID_SELECTOR && !result.row) ;
+
+	const std::array<std::pair<std::wstring_view, std::wstring_view>, 4U> changed{
+		{{SHA256, LOWER_HASH},
+		 {L"0 KB", L"12.34 MB"},
+		 {L"/board/USB/", L"/different/USB/"},
+		 {L"2028/02/29", L"2028/03/01"}}} ;	// 許容文法の範囲内で元値が変わった再照合
+	// 正常文法でも元証拠が異なれば全て保留し、保持している行を返しません
+	for( const auto &[from, to] : changed) {
+		DRIVERCRATE_EXPECT( context, run( mutateModelZipFixture( context, latest, from, to), WIN_11,
+										&expected) == Status::COMPLETED) ;
+		DRIVERCRATE_EXPECT( context, result.hold == Hold::ROW_CHANGED && !result.row) ;
+	}
+
+	const auto withoutSize = mutateModelZipFixture( context, latest, LR"("FileSize":"0 KB",)",
+												   L"") ;	// 実長に関与しない表示欄の欠落
+	DRIVERCRATE_EXPECT( context, run( withoutSize, WIN_11) == Status::COMPLETED && result.row &&
+									!result.row->displaySize) ;
+	const auto nullSize = mutateModelZipFixture( context, latest, LR"("FileSize":"0 KB")",
+												LR"("FileSize":null)") ;	// 表示値が取得できない応答
+	DRIVERCRATE_EXPECT( context, run( nullSize, WIN_11) == Status::COMPLETED && result.row &&
+									!result.row->displaySize) ;
+	DRIVERCRATE_EXPECT( context,
+					   run( makeModelZipList( oldRow), WIN_11) == Status::COMPLETED && result.row) ;
+	// 同じ結果を次の再確認元として借りても、照合前に消去しません
+	if( result.row) {
+		DRIVERCRATE_EXPECT( context, run( combined, WIN_11, &*result.row) == Status::COMPLETED) ;
+		DRIVERCRATE_EXPECT( context, result.hold == Hold::ROW_CHANGED && !result.row) ;
+	}
+
+	std::wstring manyRows = newRow ;	// 最初に正常行がある上限超過の分類
+	// 1,024件を超える実配列を準備し、Countの推測と切捨てを許しません
+	for( std::size_t index = 0U; index < 1024U; ++index) {
+		manyRows += L",null" ;
+	}
+
+	expectHold( makeModelZipList( manyRows), Hold::NOT_EVALUATED, Status::LIMIT_EXCEEDED) ;
+	expectHold( std::wstring( 2U * 1024U * 1024U + 1U, L' '), Hold::NOT_EVALUATED,
+			   Status::LIMIT_EXCEEDED) ;
+	testParserCheckpoints(
+		context,
+		[&]( OfficialCollectorHttpControl &control) {
+			return parseAsusModelDriverZipListControlled( latest, WIN_11, control, result,
+														 &expected) ;
+		},
+		[&] { return result.hold == Hold::NOT_EVALUATED && !result.row ; }) ;
+}
+
 } // namespace
 
 //------------------------------------------------------------------------------
@@ -937,6 +1240,7 @@ void testControlledAsus( TestContext &context)
 //------------------------------------------------------------------------------
 void runAsusCatalogParserTests( TestContext &context)
 {
+	testAsusModelDriverZipSelection( context) ;
 	testControlledAsus( context) ;
 	testCollectorIdentity( context) ;
 	testCollectorCrosscut( context) ;

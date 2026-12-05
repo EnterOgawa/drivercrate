@@ -2,7 +2,7 @@
 /**
  * @file app.rc
  * @brief DriverCrate Windows resource定義
- * @version 01.48.00
+ * @version 01.54.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -131,6 +131,13 @@
  * Ver.01.46.00 Shunji Ogawa  2026/11/23  ストレージの利用規約案内と同意文を追加
  * Ver.01.47.00 Shunji Ogawa  2026/11/27  配布物取得時のタイムアウト・リンク切れ・制限の案内を追加
  * Ver.01.48.00 Shunji Ogawa  2026/11/27  未解決の付随INFについて候補詳細の案内を追加
+ * Ver.01.49.00 Shunji Ogawa  2026/11/29  Windows同梱版からの切替と順位の案内を追加
+ * Ver.01.50.00 Shunji Ogawa  2026/11/29  ASUS公式ZIPの選択と内容検査の案内を追加
+ * Ver.01.51.00 Shunji Ogawa  2026/11/29  機種別ZIPの確認候補とWindows順位結果を追加
+ * Ver.01.52.00 Shunji Ogawa  2026/12/02  配置付きSFXの適合性と導入保留を案内
+ * Ver.01.52.01 Shunji Ogawa  2026/12/03  導入結果に付記する再起動案内を追加
+ * Ver.01.53.00 Shunji Ogawa  2026/12/03  音声子の候補詳細に保留理由と共有設定を表示
+ * Ver.01.54.00 Shunji Ogawa  2026/12/03  格納済み更新の候補版と件数の表示を追加
  * </pre>
  *
  * @note Application icon、executable version、manifest、および日本語UI文字列を定義します
@@ -489,6 +496,21 @@ BEGIN
 	IDS_RESULT_SUCCESS            "選択したドライバー更新をインストールしました。"
 	IDS_RESULT_SUCCESS_REBOOT     "選択したドライバー更新をインストールしました。完了にはWindowsの再起動が必要です。"
 	IDS_RESULT_FAILURE            "一部または全てのドライバー更新をインストールできませんでした。結果欄を確認してください。"
+	IDS_RESULT_REBOOT_REQUIRED    "Windowsの再起動が必要です。"
+	IDS_DETAIL_AUDIO_CONTENT "配布物の音声コンポーネントを確認できませんでした。"
+	IDS_DETAIL_AUDIO_CHILD "対象の音声コンポーネントまたは現在の登録を確認できませんでした。"
+	IDS_DETAIL_AUDIO_PARENT "音声コンポーネントの親機器が動作中か確認できませんでした。"
+	IDS_DETAIL_AUDIO_REGISTERED "現在使用中の署名付き音声ドライバーを確認できませんでした。"
+	IDS_DETAIL_AUDIO_SELECTION "Windowsでの適合とドライバーの優先順位を確認できませんでした。"
+	IDS_DETAIL_AUDIO_OWNERSHIP "現在の音声サービスと共有設定を確認できませんでした。"
+	IDS_DETAIL_AUDIO_RECHECK "候補や機器の状態を再確認できませんでした。更新を検索し直してください。"
+	IDS_DETAIL_AUDIO_OBSERVED "この機器への適合を確認しました。インストールは保留中です。"
+	IDS_DETAIL_AUDIO_DEPENDENCIES "現在の音声サービスの依存設定を更新後も保持できるか未確認です。"
+	IDS_DETAIL_AUDIO_RECOVERY "現在の音声サービスの障害回復設定を更新後も保持できるか未確認です。"
+	IDS_DETAIL_AUDIO_NOT_NEWER "現在使用中の版より新しい更新はありません。"
+	IDS_DETAIL_AUDIO_PENDING_DEPENDENCIES "導入保留（依存設定の保持は未確認）"
+	IDS_DETAIL_AUDIO_PENDING_RECOVERY "導入保留（障害回復設定の保持は未確認）"
+	IDS_DETAIL_AUDIO_PENDING_BOTH "導入保留（依存・障害回復の保持は未確認）"
 	IDS_CLOSE_TITLE               "DriverCrate を終了"
 	IDS_CLOSE_BUSY                "処理が実行中です。終了する場合も復元ポイントとドライバー更新の処理が安全に完了するまで待機します。終了しますか？"
 	IDS_STATUS_STOPPING           "実行中の復元ポイントとドライバー更新の処理が安全に完了するまで待機しています…"
@@ -540,6 +562,9 @@ BEGIN
 	IDS_REFERENCE_NEWER "新しいバージョンの確認候補（取得前）"
 	IDS_REFERENCE_SAME "同じバージョンの取得前情報"
 	IDS_REFERENCE_OLDER "古いバージョンの取得前情報"
+	IDS_REFERENCE_INBOX_RANK_REVIEW "Windows同梱版からの切替候補（順位未確認）"
+	IDS_REFERENCE_INBOX_RANK_VERSION_FORMAT "%1（取得前・順位未確認）"
+	IDS_REFERENCE_INBOX_REPLACEMENT "Windows同梱版から更新（順位確認済み）"
 	IDS_REFERENCE_UNKNOWN "バージョン比較が未確認の取得前情報"
 	IDS_REFERENCE_VERSION_FORMAT "%1（取得前）"
 	IDS_SELECT_ALL_RECOMMENDED    "推奨を全選択(&A)"
@@ -785,6 +810,7 @@ BEGIN
 	IDS_DETAIL_TIP_PENDING_NEWER "現在より新しいと申告されたバージョンです。取得・内容検査・適合確認はまだ完了していません。"
 	IDS_DETAIL_TIP_PENDING_SAME "現在と同じ申告バージョンです。検査済みの再インストール候補ではありません。"
 	IDS_DETAIL_TIP_PENDING_OLDER "現在より古い申告バージョンです。取得・内容検査・適合確認はまだ完了していません。"
+	IDS_DETAIL_TIP_INBOX_RANK_REVIEW "バージョン番号は現在より小さい候補です。選択すると配布物を取得し、Windowsの順位で切り替えられるか確認します。"
 	IDS_DETAIL_TIP_UNKNOWN "現在または候補のバージョンが不明で、新旧比較は未確認です。"
 	IDS_DETAIL_TIP_NEWER "新しいバージョンの更新候補です。選択後、インストール時の確認が必要です。"
 	IDS_DETAIL_TIP_SAME "同じバージョンの再インストール候補です。再インストールには明示選択が必要です。"
@@ -797,6 +823,22 @@ BEGIN
 	IDS_DETAIL_INSPECTION_PENDING "取得済み・内容は未確認"
 	IDS_DETAIL_INSPECTION_VERIFIED "取得・内容検査済み"
 	IDS_DETAIL_INSPECTION_FAILED "内容を確認できませんでした"
+	IDS_ASUS_ZIP_INSPECTION_BUTTON "ZIPを選んで検査(&S)"
+	IDS_ASUS_ZIP_INSPECTION_AVAILABLE "ZIPの内容を検査できます"
+	IDS_ASUS_ZIP_INSPECTION_TIP "この候補と同じ機種・Windows・バージョンのZIPをASUS公式サイトから取得し、［ZIPを選んで検査］から指定してください。結果はこの候補の詳細で確認できます。"
+	IDS_ASUS_ZIP_SELECTION_NOTICE "ASUS公式サイトでこの候補と同じ機種・Windows・バージョンの配布条件を確認し、ご自身でダウンロードしたZIPを選んでください。選んだZIPを署名付き索引の情報と照合し、端末内で内容を検査します。選択は検査にだけ使われます。"
+	IDS_ASUS_ZIP_DIALOG_TITLE "検査するASUS公式ドライバーZIPを選択"
+	IDS_ASUS_ZIP_FILTER_NAME "ZIPファイル (*.zip)"
+	IDS_ASUS_ZIP_INSPECTION_PROGRESS "ZIP内容検査の確定件数: %1"
+	IDS_ASUS_ZIP_PENDING_VERSION "%1（ZIP検査前）"
+	IDS_DRIVER_STORE_UPDATE_VERSION "%1（格納済み）"
+	IDS_STATUS_DRIVER_STORE_UPDATE_COUNT "格納済みの更新 %1 件。"
+	IDS_ASUS_ZIP_RANK_APPLICABLE "ZIPの内容と、このデバイスへの適合性を確認しました。"
+	IDS_ASUS_ZIP_RANK_MISMATCH "ZIPの内容を確認しました。このデバイスに適合するドライバーは見つかりませんでした。"
+	IDS_ASUS_ZIP_RANK_REGRESSION "ZIPの内容を確認しました。Windowsでは現在のドライバーが優先されます。"
+	IDS_ASUS_ZIP_RANK_UNDETERMINED "ZIPの内容を確認しました。Windowsでの適合性は確認できませんでした。"
+	IDS_DETAIL_COPY_INF_RANK_APPLICABLE "配布物の内容と適合性を確認しました。インストールは、導入時の変更内容を確認できるまで保留です。"
+	IDS_DETAIL_COPY_INF_RANK_UNCONFIRMED "配布物の内容を確認しました。Windowsの互換順位で適合を確認できなかったため、インストールは保留です。"
 	IDS_DETAIL_TIP_FILTERED "推奨表示の対象外です。表示フィルター解除後に手動で指定できます。"
 	IDS_DETAIL_TIP_NAME "ドライバー候補です。行の選択だけでは取得・インストールは始まりません。"
 	IDS_DETAIL_TIP_VERSION "この候補のバージョンです。インストール可能かどうかは別途確認が必要です。"

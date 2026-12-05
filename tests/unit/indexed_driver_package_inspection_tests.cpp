@@ -2,7 +2,7 @@
 /**
  * @file indexed_driver_package_inspection_tests.cpp
  * @brief 索引hint結合と通常検査の拒否境界を検証する
- * @version 01.02.03
+ * @version 01.02.04
  * @date 2026/10/05
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -26,6 +26,7 @@
  * Ver.01.02.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.02.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.02.03 Shunji Ogawa  2026/11/22  公式範囲の元CAT表記・ハッシュ・曖昧名の拒否を確認
+ * Ver.01.02.04 Shunji Ogawa  2026/11/29  ASUS機種別ZIPの原SHA-256・相対位置・取消しを検証
  * </pre>
  *
  * @note 小さい架空fileだけを保護workspaceへ置き、実device・導入APIを呼ばない
@@ -38,6 +39,7 @@
 #include "platform/indexed_driver_package_inspection.h"
 #include "platform/official_download_workspace.h"
 #include "platform/signed_index_acquisition_descriptor_internal.h"
+#include "platform/signed_index_asus_model_zip_record.h"
 #include "platform/signed_index_codec_internal.h"
 
 #include <Windows.h>
@@ -247,6 +249,104 @@ void testEarlyTermination( TestContext &context)
 
 //------------------------------------------------------------------------------
 /**
+ * @brief ASUS機種別ZIPを元取得証拠に固定し、拒否・取消しでは保護結果を残さないことを検証する
+ * @param[in,out] context Assertionの所有者
+ * @param[in] input 同期中に借用する保護領域の架空3 byteです
+ * @note 架空行で検査の入力境界だけを確認し、索引認証・署名合格は表しません
+ */
+//------------------------------------------------------------------------------
+void testAsusModelZipInspection( TestContext &context, const DriverArchiveInput &input)
+{
+	const auto manifestSha256 =
+		// 呼出し側が認証済みとする架空manifestのidentityです
+		hintFixture().indexSha256 ;
+	AsusModelZipIndexRecord row ;	// 取得物と結ぶ元行を模した所有値です
+	row.originalBytes = "fixture row" ;
+	row.recordId.assign( 64U, '2') ;
+	row.acquisition.archiveBytes			   = input.byteCount ;
+	row.acquisition.release.sha256			   = input.sha256 ;
+	row.acquisition.release.publishedSha256	   = input.sha256 ;
+	row.acquisition.nestedArchiveIdentity	   = L"bundle/inner.zip" ;
+	row.acquisition.infIdentity				   = L"driver/Sample.inf" ;
+	row.acquisition.catalogIdentity			   = L"driver/Sample.cat" ;
+	row.acquisition.infSha256				   = FIXTURE_HASH ;
+	row.acquisition.catalogSha256			   = FIXTURE_HASH ;
+	row.acquisition.provider				   = L"Fixture Provider" ;
+	row.acquisition.verifiedPublisher		   = L"Fixture Publisher" ;
+	row.acquisition.modelsPlatform.buildNumber = 26100U ;
+	row.acquisition.models = {{L"Models.NTamd64", {L"ROOT\\DRIVERCRATE_FIXTURE"}, {}}} ;
+	unsigned int cancellationCalls{} ;	// 同期検査の取消し照会回数です
+	// 各試行で以前の所有結果を模した値を置き、失敗時はこの値を引き継がないことを確かめます
+	const auto	 inspect = [&context, &manifestSha256, &cancellationCalls](
+							   const AsusModelZipIndexRecord &expected,
+							   const DriverArchiveInput &observed, const bool cancel) {
+		CommonInfInspection content ;	// 以前の呼出しから残った位置と領域の目印です
+		content.scanSessionId	= SESSION ;
+		content.infRelativePath = L"previous.inf" ;
+		content.workspace		= std::make_shared<OfficialDownloadWorkspace>() ;
+		cancellationCalls		= 0U ;
+		// 検査中だけ元の回数を借り、設定された場合は事前に取り消します
+		const auto cancellation = [&cancellationCalls, cancel] {
+			++cancellationCalls ;
+			return cancel ;
+		} ;
+		const auto error = inspectIndexedAsusModelZip( SESSION, manifestSha256, expected, observed,
+													  content, cancellation) ;	// 元のHRESULTです
+		DRIVERCRATE_EXPECT(
+			context, content.scanSessionId == 0U && content.infRelativePath.empty() &&
+						 content.nestedArchivePath.empty() && !content.workspace &&
+						 content.closure.entries.empty() && content.closure.packages.empty() &&
+						 content.requiredInfPackages.empty()) ;
+		return error ;
+	} ;
+
+	const auto cancelled =
+		// ZIPを開く前の取消しです
+		static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_CANCELLED)) ;
+	const auto mismatch = static_cast<NativeError>(
+		// 元行と入力の不一致です
+		HRESULT_FROM_WIN32( ERROR_REVISION_MISMATCH)) ;
+	const auto digestError =
+		// 保護fileの実バイトの不一致です
+		static_cast<NativeError>( TRUST_E_BAD_DIGEST) ;
+	// 元行の正規区切りをWindows相対位置へ変換できる場合は、ZIPを開く前の取消しへ進みます
+	DRIVERCRATE_EXPECT( context, inspect( row, input, true) == cancelled && cancellationCalls == 1U) ;
+	row.acquisition.nestedArchiveIdentity = L"../inner.zip" ;
+	DRIVERCRATE_EXPECT( context, inspect( row, input, true) != 0 && cancellationCalls == 0U) ;
+	row.acquisition.nestedArchiveIdentity = L"bundle/inner.zip" ;
+	row.acquisition.infIdentity			  = L"driver/../Sample.inf" ;
+	DRIVERCRATE_EXPECT( context, inspect( row, input, true) != 0 && cancellationCalls == 0U) ;
+	row.acquisition.infIdentity = L"driver/Sample.inf" ;
+
+	auto changedInput		   = input ;	// 同じ保護fileを示し、取得側の申告だけを変更します
+	changedInput.scanSessionId = SESSION + 1U ;
+	DRIVERCRATE_EXPECT( context,
+					   inspect( row, changedInput, true) == static_cast<NativeError>( E_INVALIDARG) &&
+						   cancellationCalls == 0U) ;
+	changedInput				= input ;
+	changedInput.inspectionPath = L"relative.zip" ;
+	DRIVERCRATE_EXPECT( context,
+					   inspect( row, changedInput, true) == static_cast<NativeError>( E_INVALIDARG) &&
+						   cancellationCalls == 0U) ;
+	changedInput = input ;
+	changedInput.sha256.assign( 64U, L'0') ;
+	DRIVERCRATE_EXPECT( context,
+					   inspect( row, changedInput, true) == mismatch && cancellationCalls == 0U) ;
+	row.acquisition.release.sha256			= changedInput.sha256 ;
+	row.acquisition.release.publishedSha256 = changedInput.sha256 ;
+	DRIVERCRATE_EXPECT( context, inspect( row, changedInput, false) == digestError) ;
+	row.acquisition.release.sha256			= input.sha256 ;
+	row.acquisition.release.publishedSha256 = input.sha256 ;
+	changedInput							= input ;
+	--changedInput.byteCount ;
+	DRIVERCRATE_EXPECT( context,
+					   inspect( row, changedInput, true) == mismatch && cancellationCalls == 0U) ;
+	row.acquisition.archiveBytes = changedInput.byteCount ;
+	DRIVERCRATE_EXPECT( context, inspect( row, changedInput, false) == digestError) ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 架空3 byteを実照合し、不正ZIPと偽装hash・sizeを別段階で拒否する
  * @param[in,out] context Assertionの所有者
  */
@@ -281,6 +381,7 @@ void testActualFixtureBytes( TestContext &context)
 	auto hint			 = hintFixture() ;	// 架空byteに一致する期待値
 	auto input			 = inputFixture() ;	// 保護fileだけへpathを差し替える
 	input.inspectionPath = workspace.path( L"archive.zip") ;
+	testAsusModelZipInspection( context, input) ;
 	IndexedDriverPackageInspection result ;	// 失敗結果も毎回初期化される
 	DRIVERCRATE_EXPECT( context,
 					   inspectIndexedDriverPackage( SESSION, hint, input,

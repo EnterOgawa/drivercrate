@@ -2,7 +2,7 @@
 /**
  * @file local_diagnostic_log.cpp
  * @brief 匿名診断を非reparseのEXE隣へ有界保存します
- * @version 01.04.11
+ * @version 01.08.00
  * @date 2026/11/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -35,6 +35,10 @@
  * Ver.01.04.09 Shunji Ogawa  2026/11/13  元適用性errorへ固定失敗leafとcode由来だけを接続
  * Ver.01.04.10 Shunji Ogawa  2026/11/14  対応済み同wire版の原ログへ追記し実行版を数値記録
  * Ver.01.04.11 Shunji Ogawa  2026/11/21  ログヘッダーの対応上限を現在の製品バージョンとして明記
+ * Ver.01.05.00 Shunji Ogawa  2026/11/29  機種別索引の診断イベント名を固定
+ * Ver.01.06.00 Shunji Ogawa  2026/11/29  機種別索引の対象範囲と期限到達の件数名を追加
+ * Ver.01.07.00 Shunji Ogawa  2026/11/29  二段規約索引の匿名取得のイベント名を固定
+ * Ver.01.08.00 Shunji Ogawa  2026/11/29  公式Catalog別配布の匿名イベント名を固定
  * </pre>
  * @note I/Oは専用workerだけです。未知file・linkを置換せず保存不能は診断だけを停止します
  * @see docs/adr/0427-local-anonymous-scan-diagnostics.md
@@ -94,7 +98,10 @@ constexpr std::array  EVENT_NAMES{					// 記録地点の閉じた文字列で�
 								  "restore_final",
 								  "install_feedback",
 								  "preparation_begin_rejected",
-								  "restore_continuation"} ;
+								  "restore_continuation",
+								  "index_asus_model_zip",
+								  "index_linked_terms",
+								  "index_catalog_overflow"} ;
 constexpr std::array  FIELD_NAMES{	// 任意本文を受けない閉じた列名です
 								  "elevationKnown",
 								  "elevated",
@@ -219,11 +226,12 @@ constexpr std::array  FIELD_NAMES{	// 任意本文を受けない閉じた列名
 								  "nativeErrorKnown",
 								  "appVersionMajor",
 								  "appVersionMinor",
-								  "appVersionPatch"} ;
-static_assert( FIELD_NAMES.size() ==
-			  static_cast<std::size_t>( DiagnosticField::APP_VERSION_PATCH) + 1U) ;
+								  "appVersionPatch",
+								  "scoped",
+								  "expired"} ;
+static_assert( FIELD_NAMES.size() == static_cast<std::size_t>( DiagnosticField::EXPIRED) + 1U) ;
 static_assert( EVENT_NAMES.size() ==
-			  static_cast<std::size_t>( DiagnosticEvent::RESTORE_CONTINUATION) + 1U) ;
+			  static_cast<std::size_t>( DiagnosticEvent::INDEX_CATALOG_OVERFLOW) + 1U) ;
 
 /** @brief 無効値を除く単一Windows handleを閉じます */
 struct HandleCloser {

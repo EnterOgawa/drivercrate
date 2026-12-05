@@ -2,7 +2,7 @@
 /**
  * @file signed_index_refresh.h
  * @brief 固定署名索引のrefreshと非機密な保存観測を定義します
- * @version 01.02.00
+ * @version 01.06.00
  * @date 2026/10/16
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -24,15 +24,22 @@
  * Ver.01.01.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.01.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.02.00 Shunji Ogawa  2026/11/28  固定入口と署名スキーマを照合する内部依存を追加
+ * Ver.01.03.00 Shunji Ogawa  2026/11/29  親v2と機種別索引を結ぶ端末取得境界を追加
+ * Ver.01.04.00 Shunji Ogawa  2026/11/29  親v2に結合する二段リンク規約索引の端末取得を追加
+ * Ver.01.05.00 Shunji Ogawa  2026/11/29  Catalog追加配布索引の端末取得と専用通信の観測を追加
+ * Ver.01.06.00 Shunji Ogawa  2026/12/02  配置付きSFX専用索引の親付き取得を追加
  * </pre>
  * @note URL・snapshot・候補・grantを通常summaryへ保持しません
  */
 //------------------------------------------------------------------------------
 #pragma once
 #include "platform/official_http_client.h"
-#include "platform/signed_index_store.h"
+#include "platform/signed_index_asus_model_zip.h"
 #include "platform/signed_index_manifest_internal.h"
+#include "platform/signed_index_records.h"
+#include "platform/signed_index_store.h"
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <span>
@@ -41,7 +48,7 @@
 namespace drivercrate {
 /** @brief 通信成功、明示cache、停止と拒否を区別します */
 enum class IndexRefreshStatus {
-	/// 全検査と保存snapshot確認が成功しました
+	/// 全検査が成功しました。通常索引では保存snapshotも確認済みです
 	REFRESHED,
 	/// 更新失敗を保持した現在有効なcache観測です
 	AUTHENTICATED_CACHE,
@@ -121,6 +128,109 @@ struct IndexRefreshSummary {
 [[nodiscard]] IndexRefreshSummary refreshFixedSignedIndex(
 	const HttpCancellationCallback &cancellation = {}) noexcept ;
 
+/** @brief 機種別だけの取得結果です。通常索引の有効性とは独立です */
+struct AsusModelZipRefreshResult {
+	/// 専用取得の終端です。通常のrefresh結果を上書きしません
+	IndexRefreshStatus							  status{IndexRefreshStatus::INTERNAL_FAILURE} ;
+	/// 原HTTP又はcodecの診断です
+	NativeError									  error{} ;
+	/// 専用入口で最後に確認したHTTP statusです。送信前の拒否は0です
+	std::uint32_t								  httpStatus{} ;
+	/// 専用入口とGZipの実送信数です
+	std::uint32_t								  sends{} ;
+	/// 認証済みの同じ親と同じ現在ポインターへ結ぶ専用本文です
+	std::optional<AuthenticatedAsusModelZipIndex> index ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 通常索引の認証済み親v2に結ぶ固定の機種別索引を取得します
+ * @param[in] parent 同じ端末操作の通常v2原GZip認証です
+ * @param[in] cached 同一マニフェストの場合だけ再利用を許す直前の認証済み本文です
+ * @param[in] deadline 同じ操作の共有単調期限です
+ * @param[in] cancellation 同じworkerの停止確認です
+ * @return 専用取得の原診断と認証済み本文です
+ * @note 同期の匿名取得専用です。通常索引のstore・世代下限・候補を変更しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] AsusModelZipRefreshResult refreshFixedAsusModelZipIndex(
+	const AuthenticatedIndexAssetBytes &parent, const AuthenticatedAsusModelZipIndex *cached,
+	std::chrono::steady_clock::time_point deadline,
+	const HttpCancellationCallback		 &cancellation = {}) noexcept ;
+
+/** @brief 親v2に結合する一用途の取得結果です。通常索引の有効性とは独立です */
+struct ParentBoundIndexRefreshResult {
+	/// 専用取得の終端です。通常のrefresh結果を上書きしません
+	IndexRefreshStatus							 status{IndexRefreshStatus::INTERNAL_FAILURE} ;
+	/// 原HTTP又はcodecの診断です
+	NativeError									 error{} ;
+	/// 最後に試行した専用取得のHTTP statusです。応答前の失敗は0です
+	std::uint32_t								 httpStatus{} ;
+	/// 専用入口とGZipの実送信数です
+	std::uint32_t								 sends{} ;
+	/// 同じ親に結合した専用本文の原取得元、原行、展開ハッシュと排他的期限です
+	std::optional<IndexConsumerSupplementResult> index ;
+	/// 専用ポインターとGZipから実受信した原バイト数です。拒否probeも含みます
+	std::uint64_t								 receivedBytes{} ;
+	/// 専用署名を拒否した元の検査区分です
+	std::optional<SignedIndexManifestStatus>	 manifestStatus ;
+	/// 専用GZipの原バイト検査の拒否区分です
+	std::optional<IndexAssetSupplementStatus>	 assetStatus ;
+	/// 原行と参照の検査を拒否した区分です
+	std::optional<IndexRecordsStatus>			 recordsStatus ;
+} ;
+
+/** @brief 二段リンク規約索引の専用取得結果です */
+using LinkedTermsRefreshResult = ParentBoundIndexRefreshResult ;
+
+/** @brief Catalog追加配布索引の専用取得結果です */
+using CatalogOverflowRefreshResult = ParentBoundIndexRefreshResult ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 通常索引の認証済み親v2に結ぶ固定の二段リンク規約索引を取得します
+ * @param[in] parent 同じ端末操作の通常v2原GZipと通常本文を認証した不変値です
+ * @param[in] deadline 同じ操作の共有単調期限です
+ * @param[in] cancellation 同じworkerの停止確認です。空は取消しなしです
+ * @return 専用取得の原診断と、同じ親に結合した元取得元・原行・展開ハッシュ・排他的期限です
+ * @pre 親の公式Catalog欄にWindows最低buildの根拠がある場合は呼出しworkerをMTAにします
+ * @note 同期の匿名取得です。保護storeへの入出力を行わず、個別行の期限は照合と取得で別途確認します
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] LinkedTermsRefreshResult refreshFixedLinkedTermsIndex(
+	const IndexRecordsSchemaReceipt &parent, std::chrono::steady_clock::time_point deadline,
+	const HttpCancellationCallback &cancellation = {}) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 認証済み親v2に結ぶ固定のCatalog追加配布索引を取得します
+ * @param[in] parent 同じ端末操作の通常v2原GZipと通常本文を認証した不変値です
+ * @param[in] deadline 同じ操作の共有単調期限です
+ * @param[in] cancellation 同じworkerの停止確認です。空は取消しなしです
+ * @return 専用取得の元診断と、同じ親に結合した元取得元・原行・展開ハッシュ・排他的期限です
+ * @pre 公式CatalogのWindows最低buildを照合する呼出しworkerをMTAにします
+ * @note 同期の匿名取得です。保存や他の補足の更新を行わず、個別行の期限は利用時に確認します
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] CatalogOverflowRefreshResult refreshFixedCatalogOverflowIndex(
+	const IndexRecordsSchemaReceipt &parent, std::chrono::steady_clock::time_point deadline,
+	const HttpCancellationCallback &cancellation = {}) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 認証済み親v2に結ぶ配置付きSFX専用索引を固定先から匿名取得する
+ * @param[in] parent 同じ端末操作で署名と元本文を認証した不変値
+ * @param[in] deadline 同じ操作の共有単調期限
+ * @param[in] cancellation 同じworkerの停止確認。空は取消しなし
+ * @return 専用取得の元診断と同じ親で認証した専用本文
+ * @pre 親が公式Catalog欄を持つ場合はWindows照合を行うworkerをMTAにする
+ * @note 端末の保護storeを更新しない。行の利用時は元行期限を個別に確認する
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] ParentBoundIndexRefreshResult refreshFixedCopyInfIndex(
+	const IndexRecordsSchemaReceipt &parent, std::chrono::steady_clock::time_point deadline,
+	const HttpCancellationCallback &cancellation = {}) noexcept ;
+
 namespace signed_index_refresh_detail {
 /** @brief 内部非通信fixtureの全依存です。製品設定へ投影しません */
 struct Services {
@@ -163,6 +273,66 @@ struct Access {
 	 */
 	[[nodiscard]] static IndexRefreshSummary execute(
 		OfficialHttpClient &client, const Services &services,
+		const HttpCancellationCallback &cancellation) noexcept ;
+	/**
+	 * @brief 同じ認証型とHTTPで機種別のポインターとGZipを取得します
+	 * @param[in,out] client 非cacheの固定clientです
+	 * @param[in] services 製品時計又は完全模擬の時計・公開鍵です
+	 * @param[in] parent 機種別の原署名と照合する親v2です
+	 * @param[in] cached 原マニフェスト一致の場合にだけ再利用する認証済み本文です
+	 * @param[in] deadline 親操作が指定した単調時刻の期限です
+	 * @param[in] cancellation 同じ親操作の停止確認です
+	 * @return 専用HTTPの元診断と同じ親で認証した本文です
+	 */
+	[[nodiscard]] static AsusModelZipRefreshResult fetchAsusModelZip(
+		OfficialHttpClient &client, const Services &services,
+		const AuthenticatedIndexAssetBytes &parent, const AuthenticatedAsusModelZipIndex *cached,
+		std::chrono::steady_clock::time_point deadline,
+		const HttpCancellationCallback		 &cancellation) noexcept ;
+	/**
+	 * @brief 同じ認証型とHTTPで二段リンク規約索引のポインターとGZipを取得します
+	 * @param[in,out] client 非cacheの固定client又は非通信fixtureのclientです
+	 * @param[in] services 時計と署名検査に使う製品又はfixtureの依存です
+	 * @param[in] parent 専用署名と原GZipを結合する認証済み親v2の通常本文です
+	 * @param[in] deadline 親操作が指定した単調時刻の期限です
+	 * @param[in] cancellation 同じ親操作の停止確認です
+	 * @return 専用HTTPの元診断と同じ親で認証した本文です
+	 * @pre 親の公式Catalog欄にWindows最低buildの根拠がある場合は呼出しworkerをMTAにします
+	 * @note 保存用の依存を呼び出さず、同じ親に結合できた専用本文だけを渡します
+	 */
+	[[nodiscard]] static LinkedTermsRefreshResult fetchLinkedTerms(
+		OfficialHttpClient &client, const Services &services,
+		const IndexRecordsSchemaReceipt &parent, std::chrono::steady_clock::time_point deadline,
+		const HttpCancellationCallback &cancellation) noexcept ;
+	/**
+	 * @brief 同じ認証型とHTTPでCatalog追加配布索引のポインターとGZipを取得します
+	 * @param[in,out] client 非cacheの固定client又は非通信fixtureのclientです
+	 * @param[in] services 時計と署名検査に使う製品又はfixtureの依存です
+	 * @param[in] parent 専用署名と原GZipを結合する認証済み親v2の通常本文です
+	 * @param[in] deadline 親操作が指定した単調時刻の期限です
+	 * @param[in] cancellation 同じ親操作の停止確認です
+	 * @return 専用HTTPの元診断と同じ親で認証した本文です
+	 * @pre 公式CatalogのWindows最低buildを照合する呼出しworkerをMTAにします
+	 * @note 保存用の依存を呼び出さず、同じ親に結合できた専用本文だけを渡します
+	 */
+	[[nodiscard]] static CatalogOverflowRefreshResult fetchCatalogOverflow(
+		OfficialHttpClient &client, const Services &services,
+		const IndexRecordsSchemaReceipt &parent, std::chrono::steady_clock::time_point deadline,
+		const HttpCancellationCallback &cancellation) noexcept ;
+	/**
+	 * @brief 配置付きSFX専用索引の固定先と元署名に結合した圧縮を認証する
+	 * @param[in,out] client 非cacheの匿名取得client又は模擬client
+	 * @param[in] services UTC・単調時計・試験鍵用の内部依存
+	 * @param[in] parent 同じ受信で使う認証済み親v2の元本文
+	 * @param[in] deadline 同じ操作の共有単調期限
+	 * @param[in] cancellation 同じworkerの停止確認。空は取消しなし
+	 * @return 専用HTTPの元診断と認証した元本文
+	 * @pre 親が公式Catalog欄を持つ場合はWindows照合を行うworkerをMTAにする
+	 * @note 保護storeの入出力を行わず、他領域の取得状態も変更しない
+	 */
+	[[nodiscard]] static ParentBoundIndexRefreshResult fetchCopyInf(
+		OfficialHttpClient &client, const Services &services,
+		const IndexRecordsSchemaReceipt &parent, std::chrono::steady_clock::time_point deadline,
 		const HttpCancellationCallback &cancellation) noexcept ;
 } ;
 }

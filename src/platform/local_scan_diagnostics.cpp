@@ -2,7 +2,7 @@
 /**
  * @file local_scan_diagnostics.cpp
  * @brief 索引通信/照合/候補分類の匿名終端診断を組み立てます
- * @version 01.05.07
+ * @version 01.09.00
  * @date 2026/11/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -32,6 +32,10 @@
  * Ver.01.05.05 Shunji Ogawa  2026/11/12  外側tupleの取得予約と開始拒否の原理由を接続
  * Ver.01.05.06 Shunji Ogawa  2026/11/12  導入前保護失敗に結合した一回の明示復元なし続行を接続
  * Ver.01.05.07 Shunji Ogawa  2026/11/13  元適用性errorへ固定失敗leafとcode由来だけを接続
+ * Ver.01.06.00 Shunji Ogawa  2026/11/29  ASUS機種別索引の通信を通常索引と分けて記録
+ * Ver.01.07.00 Shunji Ogawa  2026/11/29  ASUS機種別索引の対象範囲と照合結果を匿名記録
+ * Ver.01.08.00 Shunji Ogawa  2026/11/29  二段規約の固定匿名取得を通常索引と分けて記録
+ * Ver.01.09.00 Shunji Ogawa  2026/11/29  公式Catalog別配布の受理と合算結果を数値で記録
  * </pre>
  * @note 文字列本文・端末identity・版文字列は記録しません。未判定を不適合へ換算しません
  * @see docs/adr/0427-local-anonymous-scan-diagnostics.md
@@ -765,6 +769,63 @@ void recordScanDiagnostics( const WorkerEvent &event, const std::int32_t applica
 	}
 
 	emit( scan) ;
+	// 機種別入口の通信と照合の件数を通常索引と分けます
+	if( summary.asusModelZip) {
+		const auto &source = *summary.asusModelZip ;						// 通信と照合の固定数値です
+		auto		asus   = make( DiagnosticEvent::INDEX_ASUS_MODEL_ZIP) ;	// 独立した匿名診断です
+		asus.provider	   = provider ;
+		asus.error		   = source.error ;
+		asus.add( DiagnosticField::KNOWN, source.refreshStatus.has_value())
+			.add( DiagnosticField::ELIGIBLE, source.eligible)
+			.add( DiagnosticField::HTTP_STATUS, source.httpStatus)
+			.add( DiagnosticField::SENDS, source.sends)
+			.add( DiagnosticField::TOTAL, source.authenticatedRecords)
+			.add( DiagnosticField::SCOPED, source.scopedRecords)
+			.add( DiagnosticField::EXPIRED, source.expiredRecords)
+			.add( DiagnosticField::MATCHED, source.matchedRecords)
+			.add( DiagnosticField::NON_UNIQUE, source.nonUniqueRecords)
+			.add( DiagnosticField::UNDETERMINED, source.unconfirmedRecords) ;
+		// 取得前の結果を成功したrefresh区分へ変換しません
+		if( source.refreshStatus) {
+			asus.status = static_cast<std::int32_t>( *source.refreshStatus) ;
+		}
+
+		emit( asus) ;
+	}
+
+	// 二段規約の取得失敗を通常本文の結果に混ぜず、数値だけを記録します
+	if( summary.linkedTerms) {
+		const auto &source = *summary.linkedTerms ;							// 専用取得の元観測です
+		auto		linked = make( DiagnosticEvent::INDEX_LINKED_TERMS) ;	// 独立した匿名診断です
+		linked.provider	   = provider ;
+		linked.status	   = static_cast<std::int32_t>( source.status) ;
+		linked.error	   = source.error ;
+		linked.add( DiagnosticField::HTTP_STATUS, source.httpStatus)
+			.add( DiagnosticField::SENDS, source.sends)
+			.add( DiagnosticField::TOTAL, source.authenticatedRecords) ;
+		emit( linked) ;
+	}
+
+	// Catalog別配布の取得と合算結果を既存候補の結果と独立して記録します
+	if( summary.catalogOverflow) {
+		const auto &source = *summary.catalogOverflow ;						// 匿名化した数値だけです
+		auto overflow = make( DiagnosticEvent::INDEX_CATALOG_OVERFLOW) ;	// 固定された匿名イベントです
+		overflow.provider = provider ;
+		overflow.status	  = static_cast<std::int32_t>( source.status) ;
+		overflow.error	  = source.error ;
+		overflow.add( DiagnosticField::HTTP_STATUS, source.httpStatus)
+			.add( DiagnosticField::SENDS, source.sends)
+			.add( DiagnosticField::RECEIVED_BYTES, source.receivedBytes)
+			.add( DiagnosticField::TOTAL, source.authenticatedRecords) ;
+		// 本文又は合算を調べた場合だけ元の区分を残します
+		if( source.recordsStatus) {
+			overflow.add( DiagnosticField::RECORDS_STATUS,
+						 static_cast<std::int32_t>( *source.recordsStatus)) ;
+		}
+
+		emit( overflow) ;
+	}
+
 	auto plan  = make( DiagnosticEvent::PREPARATION_PLAN) ;	// Object有無と実targetは独立です
 	plan.error = event.preparationError ;
 	plan.add( DiagnosticField::PLAN_PRESENT, event.preparationPlan.has_value())

@@ -2,7 +2,7 @@
 /**
  * @file official_file_verifier.cpp
  * @brief 公式配布file共通検証実装
- * @version 01.28.00
+ * @version 01.30.00
  * @date 2026/09/23
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -64,6 +64,8 @@
  * Ver.01.26.00 Shunji Ogawa  2026/11/23  選択済み登録配布のINF・CAT・SYSを保護付きで読取る
  * Ver.01.27.00 Shunji Ogawa  2026/11/27  現用登録の補助EXEを正確な元位置と全親の保護へ結合
  * Ver.01.28.00 Shunji Ogawa  2026/11/27  System32とSysWOW64の共有ドライバーファイルを保護付きで観測
+ * Ver.01.29.00 Shunji Ogawa  2026/11/30  展開から保持したfile実体を取消し付きでhashへ結合
+ * Ver.01.30.00 Shunji Ogawa  2026/12/03  旧音声子機器の署名対象となるDLLとEXEの保護を照合
  * </pre>
  *
  * @note Windows CNGとWinTrustを使用し、Provider固有値をpolicyとして受け取ります
@@ -1381,20 +1383,24 @@ struct FileHashHandles {
 /**
  * @brief 固定SHA algorithmを使ってfile全体をstream計算します
  * @tparam DigestBytes 元マニフェスト照合用SHA-1の20、SHA-256の32、またはSHA-512の64
- * @param[in] path 読取り専用file path
+ * @param[in] path 読取り専用file path。既存handleを借りる場合は空
  * @param[in] algorithmId 呼出元が固定したCNG algorithm
  * @param[out] output 成功時だけ公開する小文字hex
+ * @param[in] pinnedFile 元位置を先頭に固定した同期handle。通常pathではINVALID_HANDLE_VALUE
+ * @param[in] cancellation file読取り中に同期で確認する任意の取消し照会
  * @return 成功0、入力・file・CNG・allocation失敗時はHRESULT
  */
 //------------------------------------------------------------------------------
 template <std::size_t DigestBytes>
 [[nodiscard]] NativeError computeFileSha( const std::wstring_view path, const wchar_t *algorithmId,
-										 std::wstring &output)
+										 std::wstring &output,
+										 const HANDLE  pinnedFile = INVALID_HANDLE_VALUE,
+										 const std::function<bool()> &cancellation = {})
 {
 	static_assert( DigestBytes == 20U || DigestBytes == 32U || DigestBytes == 64U) ;
 	output.clear() ;
 	// 空または埋込みNULを異なるpathへ読み替えない
-	if( path.empty() || path.find( L'\0') != path.npos) {
+	if( pinnedFile == INVALID_HANDLE_VALUE && (path.empty() || path.find( L'\0') != path.npos)) {
 		return static_cast<NativeError>( E_INVALIDARG) ;
 	}
 
@@ -1428,22 +1434,31 @@ template <std::size_t DigestBytes>
 			return static_cast<NativeError>( HRESULT_FROM_NT( status)) ;
 		}
 
-		const std::wstring		 terminated( path) ;	// Win32向け終端付きpath
-		ReadOnlyVerificationFile file( CreateFileW( terminated.c_str(), GENERIC_READ, FILE_SHARE_READ,
-												  nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN,
-												  nullptr)) ;	// 書換え・削除共有なし
+		const std::wstring			   terminated( path) ;	// 通常path用の終端付き文字列
+		const ReadOnlyVerificationFile opened(
+			pinnedFile != INVALID_HANDLE_VALUE
+				? INVALID_HANDLE_VALUE
+				: CreateFileW( terminated.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+							  OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN,
+							  nullptr)) ;	// 通常pathの所有handle
+		const HANDLE file =
+			pinnedFile != INVALID_HANDLE_VALUE ? pinnedFile : opened.get() ;	// 同期読取り対象
 		// Fileを開けない場合は元Win32診断を返す
-		if( file.get() == INVALID_HANDLE_VALUE) {
+		if( file == INVALID_HANDLE_VALUE) {
 			return nativeErrorFromWin32( GetLastError()) ;
 		}
 
 		std::vector<UCHAR> buffer( 64U * 1024U) ;	// File長に依存しない有限read buffer
 		// EOFまたは最初のfile／hash失敗まで順序どおり全byteを処理する
 		while( true) {
+			// 取消しが成立したら部分hashを公開せず読取りを止める
+			if( cancellation && cancellation()) {
+				return nativeErrorFromWin32( ERROR_CANCELLED) ;
+			}
+
 			DWORD read{} ;	// 今回の確定read byte数
 			// 部分read失敗を成功digestへ変更しない
-			if( !ReadFile( file.get(), buffer.data(), static_cast<DWORD>( buffer.size()), &read,
-						 nullptr)) {
+			if( !ReadFile( file, buffer.data(), static_cast<DWORD>( buffer.size()), &read, nullptr)) {
 				return nativeErrorFromWin32( GetLastError()) ;
 			}
 
@@ -1495,6 +1510,35 @@ template <std::size_t DigestBytes>
 NativeError computeFileSha256( const std::wstring_view path, std::wstring &sha256)
 {
 	return computeFileSha<32U>( path, BCRYPT_SHA256_ALGORITHM, sha256) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 呼出し側が固定した通常fileの同じhandleから、先頭からEOFまでのSHA-256を計算する
+ * @param[in] file 同期読み取り可能なfile handle。所有権は呼出し側に残る
+ * @param[out] sha256 成功時の64桁小文字SHA-256。失敗時は空
+ * @param[in] cancellation 読取り中に同期で呼ぶ非blockingな取消し照会。空は省略し、例外を送出しない
+ * @return 成功0、取消し、fileまたはCNG処理失敗はHRESULT
+ * @pre 呼出し中は他からの書換え、削除、同じhandleへの並行操作を許可しないこと
+ * @post 読取り位置を先頭へ移して計算する。終了後の読取り位置は保持しない
+ */
+//------------------------------------------------------------------------------
+NativeError computeOpenedFileSha256( const HANDLE file, std::wstring &sha256,
+									const std::function<bool()> &cancellation)
+{
+	sha256.clear() ;
+	// 要求が借用handleに結び付いていなければpathへ切り替えない
+	if( file == nullptr || file == INVALID_HANDLE_VALUE) {
+		return static_cast<NativeError>( E_INVALIDARG) ;
+	}
+
+	constexpr LARGE_INTEGER START{} ;	// 同じfileの先頭offset
+	// CRC展開で進んだ位置から部分hashを作らない
+	if( !SetFilePointerEx( file, START, nullptr, FILE_BEGIN)) {
+		return nativeErrorFromWin32( GetLastError()) ;
+	}
+
+	return computeFileSha<32U>( {}, BCRYPT_SHA256_ALGORITHM, sha256, file, cancellation) ;
 }
 
 //------------------------------------------------------------------------------
@@ -2670,12 +2714,14 @@ NativeError readDriverStoreStorageDriverSnapshot( std::wstring_view			  path,
  * @param[in] path 呼出側でWindowsの公開INF又は同じFileRepository配布直下と確認した絶対位置
  * @param[in] store trueはStore側。falseは公開INFだけ
  * @param[out] snapshot 元ファイルと親の保護付き観測。失敗時は空
+ * @param[in] componentBinary trueは選択済み子機器のStoreのDLLまたはEXEに限定する
  * @return 通常の元ファイルの内容と保護を確認して0、位置、形式や読取りの失敗はHRESULT
  * @note 拡張子ごとの上限を適用する。元位置の登録対応と元CATの署名は呼出側で独立に確認する
  */
 //------------------------------------------------------------------------------
 NativeError readProtectedRegisteredPackageSnapshot( std::wstring_view path, bool store,
-												   ProtectedExecutableSnapshot &snapshot)
+												   ProtectedExecutableSnapshot &snapshot,
+												   bool							componentBinary)
 {
 	snapshot		 = {} ;
 	const auto slash = path.rfind( L'\\') ;	// 呼出側が限定した元パッケージ内の最後の区切り
@@ -2690,8 +2736,11 @@ NativeError readProtectedRegisteredPackageSnapshot( std::wstring_view path, bool
 	const bool inf	  = publisherNamesEqual( suffix, L".inf") ;				// 両位置で許される元INF
 	const bool cat	  = store && publisherNamesEqual( suffix, L".cat") ;	// 同じStoreにある元CAT
 	const bool sys	  = store && publisherNamesEqual( suffix, L".sys") ;	// 同じStoreにある元SYS
-	// 同じパッケージが宣言する元ファイルの三種類だけを扱う
-	if( !inf && !cat && !sys) {
+	// 旧子機器の同じパッケージが宣言する元媒体です
+	const bool userMode =
+		store && (publisherNamesEqual( suffix, L".dll") || publisherNamesEqual( suffix, L".exe")) ;
+	// 旧子機器の元コピーとINF・CAT・SYSの呼出しを区別し、公開側はINFに限定する
+	if( componentBinary ? !userMode : (!inf && !cat && !sys)) {
 		return systemVerificationError( ERROR_INVALID_NAME) ;
 	}
 

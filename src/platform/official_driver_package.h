@@ -2,7 +2,7 @@
 /**
  * @file official_driver_package.h
  * @brief 公式標準INF driver package検証定義
- * @version 01.72.00
+ * @version 01.80.00
  * @date 2026/09/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -116,6 +116,14 @@
  * Ver.01.70.00 Shunji Ogawa  2026/11/27  必須SoftwareComponentのType 1元宣言と元実行物を保持
  * Ver.01.71.00 Shunji Ogawa  2026/11/27  必須SoftwareComponentの共有コピー元と指定先を保持
  * Ver.01.72.00 Shunji Ogawa  2026/11/27  Type 1の独立版を確認済みの元選択と再照合
+ * Ver.01.73.00 Shunji Ogawa  2026/11/29  Catalog互換IDの実選択を署名済み元Modelsの一行へ照合
+ * Ver.01.74.00 Shunji Ogawa  2026/11/29  選択Netの元INF内KMDFと関連SYSを照合
+ * Ver.01.75.00 Shunji Ogawa  2026/11/29  仮想無線バスとPCI ASPMの同梱依存を別々に保持
+ * Ver.01.76.00 Shunji Ogawa  2026/12/03  音声子機器の選択INFと共有登録の照合契約を追加
+ * Ver.01.77.00 Shunji Ogawa  2026/12/03  旧登録の音声子機器の元作用を読み取る契約を追加
+ * Ver.01.78.00 Shunji Ogawa  2026/12/03  音声子の基本節をWindowsの現実節へ解決
+ * Ver.01.79.00 Shunji Ogawa  2026/12/03  音声子のWindows互換ノードを署名済み元Modelsへ照合
+ * Ver.01.80.00 Shunji Ogawa  2026/12/04  無媒体のStore関連付け収集結果の識別を追加
  * </pre>
  *
  * @note 保護workspaceへ展開済みの標準INF packageを、現在のWindows x64に対する構造、適用ID、参照fileおよびcatalog署名の境界で検証します
@@ -141,6 +149,7 @@
 #include <vector>
 
 namespace drivercrate {
+struct InfDependencyContext ;
 struct RequiredInfBindingDiagnostic ;
 
 class OfficialDownloadWorkspace ;
@@ -453,6 +462,8 @@ struct OfficialInfPackage {
 	bool									   unresolvedIncludeNeeds{} ;
 	/// 内容だけで受理した元program/archive参照が同INFの正式copy/serviceへ未結合の場合true。実行や不適合を意味しない
 	bool									   hasUnassessedProgramReferences{} ;
+	/// 無媒体でStore関連付けだけを宣言する収集専用構造です。署名や導入資格は表しません
+	bool									   filelessStoreAssociation{} ;
 	/// 実構造検査が設定した用途です。非実行内容を通常bindingへ渡せません
 	OfficialInfInspectionPurpose inspectionPurpose{OfficialInfInspectionPurpose::STANDARD_DRIVER} ;
 	/// 全潜在節を検査した正式Systemのfileなし必須null importだけがtrueです
@@ -717,6 +728,24 @@ struct SelectedStorageServiceFacts {
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 公式CatalogのWindows実選択を元INFの現在OS用Modelsの一行へ照合します
+ * @param[in] workspace 元配布物を持つ管理者保護領域です
+ * @param[in] package 同領域で内容検査した基本INFです
+ * @param[in] modelsSection 元署名レコードのModels節です
+ * @param[in] basicSection Windowsが返した未修飾DDInstallです
+ * @param[in] nodeIds Windowsが返した主IDと原順の全互換IDです。同期読取り中だけ借用します
+ * @return 元の一行と一意に一致すれば0、観測失敗や不一致はHRESULTです
+ * @pre 呼出し側で同じ保護領域の元バイトとCAT署名を確認します
+ * @note 読取りに限ります。順位や導入の許可は発行しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError verifyOfficialCatalogInfModelSelection(
+	const OfficialDownloadWorkspace &workspace, const OfficialInfPackage &package,
+	std::wstring_view modelsSection, std::wstring_view basicSection,
+	std::span<const std::wstring> nodeIds) ;
+
+//------------------------------------------------------------------------------
+/**
  * @brief 同保護元INFの私有node基本名から選択節の機能関係だけを解析します
  * @param[in] workspace 元byte検査済みINFを所有し、同期終了まで生存する保護領域です
  * @param[in] entries 全潜在importを含む元hash付きinventoryです。呼出し中だけ借用します
@@ -795,13 +824,14 @@ struct OfficialDisplayAuxiliaryService {
  * @param[in] hardwareId 同じpresent子から正式に観測した唯一のSWC Hardware ID
  * @param[in] basicSection 現用デバイスのDriverInfSection。記録によっては装飾込み
  * @param[in] installedSection 現用デバイスが保持する装飾込みの実節
+ * @param[out] canonicalBasic 指定時は元Modelsの基本節を返す。入力の文字列と共有しない。失敗時は空
  * @return 署名元候補の正式クラス、現在OSの主Modelsと現用実節が一致して0、その他はHRESULT
  * @note 互換IDだけで結び付けない。INFの元署名と現在属性の前後一致は呼出側で確認する
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] NativeError verifyRegisteredSoftwareComponentModel(
 	const std::wstring &storeInf, std::wstring_view hardwareId, std::wstring_view basicSection,
-	std::wstring_view installedSection) ;
+	std::wstring_view installedSection, std::wstring *canonicalBasic = nullptr) ;
 
 /** @brief 元SoftwareComponentがWindows共有ディレクトリに配置する1ファイル */
 struct OfficialSoftwareComponentSharedCopy {
@@ -1282,12 +1312,25 @@ struct MaintenanceInfInstallStructure {
 	MaintenanceInfContentKind					contentKind{MaintenanceInfContentKind::UNKNOWN} ;
 	/// 同じ元選択の全外部Needsを署名済みWindows同梱の作用に照合した場合だけtrue
 	bool										wifiBusNeedsVerified{} ;
+	/// 収集側で同梱二文書のPCI ASPMだけを確認した場合true。端末導入やフィルターの証拠にしない
+	bool										netPciAspmNeedsVerified{} ;
 	/// 構造の解析到達だけの結果。必要byteと署名検査は別
 	MaintenanceInspectionFinding				parser ;
 } ;
 
-/** @brief 署名済み収集閉包が同じ元選択の外部Needsを再検査する同期関数型です */
-using ScopedInboxNeedsVerifier = std::function<NativeError( const OfficialInfInstallInventory &)> ;
+/** @brief 公式Netの同じ元選択で確認した同梱依存の種別 */
+enum class ScopedNetInboxDependency {
+	/// Net依存の証拠がない。別クラス固有の検査ではこの値を維持する
+	NONE,
+	/// 仮想Wi-Fiバスの作用と同梱サービスだけを確認した
+	WIFI_BUS,
+	/// 収集側で機器別PCI ASPMの二文書と四参照を確認した
+	PCI_ASPM,
+} ;
+
+/** @brief 同じ元選択の外部Needsと、成功時に該当するNet依存の型を返す同期関数 */
+using ScopedInboxNeedsVerifier =
+	std::function<NativeError( const OfficialInfInstallInventory &, ScopedNetInboxDependency &)> ;
 
 /** @brief 保守worker専用の一INF構造。導入package・閉包へ変換しない */
 struct MaintenanceInfStructure {
@@ -1505,6 +1548,25 @@ struct MaintenanceInfStructure {
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 音声子のWindows互換ノードを同じ元Modelsの一意な行へ照合します
+ * @param[in] workspace 元署名のINFを保持する保護領域です
+ * @param[in] package 同じ音声子の検査済み元INF情報です
+ * @param[in] infSha256 元索引と照合したINFの小文字SHA-256です
+ * @param[in] modelsSection 元署名行が指定した現OSのModels節です
+ * @param[in] basicSection Windows互換ノードが選んだ同じ基本導入節です
+ * @param[in] nodeIds ノードの主Hardware IDと元順の全Compatible IDです
+ * @return 元INFの全バイトと一意な型付き行が一致した場合0、その他はHRESULTです
+ * @pre 呼出し側でノードの先頭が元公式対象と現存子の同じ主Hardware IDであることを確認します
+ * @note 読取り専用です。端末適合、元署名、導入の確認は別に行います
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError verifyOfficialAudioComponentModelSelection(
+	const OfficialDownloadWorkspace &workspace, const OfficialInfPackage &package,
+	std::wstring_view infSha256, std::wstring_view modelsSection, std::wstring_view basicSection,
+	std::span<const std::wstring> nodeIds) ;
+
+//------------------------------------------------------------------------------
+/**
  * @brief 公式配布の元Models行を再確認し、同じWindows選択の必要関係を読み取ります
  * @param[in] workspace 元署名を検査した閉包の管理者保護領域です
  * @param[in] entries 元署名の全ファイルと全潜在importを保持する一覧です
@@ -1619,6 +1681,25 @@ struct OfficialScopedNetworkSourceFile {
 	[[nodiscard]] bool operator==( const OfficialScopedNetworkSourceFile &other) const = default ;
 } ;
 
+//------------------------------------------------------------------------------
+/**
+ * @brief 公式Netの選択INF内のKMDFと関連サービス、元SYSを結び付ける
+ * @param[in] workspace 元の署名閉包を保持する保護領域
+ * @param[in] entries 同じ閉包の元サイズと元ハッシュの一覧
+ * @param[in] selected 元Models、SHA-256、実基本節を照合した選択INF
+ * @param[in] host 開始時のWindowsとAMD64の読取り結果
+ * @param[out] binary 同じ元SYSの位置・サイズ・SHA-256。失敗時は空
+ * @return KMDFの元宣言と同じ関連SYSに一意に結び付く場合0、その他はHRESULT
+ * @pre 呼出し側で同じ元INFと全参照ファイルに対するCAT署名を確認する
+ * @note 読取り専用。Windows同梱の転送、他のサービス作用、イベント、導入許可は別途検査する
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError verifyScopedNetKmdfService( const OfficialDownloadWorkspace  &workspace,
+													 std::span<const OfficialZipEntry> entries,
+													 const OfficialInfPackage		  &selected,
+													 const InfDependencyContext		  &host,
+													 OfficialScopedNetworkSourceFile  &binary) ;
+
 /** @brief 同じ署名済みNetの一実選択と、現在のWindowsで確認したファイル作用です */
 struct OfficialScopedNetworkEffects {
 	/// 選択関係と全作用を読み取った同一INFのSHA-256です
@@ -1658,6 +1739,90 @@ struct OfficialScopedNetworkEffects {
 	const OfficialDownloadWorkspace &workspace, std::span<const OfficialZipEntry> entries,
 	const OfficialInfPackage &selected, OfficialScopedNetworkEffects &effects,
 	const ScopedInboxNeedsVerifier *inboxNeeds = nullptr) ;
+
+/** @brief 選択した音声子機器の共有COM登録一件です */
+struct SelectedComponentComWrite {
+	/// HKCR配下の実キーです
+	std::wstring	   subkey ;
+	/// 元の値名です。空は既定値を示します
+	std::wstring	   name ;
+	/// 文字列の元値、またはDIRID 13に相対する単独ファイル名です。ディレクトリは空です
+	std::wstring	   value ;
+	/// REG_NONEはキー作成、REG_SZは文字列、REG_EXPAND_SZは元DIRID 13を表します
+	std::uint32_t	   type{} ;
+	/**
+	 * @brief 同じ元COM登録の完全な作用を比較します
+	 * @param[in] other 同じ選択で再読取りした登録です
+	 * @return キー、値名、型、値が完全一致すればtrueです
+	 */
+	[[nodiscard]] bool operator==( const SelectedComponentComWrite &other) const = default ;
+} ;
+
+/** @brief 一つの音声子機器の元選択で検査したファイル配置、サービスと共有COM登録です */
+struct SelectedComponentInfEffects {
+	/// 実選択を保持する元INFの完全SHA-256です
+	std::wstring						   infSha256 ;
+	/// 連結した同じWindows標準INFの完全SHA-256です
+	std::wstring						   inboxSha256 ;
+	/// 標準INFの検証済みDriver Store対応先です
+	std::wstring						   inboxStore ;
+	/// 現在のWindowsが選んだ実導入節です
+	std::wstring						   installSection ;
+	/// 署名済み閉包へ結合した同名DIRID 13コピーの完全相対パス群です
+	std::vector<std::wstring>			   sourceFiles ;
+	/// 選択節が自動起動する一つの独立Win32サービス名です
+	std::wstring						   serviceName ;
+	/// サービスが起動する元EXEの署名済み閉包内相対パスです
+	std::wstring						   serviceBinary ;
+	/// 元サービスのSCM表示名です
+	std::wstring						   serviceDisplayName ;
+	/// 元サービスのSCM説明です
+	std::wstring						   serviceDescription ;
+	/// 元順序の共有COM登録です。現用所有の確認は別に行います
+	std::vector<SelectedComponentComWrite> comWrites ;
+	/**
+	 * @brief 同じ元選択と作用の再読取り結果を比較します
+	 * @param[in] other 再検証で得た同じ子機器の作用です
+	 * @return 全作用と元選択が一致した場合trueです
+	 */
+	[[nodiscard]] bool operator==( const SelectedComponentInfEffects &other) const = default ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ音声子機器の実選択を元閉包とWindows標準音声INFの連結前後で照合します
+ * @param[in] workspace 元INFと署名ファイルを保持する管理者保護領域です
+ * @param[in] entries 同じ元CATに結合した全参照の実サイズとハッシュです
+ * @param[in] archiveEntries 閉包を抽出した元アーカイブの全通常ファイル一覧です
+ * @param[in] selected 同一の検査済み元INFと基本節です。実節が指定された場合はWindowsの現選択と照合します
+ * @param[out] effects 照合したファイル、サービス、COM登録です。失敗時は空です
+ * @return 元作用と標準INFへの参照が成立した場合0、その他はHRESULTです
+ * @pre 呼出し側で同じ元アーカイブと署名済み対象行を照合します
+ * @note 読取り専用で、現用のCOMとSCMの所有や導入許可は発行しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError verifySelectedComponentInfEffects(
+	const OfficialDownloadWorkspace &workspace, std::span<const OfficialZipEntry> entries,
+	std::span<const OfficialZipEntry> archiveEntries, const OfficialInfPackage &selected,
+	SelectedComponentInfEffects &effects) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 登録済み音声子機器の固定元INFから選択作用と標準INFの証拠を読み取ります
+ * @param[in] workspace 標準音声INFの検査に使用する同一端末の管理者保護領域です
+ * @param[in] bytes 元Storeと公開INFで一致した、読取り中に固定済みの全バイトです
+ * @param[in] infSha256 同じ登録済み元INFの完全SHA-256です
+ * @param[in] selected 元INFの単独名と旧Modelsが選ぶ基本節・実節です
+ * @param[out] effects 旧実選択の作用です。失敗時は空です
+ * @return 元構文と連結前後の作用が一致した場合0、その他はHRESULTです
+ * @pre 呼出し側で元登録の正逆対応、実節とCATを固定し、隣接する同名標準INFの不存在を確認します
+ * @note 呼出し側が同じ元CATで全参照を検証するまで媒体の署名や現用所有を証明しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError readProtectedRegisteredComponentInfEffects(
+	const OfficialDownloadWorkspace &workspace, std::span<const std::uint8_t> bytes,
+	std::wstring_view infSha256, const OfficialInfPackage &selected,
+	SelectedComponentInfEffects &effects) ;
 
 //------------------------------------------------------------------------------
 /**

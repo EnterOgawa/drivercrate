@@ -2,7 +2,7 @@
 /**
  * @file signed_index_acquisition_adapter.cpp
  * @brief 同snapshotの取得能力とtaskを封印し、既存grantと検査入力へ接続します
- * @version 01.41.00
+ * @version 01.46.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -67,6 +67,11 @@
  * Ver.01.39.02 Shunji Ogawa  2026/11/27  複数機器の部分一致集約と個別取得準備の所有検査を分離
  * Ver.01.40.00 Shunji Ogawa  2026/11/27  同じ署名元ページと同意を確認してAMD取得許可へ結合
  * Ver.01.41.00 Shunji Ogawa  2026/11/27  二段の公式規約を表示と承認後の取得許可へ結合
+ * Ver.01.42.00 Shunji Ogawa  2026/11/29  Catalog互換属性の元所有と取得への許可を区別
+ * Ver.01.43.00 Shunji Ogawa  2026/11/29  公式Catalogの互換属性を同一端末専用の取得と再観測に結合
+ * Ver.01.44.00 Shunji Ogawa  2026/11/29  二段規約の取得承認に同じ完全Hardware IDの端末証拠を要求
+ * Ver.01.45.00 Shunji Ogawa  2026/12/02  配置付きSFXの同意・OS・完全IDの再照合を追加
+ * Ver.01.46.00 Shunji Ogawa  2026/12/02  配置付き表示INFの元PCI互換属性を取得前後に照合
  * </pre>
  *
  * @note 同workerの直列処理です。監視PCの申告と端末実byteを分け、live根拠を合成しません
@@ -97,6 +102,7 @@
 #include <stdexcept>
 #include <utility>
 #include <windows.h>
+#include <objbase.h>
 #include <winhttp.h>
 
 namespace drivercrate {
@@ -288,6 +294,13 @@ constexpr std::span<const std::string_view> PRODUCT_ACQUISITION_KEYS =
 											 const IndexDistributionRecord &right,
 											 const bool sameTimeWindow = true) noexcept
 {
+	// 配置付きSFXの検査は同じ専用証拠だけで共有し、別の取得や音声INFの同意へ引き継がない
+	if( (left.copyInfEvidence || right.copyInfEvidence) &&
+	   (!sameTimeWindow || left.copyInfEvidence != right.copyInfEvidence ||
+		left.recordSha256 != right.recordSha256 || left.originalBytes != right.originalBytes)) {
+		return false ;
+	}
+
 	// 専用Modelsの取得許可は同じ領域の同一原レコードと証拠だけで共有します
 	if( sameTimeWindow && (left.recordSchemaVersion == 6U || right.recordSchemaVersion == 6U) &&
 	   (left.recordSchemaVersion != right.recordSchemaVersion || !left.scopedModelsEvidence ||
@@ -686,11 +699,12 @@ NativeError SignedIndexAcquisitionAdapter::validateRecord(
 		return E_ACCESSDENIED ;
 	}
 
-	const auto &record = records[relation.recordIndex] ;	// 元record原byteとhash
+	const auto &record		= records[relation.recordIndex] ;						// 元record原byteとhash
+	const bool	linkedTerms = snapshot.isLinkedTermsRecord( relation.recordIndex) ;	// 元署名用途です
 	// Record位置だけの一致で別source／record／公開IDへ結びません
 	if( record.recordSha256 != relation.recordSha256 || record.sourceId != relation.sourceId ||
 	   record.recordId != relation.recordId || !relation.publicIdIndex ||
-	   !isIndexLookupIdEligible( record, *relation.publicIdIndex)) {
+	   !isIndexLookupIdEligible( record, *relation.publicIdIndex, linkedTerms)) {
 		reason = "exact record and source binding mismatch" ;
 		return E_ACCESSDENIED ;
 	}
@@ -726,8 +740,14 @@ NativeError SignedIndexAcquisitionAdapter::validateRecord(
 	}
 
 	// 個別投影も原公開tuple/元completed/error/全cohortと対象一件から切り離しません
-	const bool hardwareOnly = requiresExactIndexHardwareMatch( record) ;	// 元配布の完全ID条件です
-	// 公式配布対象は一意結果でも同スキャンのHardwareIds限定証拠を確かめます
+	const bool hardwareOnly = linkedTerms || requiresExactIndexHardwareMatch( record) ;
+	const bool catalogCompatible =
+		relation.deviceProof && relation.deviceProof->catalogCompatible() ;	// 同端末の元照合属性です
+	const bool allowCompatible =
+		// 署名済み欄と元Models位置ごとに互換属性の用途を確認する
+		snapshot.allowsCatalogCompatibleIds( relation.recordIndex) ||
+		snapshot.allowsCopyInfCompatibleId( relation.recordIndex, *relation.publicIdIndex) ;
+	// 同じ認証済み公開用途でだけ署名行と端末の互換属性の証拠を受理する
 	if( (verifiedDevice || hardwareOnly) &&
 	   (!relation.deviceProof ||
 		!relation.deviceProof->matches(
@@ -735,7 +755,7 @@ NativeError SignedIndexAcquisitionAdapter::validateRecord(
 			record.publishedIdentityEvidence.pnpIds[*relation.publicIdIndex].value,
 			record.publishedIdentityEvidence.classGuid, GetCurrentThreadId(),
 			relation.relatedDevices, relation.error, relation.resolutionCompleted,
-			*relation.deviceIdentity, hardwareOnly))) {
+			*relation.deviceIdentity, hardwareOnly, allowCompatible))) {
 		reason = "same-scan authenticated individual observation unavailable" ;
 		return E_ACCESSDENIED ;
 	}
@@ -749,6 +769,14 @@ NativeError SignedIndexAcquisitionAdapter::validateRecord(
 	// 開始時の所有照合はhost/方式の権限を発行しません
 	if( purpose == RecordValidation::OWNERSHIP) {
 		return 0 ;
+	}
+
+	// 完全Hardware IDを優先し、同一端末の同じ一件を再観測できる場合だけ取得に渡します
+	if( catalogCompatible &&
+	   (!lookup_->preferredCatalogCompatibleRelation( relationIndex) || !platformDeviceStore_ ||
+		!host_ || host_->context != current || !hostObserver_)) {
+		reason = "CATALOG_COMPATIBLE_DEVICE_SCOPE_UNAVAILABLE" ;
+		return E_ACCESSDENIED ;
 	}
 
 	// 元領域の期限切れは当該行の取得だけを拒否します
@@ -851,17 +879,19 @@ NativeError SignedIndexAcquisitionAdapter::validateRecord(
 	const bool	server =
 		*record.targetOs.value == IndexTargetOs::WINDOWS_SERVER ;	// acquisition kindで区別します
 	// WiXの埋込み規約を出す前の取得は、対応する実クライアントと同じ一台に限ります
-	if( wix) {
+	if( wix || record.copyInfEvidence) {
 		// enumだけの開始や再観測依存の欠落で検査対象を作りません
 		if( !host_ || host_->context != current || !hostObserver_ || !platformDeviceStore_) {
-			reason = "WIX_FULL_HOST_AND_DEVICE_REOBSERVATION_REQUIRED" ;
+			reason = "INSPECTION_FULL_HOST_AND_DEVICE_REOBSERVATION_REQUIRED" ;
 			return E_NOTIMPL ;
 		}
 
-		const auto decision = matchWixIndexHost( record, host_->observation) ;	// 原端末の対象OSです
+		const auto decision =
+			// 原端末の対象OSです
+			matchIndexInspectionHost( record, host_->observation) ;
 		// 実観測と元のWindows client x64が一致する場合だけ進みます
 		if( decision.state != IndexHostGateState::ALLOW_UNVERIFIED) {
-			reason = "WIX_HOST_INCOMPATIBLE_OR_UNSUPPORTED" ;
+			reason = "INSPECTION_HOST_INCOMPATIBLE_OR_UNSUPPORTED" ;
 			return decision.error ;
 		}
 	}
@@ -1096,7 +1126,7 @@ NativeError SignedIndexAcquisitionAdapter::readTermsTextImpl(
 	const auto displayed = std::ranges::find(
 		terms_, recordIndex, &TermsSnapshot::recordIndex) ;	// 初回表示に結んだ元本文です
 	// 同意のない別レコードや空の表示から取得前の再確認を始めません
-	if( recheck && (!requiresApprovedTermsRecheck( terms) || displayed == terms_.end())) {
+	if( recheck && (!requiresApprovedTermsRecheck( record) || displayed == terms_.end())) {
 		return E_ACCESSDENIED ;
 	}
 
@@ -1235,7 +1265,7 @@ NativeError SignedIndexAcquisitionAdapter::readTermsTextImpl(
 	}
 
 	// 配布ページまたは一覧を読み終えた時点で元配布の期限を再検証する
-	if( requiresApprovedTermsRecheck( terms)) {
+	if( requiresApprovedTermsRecheck( record)) {
 		const auto status = confirmNextPage() ;	// 全文を送信する直前の確認
 		// 失効・時刻逆行では既取得の導線から本文送信を認めない
 		if( status != 0U) {
@@ -1343,14 +1373,20 @@ NativeError SignedIndexAcquisitionAdapter::readTermsTextImpl(
 //------------------------------------------------------------------------------
 /**
  * @brief 承認済み操作で再確認が必要な規約の形式を判定する
- * @param[in] terms 同じ署名記述子の元規約
- * @return ZIP内の明示規約または二段リンク用の場合true
+ * @param[in] record 元の取得記述と専用配布証拠に結ぶ認証済み配布行
+ * @return ZIP内の明示規約、二段リンク用又は配置付きSFXの規約の場合true
  */
 //------------------------------------------------------------------------------
 bool SignedIndexAcquisitionAdapter::requiresApprovedTermsRecheck(
-	const IndexAcquisitionTerms &terms) noexcept
+	const IndexDistributionRecord &record) noexcept
 {
-	return terms.archiveNotice ||
+	// 取得記述が不明な行では規約の再確認経路を作らない
+	if( !record.acquisitionDescriptor) {
+		return false ;
+	}
+
+	const auto &terms = record.acquisitionDescriptor->terms ;	// 認証した元配布の規約
+	return record.copyInfEvidence || terms.archiveNotice ||
 		   (terms.textDocument && terms.textDocument->htmlExtraction &&
 			terms.textDocument->htmlExtraction->profile == LINKED_STATIC_TERMS_PROFILE) ;
 }
@@ -1403,9 +1439,8 @@ NativeError SignedIndexAcquisitionAdapter::recheckApprovedTerms(
 	const auto displayed = std::ranges::find(
 		terms_, recordIndex, &TermsSnapshot::recordIndex) ;	// 画面に結んだ固定文書です
 	// 画面の本文・改訂を別規約の同意へ流用しません
-	if( !requiresApprovedTermsRecheck( record.acquisitionDescriptor->terms) ||
-	   displayed == terms_.end() || displayed->text != task.target.eulaText ||
-	   displayed->revision != task.target.eulaRevision) {
+	if( !requiresApprovedTermsRecheck( record) || displayed == terms_.end() ||
+	   displayed->text != task.target.eulaText || displayed->revision != task.target.eulaRevision) {
 		return E_ACCESSDENIED ;
 	}
 
@@ -1648,6 +1683,9 @@ NativeError SignedIndexAcquisitionAdapter::describe(
 	const auto	region	   = snapshot.consumerRecordRegion( recordIndex) ;	// 元取得元を持つ領域です
 	const auto &descriptor = *record.acquisitionDescriptor ;				// 元静的ZIP条件
 	const bool	wix		   = record.wixContentEvidence.has_value() ;		// 規約確認前の配布です
+	const bool	catalogCompatible = selectedRelation.deviceProof &&
+								   // 同端末の互換属性で照合した元証拠です
+								   selectedRelation.deviceProof->catalogCompatible() ;
 	const std::uint64_t maximum =
 		// 同じ外側tupleだけを予約します
 		effectiveIndexPayloadMaximum( record, limits) ;
@@ -1700,9 +1738,7 @@ NativeError SignedIndexAcquisitionAdapter::describe(
 												  .recordIndex] ;	// 保存済み別候補です
 			// いずれかが承認後の再確認を要求する場合に異なる配布へ同意を共有しない
 			const bool	recheckedTerms =
-				requiresApprovedTermsRecheck( descriptor.terms) ||
-				(otherRecord.acquisitionDescriptor &&
-				 requiresApprovedTermsRecheck( otherRecord.acquisitionDescriptor->terms)) ;
+				requiresApprovedTermsRecheck( record) || requiresApprovedTermsRecheck( otherRecord) ;
 			// 出典と全文が完全一致する先行groupだけを再利用します
 			if( binding.target.terms == target.terms &&
 			   (!recheckedTerms || sameSharedPayloadEvidence( record, otherRecord)) &&
@@ -1757,6 +1793,12 @@ NativeError SignedIndexAcquisitionAdapter::describe(
 		}
 
 		const auto &other = records[relation.recordIndex] ;	// 同snapshotの原recordです
+		// 互換属性の承認は個別に再観測し、他機器や別の元IDへ同じ取得を委譲しません
+		if( catalogCompatible ||
+		   (relation.deviceProof && relation.deviceProof->catalogCompatible())) {
+			continue ;
+		}
+
 		// WiXの承認は別の元行や端末、従来方式と共有しません
 		if( (wix || other.wixContentEvidence) &&
 		   (relation.recordIndex != recordIndex ||
@@ -1791,7 +1833,8 @@ NativeError SignedIndexAcquisitionAdapter::describe(
 		}
 
 		// 同じ元領域と同じ配布物を持つ候補だけを一つの承認に束ねます
-		if( snapshot.consumerRecordRegion( relation.recordIndex).indexSha256 == region.indexSha256 &&
+		if( (!record.copyInfEvidence || !newDevice) &&
+		   snapshot.consumerRecordRegion( relation.recordIndex).indexSha256 == region.indexSha256 &&
 		   matchesSharedIndexPayloadEvidence( record, other)) {
 			members.push_back( index) ;
 			// unique deviceだけをUIの作用対象件数へ計上します
@@ -1856,6 +1899,17 @@ NativeError SignedIndexAcquisitionAdapter::validateBinding(
 	const auto	region		   = snapshot.consumerRecordRegion( recordIndex) ;		// 代表の元領域です
 	const auto &condition	   = binding.target.firmwareCondition ;					// 元端末と必須版の確認条件です
 	const bool	wix			   = representative.wixContentEvidence.has_value() ;	// 同じv8元行です
+	const bool	catalogCompatible = representativeRelation.deviceProof &&
+								   // 同じ元端末の互換属性です
+								   representativeRelation.deviceProof->catalogCompatible() ;
+	// 互換属性は元関係・ハッシュ・端末の一つの組へ取得を限定します
+	if( catalogCompatible &&
+	   (binding.relationIndices.size() != 1U || binding.target.deviceCount != 1U ||
+		binding.target.releaseIdentity != hexDigest( representative.recordSha256))) {
+		reason = "CATALOG_COMPATIBLE_DEVICE_BINDING_MISMATCH" ;
+		return E_ACCESSDENIED ;
+	}
+
 	// 検査専用の作用範囲と元規約の状態を通常の同意や確認条件へ読み替えません
 	if( wix != (binding.target.terms == OfficialPreparationTerms::INSPECTION_ONLY) ||
 	   (wix &&
@@ -1906,6 +1960,13 @@ NativeError SignedIndexAcquisitionAdapter::validateBinding(
 
 		const auto &relation = lookup_->relations()[index] ;	// 元record/source/hash再照合済みです
 		const auto &original = records[relation.recordIndex] ;	// 同じ入力領域内の承認関係です
+		// 代表と別の照合区分を、同一配布だけで共有承認へ追加しません
+		if( relation.deviceProof && relation.deviceProof->catalogCompatible() &&
+		   index != binding.relationIndex) {
+			reason = "CATALOG_COMPATIBLE_DEVICE_MEMBER_MISMATCH" ;
+			return E_ACCESSDENIED ;
+		}
+
 		// WiXは全関係が同一端末と同じ元レコードを指す場合だけ一つの承認に結合します
 		if( (wix || original.wixContentEvidence) &&
 		   (relation.recordIndex != recordIndex ||
@@ -2042,7 +2103,7 @@ NativeError RecordScopedDownloadGrant::issueSignedIndex( SignedIndexAcquisitionA
 
 	const auto &descriptor = *record.acquisitionDescriptor ;	// 型認証済みexact route
 	// 本体の許可を発行するのは、同じ承認済み操作で規約を再取得して照合した場合だけです
-	if( SignedIndexAcquisitionAdapter::requiresApprovedTermsRecheck( descriptor.terms) &&
+	if( SignedIndexAcquisitionAdapter::requiresApprovedTermsRecheck( record) &&
 	   (binding->recheckedTermsOperation != task.operationId ||
 		binding->recheckedTermsPlan != task.planId || binding->recheckedTermsOperation == 0U)) {
 		return E_ACCESSDENIED ;
@@ -2973,7 +3034,7 @@ NativeError SignedIndexAcquisitionAdapter::reobservePlatformMachine(
 
 //------------------------------------------------------------------------------
 /**
- * @brief 元承認の機種、完全Hardware ID又は必須群を現在の属性から再確認する
+ * @brief 元承認の機種、Hardware／Compatible ID又は必須群を現在の属性から再確認します
  * @param[in] record 当該取得対象の検証済み元署名レコードです
  * @param[in] target 元の表示と承認を照合した変更不可の取得対象です
  * @param[in] current 元操作・スキャン・インベントリです
@@ -2999,13 +3060,61 @@ NativeError SignedIndexAcquisitionAdapter::reobservePreparedDevice(
 		return machine ;
 	}
 
-	// 公式ベンダー配布とWiXでは同じ承認に結ぶ一台と元Hardware IDを取り直します
-	if( record.archiveHardwareScope || record.wixContentEvidence) {
+	// 認証済みCatalogの互換属性は同じ元行、同じ一台へ限定して読み直します
+	if( (record.catalogHardwareScope || record.copyInfEvidence) && lookup_) {
+		const auto binding =
+			std::ranges::find( bindings_, target,
+							  &PreparedBinding::target) ;	// 変更不可の承認対象と元関係を照合します
+		const auto relations = lookup_->relations() ;		// 取得権限と同じ凍結元です
+		// 取得や導入の再観測に使う元位置を推測しません
+		if( binding == bindings_.end() || binding->relationIndex >= relations.size()) {
+			return E_ACCESSDENIED ;
+		}
+
+		const auto &relation = relations[binding->relationIndex] ;	// 承認対象に結んだ端末証拠です
+		// 完全Hardware IDは既存の導入資格と変更直前判定を使います
+		if( relation.deviceProof && relation.deviceProof->catalogCompatible()) {
+			const auto &snapshot = lookup_->snapshot() ;				// 同じ認証域にある元レコードです
+			const auto &evidence = record.publishedIdentityEvidence ;	// 元署名にあるModelsのみです
+			// 別端末・元レコード・元位置や、他役割から互換属性を承認しません
+			if( !platformDeviceStore_ || !host_ || !hostObserver_ ||
+			   binding->relationIndices.size() != 1U || target.deviceCount != 1U ||
+			   relation.context != current || !relation.deviceIdentity || !relation.publicIdIndex ||
+			   relation.sourceId != record.sourceId || relation.recordId != record.recordId ||
+			   relation.recordSha256 != record.recordSha256 ||
+			   target.releaseIdentity != hexDigest( record.recordSha256) ||
+			   (!snapshot.allowsCatalogCompatibleIds( relation.recordIndex) &&
+				(!snapshot.allowsCopyInfCompatibleId( relation.recordIndex,
+													 *relation.publicIdIndex) ||
+				 target.terms != OfficialPreparationTerms::ACCEPTANCE_REQUIRED)) ||
+			   !lookup_->preferredCatalogCompatibleRelation( binding->relationIndex) ||
+			   !isIndexLookupIdEligible( record, *relation.publicIdIndex)) {
+				return E_ACCESSDENIED ;
+			}
+
+			const auto platform = reobserveHost( current) ;	// 同じWindows情報を現在値へ照合します
+			// Windowsが変わった場合はその機器の読取りも行いません
+			if( platform != 0U) {
+				return platform ;
+			}
+
+			const auto &id =
+				evidence.pnpIds[*relation.publicIdIndex].value ;	// 元Modelsの同じ位置です
+			return platformDeviceStore_->reobserveIndexCatalogCompatibleId(
+				current, *relation.deviceIdentity, std::wstring{id.begin(), id.end()},
+				std::wstring{evidence.classGuid.begin(), evidence.classGuid.end()}) ;
+		}
+	}
+
+	// 公式ベンダー配布と専用検査では同じ承認に結ぶ一台と元Hardware IDを取り直す
+	if( record.archiveHardwareScope || record.wixContentEvidence || record.copyInfEvidence) {
 		// 元署名と同じ凍結索引を要求し、双方の承認の用途を区別します
 		if( !lookup_ || !platformDeviceStore_ ||
 		   (record.archiveHardwareScope && !target.requiresPrerequisiteConfirmation) ||
 		   (record.wixContentEvidence &&
 			target.terms != OfficialPreparationTerms::INSPECTION_ONLY) ||
+		   (record.copyInfEvidence &&
+			target.terms != OfficialPreparationTerms::ACCEPTANCE_REQUIRED) ||
 		   target.releaseIdentity != hexDigest( record.recordSha256)) {
 			return E_ACCESSDENIED ;
 		}
@@ -3027,11 +3136,27 @@ NativeError SignedIndexAcquisitionAdapter::reobservePreparedDevice(
 			return E_ACCESSDENIED ;
 		}
 
-		// 改めて照合する値は同じ署名済みModelsの元完全IDです
-		const auto &required = record.publishedIdentityEvidence.pnpIds[*relation.publicIdIndex] ;
+		// 改めて照合する値は同じ署名済みModelsの元完全IDとクラス
+		const auto &required =
+			record.publishedIdentityEvidence.pnpIds[*relation.publicIdIndex] ;	// 元完全Hardware ID
+		GUID requiredClass{} ;													// 専用配布で再照合する元クラス
+		// 配置付きSFXは同じ完全IDでも元クラスが変われば別端末として扱う
+		if( record.copyInfEvidence) {
+			const auto &classGuid =
+				record.publishedIdentityEvidence.classGuid ;	// 索引codecを通過した元GUID
+			const std::wstring text{classGuid.begin(),
+									// COMの解析に渡す元ASCII表記
+									classGuid.end()} ;
+			// 元クラスの解析失敗をクラス指定なしへフォールバックしない
+			if( CLSIDFromString( text.c_str(), &requiredClass) != S_OK) {
+				return E_ACCESSDENIED ;
+			}
+		}
+
 		return platformDeviceStore_->reobserveIndexHardwareId(
 			current, *relation.deviceIdentity,
-			std::wstring{required.value.begin(), required.value.end()}) ;
+			std::wstring{required.value.begin(), required.value.end()},
+			record.copyInfEvidence ? &requiredClass : nullptr) ;
 	}
 
 	// 機器別の条件がない既存経路に端末の再観測は追加しません

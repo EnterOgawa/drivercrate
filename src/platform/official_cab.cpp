@@ -2,7 +2,7 @@
 /**
  * @file official_cab.cpp
  * @brief 公式CAB安全解析および選択展開実装
- * @version 01.00.03
+ * @version 01.01.00
  * @date 2026/09/04
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -33,6 +33,7 @@
  * Ver.01.00.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.00.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.00.03 Shunji Ogawa  2026/11/20  本人CAB検査で作成時の出力handleを保持
+ * Ver.01.01.00 Shunji Ogawa  2026/11/29  一件のCAB選択に保護された出力名を指定可能にする
  * </pre>
  *
  * @note SetupIterateCabinetWで全entryを事前列挙し、選択fileだけを保護workspaceへ展開します。本人検査は元出力の同一性を保持し、分割CABは拒否します
@@ -83,6 +84,8 @@ struct CabinetIterationContext {
 	const OfficialCabExtractionPolicy			 *policy{} ;
 	/// 選択展開する固定path群
 	std::span<const std::wstring_view>			  selectedFiles ;
+	/// 一件を抽出するときだけ使う検証済みの出力相対名。空は元の内包名
+	std::wstring_view							  singleDestination ;
 	/// 展開modeの出力を所有する領域
 	OfficialDownloadWorkspace					 *workspace{} ;
 	/// 検証済み通常fileの列挙先
@@ -531,6 +534,11 @@ UINT CALLBACK cabinetCallback( const PVOID context, const UINT notification,
 				return FILEOP_ABORT ;
 			}
 
+			// 元名の列挙と選択を終えた後、指定済みの出力名だけを所有領域に渡します
+			if( !state->singleDestination.empty()) {
+				relativePath = state->singleDestination ;
+			}
+
 			state->pendingRelativePath = relativePath ;
 			state->pendingFileBytes	   = information->FileSize ;
 			// 本人検査では保護DACLと削除を共有しないhandleを作成時に固定します
@@ -798,6 +806,7 @@ NativeError inspectOfficialCab( const std::wstring_view			  archivePath,
  * @param[in] selectedFiles 一件以上のASCII `\\`区切り相対file path。 展開する固定相対path群
  * @param[in,out] workspace 初期化済みで選択fileを所有する保護workspace。 選択fileの所有とcleanup先
  * @param[out] entries 成功時に作成した通常file一覧とSHA-256。 展開済みfileとSHA-256の一覧
+ * @param[in] singleDestination 選択が一件のときに使える出力相対名。空なら元の内包名を使う
  * @return 全entryの事前検証と選択fileの完全な展開成功時は0。 全entry検証、選択展開、size、hash確定の成功時は0
  * @note 選択pathの欠落、重複、不正pathはfile作成前に拒否する
  */
@@ -806,7 +815,8 @@ NativeError extractOfficialCabFiles( const std::wstring_view					 archivePath,
 									const OfficialCabExtractionPolicy		&policy,
 									const std::span<const std::wstring_view> selectedFiles,
 									OfficialDownloadWorkspace				&workspace,
-									std::vector<OfficialZipEntry>			&entries)
+									std::vector<OfficialZipEntry>			&entries,
+									const std::wstring_view					 singleDestination)
 {
 	entries.clear() ;
 	const NativeError selectionError =
@@ -815,6 +825,12 @@ NativeError extractOfficialCabFiles( const std::wstring_view					 archivePath,
 	// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す
 	if( selectionError != 0) {
 		return selectionError ;
+	}
+
+	// 一つの指定名へ複数の内包fileを展開せず、元名と同じ構文検査を適用します
+	if( !singleDestination.empty() &&
+	   (selectedFiles.size() != 1U || validateSelectedFiles( {&singleDestination, 1U}) != 0)) {
+		return static_cast<NativeError>( E_INVALIDARG) ;
 	}
 
 	std::vector<OfficialZipEntry> inspected ;									// 書込み前に確定したCAB全file群
@@ -836,11 +852,12 @@ NativeError extractOfficialCabFiles( const std::wstring_view					 archivePath,
 
 	std::vector<OfficialZipEntry> secondInspection ;	// 展開中に再検証するCAB全file群
 	CabinetIterationContext		  context{
-			  .policy		   = &policy,
-			  .selectedFiles   = selectedFiles,
-			  .workspace	   = &workspace,
-			  .entries		   = &secondInspection,
-			  .extractSelected = true,
+			  .policy			 = &policy,
+			  .selectedFiles	 = selectedFiles,
+			  .singleDestination = singleDestination,
+			  .workspace		 = &workspace,
+			  .entries			 = &secondInspection,
+			  .extractSelected	 = true,
 	  } ; // 選択展開を有効にした二回目の列挙状態
 	try {
 		context.createdFiles.reserve( selectedFiles.size()) ;
@@ -868,9 +885,15 @@ NativeError extractOfficialCabFiles( const std::wstring_view					 archivePath,
 			const auto inspectedEntry = std::ranges::find_if(
 				inspected, [selectedFile]( const OfficialZipEntry &entry) noexcept {
 					return pathsEqual( entry.relativePath, selectedFile) ;
-				}) ; // 対応entry
-			const std::wstring		  path = workspace.path( inspectedEntry->relativePath) ;	// 展開先
-			WIN32_FILE_ATTRIBUTE_DATA attributes{} ;											// 展開後の種類と実size
+				}) ;									   // 対応entry
+			OfficialZipEntry output = *inspectedEntry ;	// 同じ展開長と検証済み出力名を返します
+			// 選択された内包名と別に指定した出力名へ実byteを照合します
+			if( !singleDestination.empty()) {
+				output.relativePath = singleDestination ;
+			}
+
+			const std::wstring path = workspace.path( output.relativePath) ;	// 出力先の絶対名です
+			WIN32_FILE_ATTRIBUTE_DATA attributes{} ;							// 展開後の種類と実size
 			// 展開fileの保護pathを解決できなければ検証を中止する
 			if( path.empty()) {
 				error = static_cast<NativeError>( E_INVALIDARG) ;
@@ -899,8 +922,7 @@ NativeError extractOfficialCabFiles( const std::wstring_view					 archivePath,
 				break ;
 			}
 
-			OfficialZipEntry output = *inspectedEntry ;	// Hashを追加する選択済みentry
-			error					= computeFileSha256( path, output.sha256) ;
+			error = computeFileSha256( path, output.sha256) ;
 			// 展開fileの検証失敗後は成功entryの追加を続けない
 			if( error != 0) {
 				break ;

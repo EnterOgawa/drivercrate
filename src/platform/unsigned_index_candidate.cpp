@@ -2,7 +2,7 @@
 /**
  * @file unsigned_index_candidate.cpp
  * @brief 実GZipと全recordを未署名候補の共通検査へ接続します
- * @version 01.06.00
+ * @version 01.07.00
  * @date 2026/10/23
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -29,6 +29,7 @@
  * Ver.01.05.00 Shunji Ogawa  2026/11/25  私有追加欄の値検査を元本文との照合で共有
  * Ver.01.05.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
  * Ver.01.06.00 Shunji Ogawa  2026/11/28  版2の期限を最長の元期限と発行期間上限へ結合
+ * Ver.01.07.00 Shunji Ogawa  2026/11/28  公開用の公式Catalog追加欄を原配布条件と期限で検査
  * </pre>
  * @note 認証型のconstructorを呼びません。副作用はCNG hashと有限な確保だけです
  * @see docs/adr/0396-collector-distribution-pipeline-connection.md
@@ -41,21 +42,25 @@
 #include <utility>
 
 namespace drivercrate {
+namespace {
+
 //------------------------------------------------------------------------------
 /**
- * @brief 配布用の実manifest/GZipを署名型を生成せず共通codecで検査します
+ * @brief 配布用の実manifest/GZipを、用途別に共通codecで検査します
  * @param[in] manifest 原UTF-8 manifestです。最大64KiBです
  * @param[in] gzip 原GZipです。最大32MiBです
- * @param[in] nowUtc 確認済みUTCです。欠損時は拒否します
+ * @param[in] nowUtc 現在又は認証済みの発行UTCです。欠損時は拒否します
  * @param[in] schemaVersion 検査する署名スキーマ。旧版と個別期限版を混在させません
+ * @param[in] publication 自動公開用途でのみ公式Catalog追加欄を検査する場合trueです
  * @return 元codec診断と、全成功時だけ未署名receiptを返します
- * @note 配布channelの固定公開key IDだけを照合します。鍵storeは開きません
+ * @note 配布channelの固定公開key IDだけを照合します。署名権限を発行しません
  */
 //------------------------------------------------------------------------------
-UnsignedIndexCandidateResult validateUnsignedIndexCandidate(
-	const std::string_view manifest, const std::span<const std::byte> gzip,
-	const std::optional<std::chrono::sys_seconds> nowUtc,
-	const std::uint32_t							  schemaVersion) noexcept
+UnsignedIndexCandidateResult validateCandidate( const std::string_view			manifest,
+											   const std::span<const std::byte> gzip,
+											   const std::optional<std::chrono::sys_seconds> nowUtc,
+											   const std::uint32_t schemaVersion,
+											   const bool		   publication) noexcept
 {
 	UnsignedIndexCandidateResult result ;	// 失敗時に認証型を残しません
 	auto						 decodedManifest = signed_index_detail::decodeIndexManifestData(
@@ -83,9 +88,15 @@ UnsignedIndexCandidateResult validateUnsignedIndexCandidate(
 		return result ;
 	}
 
-	// 追加欄を旧索引の内容検査だけで署名準備へ通しません
-	if( !asset.data->supplementFrame.empty() || !asset.data->scopedModelsFrame.empty()) {
+	// 旧用途には本文だけ、自動公開には対象を限定した従来DCだけを扱います
+	if( (!publication && !asset.data->supplementFrame.empty()) ||
+	   !asset.data->scopedModelsFrame.empty()) {
 		result.status = UnsignedIndexCandidateStatus::ACQUISITION_PURPOSE_REJECTED ;
+		// 自動公開から専用のModels欄が除外された原理由を保持します
+		if( publication) {
+			result.recordsStatus = IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE ;
+		}
+
 		return result ;
 	}
 
@@ -120,6 +131,27 @@ UnsignedIndexCandidateResult validateUnsignedIndexCandidate(
 		latest	 = std::max( latest, until) ;
 	}
 
+	// 公開のDCを元本文・原世代・最短の追加行期限・全対象へ結びます
+	if( !asset.data->supplementFrame.empty()) {
+		const auto transport = signed_index_detail::decodeIndexSupplementFrame(
+			*decodedManifest.data, asset.data->supplementFrame, asset.data->expanded.size(),
+			asset.data->expandedSha256, nowUtc) ;	// 同じ圧縮byteの元欄です
+		const auto additional = signed_index_detail::decodePublicationCatalogRecordsData(
+			*decodedManifest.data, records.data->sources, records.data->records, transport,
+			nowUtc) ;	// 共通構造と両欄の原照合結果です
+		result.recordsStatus = additional.status ;
+		result.error		 = additional.error ;
+		// 原欄の運搬・元行の構造・期限の不一致を部分的な公開成功にしません
+		if( additional.status != IndexRecordsStatus::SCHEMA_VALIDATED) {
+			return result ;
+		}
+
+		// 公開用の全対象を確認した追加行から版2の最長元期限を求めます
+		for( const auto &record : additional.records) {
+			latest = std::max( latest, record.acquisitionDescriptor->attestation->validUntilUtc) ;
+		}
+	}
+
 	const auto expiry =
 		schemaVersion == 2U
 			? std::min( latest, decodedManifest.data->publishedAtUtc + std::chrono::days{14})
@@ -137,6 +169,45 @@ UnsignedIndexCandidateResult validateUnsignedIndexCandidate(
 		UnsignedIndexCandidateReceipt{std::move( *decodedManifest.data), records.data->quality,
 									  asset.data->expandedSha256, latest} ;
 	return result ;
+}
+
+} // namespace
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 従来の未署名配布候補を本文限定の共通codecへ渡します
+ * @param[in] manifest 最大64KiBの署名前の原マニフェストです
+ * @param[in] gzip 同マニフェストに結合する最大32MiBの原圧縮byteです
+ * @param[in] nowUtc 確認済みUTCです。欠損時は拒否します
+ * @param[in] schemaVersion 検査を許可する署名形式です
+ * @return 全検査が成立した場合だけ、本文限定の未署名receiptを返します
+ */
+//------------------------------------------------------------------------------
+UnsignedIndexCandidateResult validateUnsignedIndexCandidate(
+	const std::string_view manifest, const std::span<const std::byte> gzip,
+	const std::optional<std::chrono::sys_seconds> nowUtc,
+	const std::uint32_t							  schemaVersion) noexcept
+{
+	return validateCandidate( manifest, gzip, nowUtc, schemaVersion, false) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 自動公開の原本文と公式Catalog追加欄を固定pin・原配布証拠・版別期限に照合します
+ * @param[in] manifest 最大64KiBの署名前の原マニフェストです
+ * @param[in] gzip 同マニフェストに結合する最大32MiBの原圧縮byteです
+ * @param[in] nowUtc 署名時は現在UTC、署名済み原発行証拠の再検査時は確認済み発行UTCです
+ * @param[in] schemaVersion 検査を許可する署名形式です
+ * @return 原理由と、全検査成功時だけ本文と追加欄の最長元期限を含む未署名receiptです
+ * @note 鍵・署名・収集完了・公開権限の取得を行いません
+ */
+//------------------------------------------------------------------------------
+UnsignedIndexCandidateResult validateUnsignedPublicationCandidate(
+	const std::string_view manifest, const std::span<const std::byte> gzip,
+	const std::optional<std::chrono::sys_seconds> nowUtc,
+	const std::uint32_t							  schemaVersion) noexcept
+{
+	return validateCandidate( manifest, gzip, nowUtc, schemaVersion, true) ;
 }
 
 //------------------------------------------------------------------------------

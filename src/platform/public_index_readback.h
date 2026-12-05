@@ -2,7 +2,7 @@
 /**
  * @file public_index_readback.h
  * @brief 監視PC専用の固定三resource匿名readbackと非機密reportを定義します
- * @version 01.02.03
+ * @version 01.07.00
  * @date 2026/10/20
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -25,6 +25,11 @@
  * Ver.01.02.01 Shunji Ogawa  2026/11/07  全体容量・所有stateと有限進行の契約へ整合
  * Ver.01.02.02 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.02.03 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.03.00 Shunji Ogawa  2026/11/28  通常公開で公式Catalog追加欄の読戻し検査を指定
+ * Ver.01.04.00 Shunji Ogawa  2026/11/29  認証済み親v2に結ぶ機種別の固定匿名入口を指定
+ * Ver.01.05.00 Shunji Ogawa  2026/11/29  認証済み親v2に結ぶ二段リンク規約の固定匿名入口を指定
+ * Ver.01.06.00 Shunji Ogawa  2026/11/29  Catalog追加配布の認証済み親v2と原行の有効期限を指定
+ * Ver.01.07.00 Shunji Ogawa  2026/12/02  配置付きSFXの固定匿名入口と認証済み親v2を指定
  * </pre>
  * @note URL、credential、path、取得本文をreportへ渡さず、storeとcacheを書きません
  * @see docs/adr/0385-public-anonymous-index-readback.md
@@ -45,6 +50,7 @@
 #include <string_view>
 
 namespace drivercrate {
+class AuthenticatedIndexAssetBytes ;
 
 /** @brief 原resourceの未着手、完全一致、失敗を区別します */
 enum class PublicIndexResourceState {
@@ -145,15 +151,27 @@ struct PublicIndexReadbackReport {
  * @param[in] operationStarted 保護reader開始前に一度だけ採取した単調開始です
  * @param[in] operationStartedAtUtc 同じ入口で採取した元UTCです
  * @param[in] cancellation 同じ親workerの協調取消しです。省略時は既存CLI動作です
+ * @param[in] requireCatalog 公式Catalog追加欄の公開用途を原発行時点で検査する場合trueです
+ * @param[in] asusParent 機種別の場合だけ、同じ公開世代の認証済み親v2実GZipを借用します
+ * @param[in] linkedTermsParent 二段リンク規約専用の場合だけ、同じ公開世代の認証済み親v2実GZipを借用します
+ * @param[in] catalogOverflowParent Catalog追加配布専用の場合だけ、同じ公開世代の認証済み親v2実GZipを借用します
+ * @param[in] copyInfParent 配置付きSFX専用の場合だけ、同じ公開世代の認証済み親v2実GZipを借用する
  * @return 元診断、部分resource、同時計の実観測だけです
+ * @pre 親がある場合は、固定配布鍵の署名と元GZipを呼出元で認証済みです
  * @note 同期worker専用です。保存、cache、credential、任意URL入力はありません
+ * requireCatalogと各親指定の合計は一つまでです
+ * Catalog追加配布と配置付きSFXは終了時点で子の全原行の有効期限内であることを要求します
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] PublicIndexReadbackReport readbackFixedPublicIndex(
 	std::string_view envelope, std::string_view gzip, std::uint32_t milliseconds,
 	std::chrono::steady_clock::time_point operationStarted,
 	std::chrono::sys_seconds			  operationStartedAtUtc,
-	const HttpCancellationCallback		 &cancellation = {}) noexcept ;
+	const HttpCancellationCallback &cancellation = {}, bool requireCatalog = false,
+	const AuthenticatedIndexAssetBytes *asusParent			  = nullptr,
+	const AuthenticatedIndexAssetBytes *linkedTermsParent	  = nullptr,
+	const AuthenticatedIndexAssetBytes *catalogOverflowParent = nullptr,
+	const AuthenticatedIndexAssetBytes *copyInfParent		  = nullptr) noexcept ;
 //------------------------------------------------------------------------------
 /**
  * @brief 閉enumと原数値から順序固定10fieldのASCII JSONを生成します
@@ -179,6 +197,16 @@ struct Services {
 	std::optional<std::chrono::sys_seconds>					 operationStartedAtUtc ;
 	/// RAM public trustだけです。製品入口はcompiled trustを使います
 	std::span<const signed_index_detail::TrustKey>			 trust ;
+	/// 通常公開の公式Catalog追加欄の読戻しでだけtrueです
+	bool													 requireCatalog{} ;
+	/// 機種別の場合だけ、認証済み親v2の実GZipを同じ同期呼出し中に借用します
+	const AuthenticatedIndexAssetBytes						*asusParent{} ;
+	/// 二段リンク規約専用の場合だけ、認証済み親v2の実GZipを同じ同期呼出し中に借用します
+	const AuthenticatedIndexAssetBytes						*linkedTermsParent{} ;
+	/// Catalog追加配布専用の場合だけ、認証済み親v2の実GZipを同じ同期呼出し中に借用します
+	const AuthenticatedIndexAssetBytes						*catalogOverflowParent{} ;
+	/// 配置付きSFX専用の場合だけ、認証済み親v2の実GZipを同じ同期呼出し中に借用する
+	const AuthenticatedIndexAssetBytes						*copyInfParent{} ;
 } ;
 /** @brief 私有HTTP roleとmonitor profileへ接続する唯一のglueです */
 struct Access {

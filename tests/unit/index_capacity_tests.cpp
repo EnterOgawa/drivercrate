@@ -2,7 +2,7 @@
 /**
  * @file index_capacity_tests.cpp
  * @brief 原368recordを保持した大規模codec/store/lookupの有限回帰を定義します
- * @version 01.00.02
+ * @version 01.01.00
  * @date 2026/11/07
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -21,6 +21,7 @@
  * Ver.01.00.00 Shunji Ogawa  2026/11/07  新規作成
  * Ver.01.00.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.00.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.01.00 Shunji Ogawa  2026/12/02  属性欠損の連続範囲と末尾候補の凍結を確認
  * </pre>
  * @note signed_index_manifest_tests.cpp末尾へincludeし既RAM鍵/隔離storeを共有します
  * 新IDは架空公開IDだけです。本番key、実inventory、HTTP、installedを使用しません
@@ -341,7 +342,7 @@ class CapacityResolver final : public IndexPublicIdResolver {
 public:
 	/// 実callback件数です
 	mutable std::size_t					  calls{} ;
-	/// 0は確定不一致、1は一意positive、2は明示未完了です
+	/// 0は確定不一致、1は一意positive、2は未完了、3は末尾だけ一致、4は属性欠損との混在です
 	unsigned							  mode{} ;
 	/// 未署名probe fixtureだけが一意positiveにする架空公開IDです
 	std::string							  tailId ;
@@ -352,8 +353,8 @@ public:
 	 * @param[in] classGuid 元申告ClassGUID
 	 * @param[in] context 現在のworker context
 	 * @param[in] present 現在の有限opaque集合。本呼出し中だけ借用します
-	 * @return 同じcontextを持つ人工結果です。mode2だけ未完了、mode1またはmode3のtailId一致ではpresent先頭一件を返します
-	 * @note kind/classGuidは使用せず、publishedIdはmode3の文字列比較だけに使います。実inventory/ClassGUID適合やrankを検査しません
+	 * @return 同じcontextを持つ人工結果です。mode4は末尾の一致と、端末応答の有無・異なるエラーを混ぜた欠損を返します
+	 * @note kind/classGuidは使用せず、publishedIdは末尾の文字列比較だけに使います。実inventoryやrankを検査しません
 	 *       presentはpositive modeで非空である試験前提です
 	 */
 	[[nodiscard]] IndexPublicIdResolution resolve(
@@ -366,8 +367,19 @@ public:
 		++calls ;
 		IndexPublicIdResolution result{context, mode != 2U, 0U, {}} ;	// fakeだけの元結果です
 		// 合成positiveは同contextに渡された一opaqueだけです
-		if( mode == 1U || (mode == 3U && publishedId == tailId)) {
+		if( mode == 1U || ((mode == 3U || mode == 4U) && publishedId == tailId)) {
 			result.devices.push_back( present.front()) ;
+		}
+		// 実際の属性欠損を模擬し、未検証の端末を含む応答と異なる診断を対照にする
+		else if( mode == 4U) {
+			result.completed = false ;
+			result.error	 = calls == 5U
+								   ? static_cast<NativeError>( E_ACCESSDENIED)
+								   : static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_NOT_FOUND)) ;
+			// 近接しても元応答に端末があれば欠損範囲へ集約しない
+			if( calls == 3U || calls == 4U) {
+				result.devices.push_back( present.front()) ;
+			}
 		}
 
 		return result ;
@@ -460,6 +472,65 @@ void capacityRecordBoundaries( TestContext &context, const RamKey &key)
 		// 保持した全tupleが完全な先頭recordだけに属することを確認します
 		for( const auto &relation : retained.lookup->relations()) {
 			DRIVERCRATE_EXPECT( context, relation.recordIndex == 0U) ;
+		}
+	}
+
+	budget.maximumRelations	   = 16U ;
+	resolver.mode			   = 4U ;
+	resolver.tailId			   = capacityId( 33999U) ;
+	resolver.calls			   = 0U ;
+	const auto fullDiagnostics =	// 集約なしで最初の行が保持枠を超える対照です
+		lookupSignedIndexRecords( snapshot, active, active, present, budget, NOW, &resolver) ;
+	DRIVERCRATE_EXPECT( context, fullDiagnostics.lookup &&
+									fullDiagnostics.lookup->progress().completedRecords == 0U &&
+									fullDiagnostics.lookup->progress().stopReason ==
+										IndexLookupStopReason::RETAINED_CAPACITY) ;
+
+	budget.compactMissingProperties = true ;
+	resolver.calls					= 0U ;
+	auto compactFirst	= lookupSignedIndexRecords( snapshot, active, active, present, budget, NOW,
+												   &resolver) ;	// 実呼出し枠で区切った最初の結果です
+	budget.recordOffset = 8U ;
+	budget.maximumRelations = 4U ;
+	auto compactLast = lookupSignedIndexRecords( snapshot, active, active, present, budget, NOW,
+												&resolver) ;	// 末尾で一致した行を含む結果です
+	DRIVERCRATE_EXPECT(
+		context,
+		compactFirst.lookup && compactLast.lookup &&
+			compactFirst.error == static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_NOT_FOUND)) &&
+			compactFirst.lookup->progress().completedRecords == 8U &&
+			compactFirst.lookup->progress().stopReason == IndexLookupStopReason::CALL_BUDGET &&
+			compactLast.lookup->progress().completedRecords == 1U && resolver.calls == 34000U) ;
+	// 元の連続prefixが得られたときだけ末尾の一致と全公開IDの凍結を検査する
+	if( compactFirst.lookup && compactLast.lookup) {
+		const std::array batches{std::move( *compactFirst.lookup),
+								 // 同一署名索引の連続範囲です
+								 std::move( *compactLast.lookup)} ;
+		const auto		 frozen = signed_index_acquisition_detail::Access::freezeFixture(
+			  snapshot, active, batches, NOW) ;	// 通常と同じ凍結結果です
+		DRIVERCRATE_EXPECT( context, frozen.lookup &&
+										frozen.lookup->progress().processedPublicIds == 34000U &&
+										frozen.lookup->progress().definitiveNoRelationIds == 0U &&
+										frozen.lookup->relations().size() == 14U) ;
+		// 診断の境界の元位置と、同じrecordに残った末尾の正の一致を照合する
+		if( frozen.lookup && frozen.lookup->relations().size() == 14U) {
+			const auto relations = frozen.lookup->relations() ;	// 確認済みの不変照合結果です
+			DRIVERCRATE_EXPECT( context,
+							   relations[0].publicIdIndex == 0U &&
+								   relations[0].additionalMissingPropertyIds == 1U &&
+								   relations[1].additionalMissingPropertyIds == 0U &&
+								   relations[2].additionalMissingPropertyIds == 0U &&
+								   relations[3].error == static_cast<NativeError>( E_ACCESSDENIED) &&
+								   relations[3].additionalMissingPropertyIds == 0U &&
+								   relations[4].publicIdIndex == 5U &&
+								   relations[4].additionalMissingPropertyIds == 3994U) ;
+			DRIVERCRATE_EXPECT( context,
+							   relations[12].recordIndex == 8U &&
+								   relations[12].additionalMissingPropertyIds == 1998U &&
+								   !relations[12].deviceIdentity &&
+								   relations.back().publicIdIndex == 1999U &&
+								   relations.back().state == IndexRecordMatchState::MATCHED &&
+								   relations.back().deviceIdentity == present.front()) ;
 		}
 	}
 }

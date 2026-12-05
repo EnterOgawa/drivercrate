@@ -2,7 +2,7 @@
 /**
  * @file inf_dependency_native_api_tests.cpp
  * @brief 架空OS・署名・Storeと実fileでnative障害を再現する専用試験
- * @version 01.25.00
+ * @version 01.28.00
  * @date 2026/10/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -53,6 +53,9 @@
  * Ver.01.23.00 Shunji Ogawa  2026/11/24  USB BluetoothとPCIの機器設定宣言の型と所有節を回帰
  * Ver.01.24.00 Shunji Ogawa  2026/11/24  USB Bluetoothの共有作用を元INFの写しで回帰
  * Ver.01.25.00 Shunji Ogawa  2026/11/24  同梱WinUSBの元作用とサービス実体の正負対照を追加
+ * Ver.01.26.00 Shunji Ogawa  2026/11/29  同梱PCI ASPMの四参照と機器相対レジストリ作用を回帰
+ * Ver.01.27.00 Shunji Ogawa  2026/11/29  標準PCIブリッジの全作用と稼働中の起動サービスを回帰
+ * Ver.01.28.00 Shunji Ogawa  2026/12/03  標準音声INFの読取り境界と実機の確認入口を追加
  * </pre>
  *
  * @note この専用targetではtrust／OS APIを全て架空化する。実署名・実device・導入の測定ではない
@@ -83,10 +86,12 @@
 #include <future>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace drivercrate {
@@ -1369,6 +1374,110 @@ void scopedBluetoothUsbEdges( TestContext &context)
 	changed						  = edges ;
 	changed.back().sourceIdentity = 1U ;
 	DRIVERCRATE_EXPECT( context, !matchScopedBluetoothUsbReferencesForTest( changed, seeds, 1U)) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief ネットワークの元選択からPCI ASPMへの四参照と同梱文書の区別を確認する
+ * @param[in,out] context 同じプロセスの試験集計
+ * @note 文書識別子と元選択節は架空。署名や端末状態は参照しない
+ */
+//------------------------------------------------------------------------------
+void scopedNetPciAspmEdges( TestContext &context)
+{
+	using Directive = InfDependencyDirective ;	// 原文の二種類の参照
+	using State		= InfDependencyState ;		// 同梱由来の解決状態を区別する
+	using Reason	= InfDependencyReason ;		// 解決の根拠又は拒否理由
+	using inf_dependency_native_detail::matchesScopedNetPciAspmReferences ;
+	constexpr std::uint64_t ROOT	 = 1U ;					// 架空の元配布文書
+	constexpr std::uint64_t MACHINE	 = 2U ;					// 架空のmachine.inf
+	constexpr std::uint64_t PCI		 = 3U ;					// 架空のpci.inf
+	constexpr auto			SELECTED = L"Install.NTamd64" ;	// 正規装飾を選択済みの基本節
+	constexpr auto			HARDWARE = L"PciASPMOptIn.HW" ;	// 同梱間の明示転送先
+	// 指定したIDに合わせて全辺を作る。役割の衝突の試行でも、各辺には指定IDを一貫して使う
+	const auto makeEdges = []( std::uint64_t root, std::uint64_t machine, std::uint64_t pci) {
+		return std::array<InfDependencyEdge, 4U>{{
+			{root, SELECTED, L"machine.inf", Directive::INCLUDE, State::RESOLVED_SYSTEM,
+			 Reason::NONE, machine, 1U},
+			{root, L"Install.NTamd64.HW", HARDWARE, Directive::NEEDS, State::RESOLVED_SYSTEM,
+			 Reason::NONE, machine, 1U},
+			{machine, HARDWARE, L"pci.inf", Directive::INCLUDE, State::RESOLVED_SYSTEM,
+			 Reason::NONE, pci, 1U},
+			{machine, HARDWARE, HARDWARE, Directive::NEEDS, State::RESOLVED_SYSTEM, Reason::NONE,
+			 pci, 1U},
+		}} ;
+	} ;
+	const auto edges = makeEdges( ROOT, MACHINE, PCI) ;	// 選択の二辺と同梱間の二辺
+	// 正例と個別改変の呼出しに、同じ選択と同じ文書の組を借用する
+	const auto accepts = []( std::span<const InfDependencyEdge> candidate) {
+		return matchesScopedNetPciAspmReferences( candidate, ROOT, MACHINE, PCI, SELECTED) ;
+	} ;
+
+	DRIVERCRATE_EXPECT( context, accepts( edges)) ;
+	auto changed = edges ;	// 正例から毎回一条件を変える作業値
+	std::ranges::reverse( changed) ;
+	DRIVERCRATE_EXPECT( context, accepts( changed)) ;
+	// 四つの辺を一つずつ欠落、又は他の正規辺と重複させ、完全な集合を要求する
+	for( std::size_t index = 0U; index < edges.size(); ++index) {
+		auto missing = std::vector( edges.begin(), edges.end()) ;	// 一辺だけを外した候補集合
+		missing.erase( missing.begin() + static_cast<std::ptrdiff_t>( index)) ;
+		DRIVERCRATE_EXPECT( context, !accepts( missing)) ;
+		changed		   = edges ;
+		changed[index] = edges[(index + 1U) % edges.size()] ;
+		DRIVERCRATE_EXPECT( context, !accepts( changed)) ;
+	}
+
+	auto surplus = std::vector( edges.begin(), edges.end()) ;	// 正例の全辺に別の元参照を加える
+	surplus.push_back( {ROOT, SELECTED, L"other.inf", Directive::INCLUDE, State::RESOLVED_SYSTEM,
+					   Reason::NONE, 4U, 1U}) ;
+	DRIVERCRATE_EXPECT( context, !accepts( surplus)) ;
+	changed						  = edges ;
+	changed.back().candidateCount = 2U ;
+	DRIVERCRATE_EXPECT( context, !accepts( changed)) ;
+	changed						  = edges ;
+	changed.back().candidateCount = 0U ;
+	DRIVERCRATE_EXPECT( context, !accepts( changed)) ;
+	changed				  = edges ;
+	changed.back().reason = Reason::AMBIGUOUS ;
+	DRIVERCRATE_EXPECT( context, !accepts( changed)) ;
+	changed				 = edges ;
+	changed.back().state = State::RESOLVED_PACKAGE ;
+	DRIVERCRATE_EXPECT( context, !accepts( changed)) ;
+	changed						 = edges ;
+	changed.back().sourceSection = L"PciASPMOptIn.Services" ;
+	DRIVERCRATE_EXPECT( context, !accepts( changed)) ;
+	changed					  = edges ;
+	changed[1U].sourceSection = L"Other.NTamd64.HW" ;
+	DRIVERCRATE_EXPECT( context, !accepts( changed)) ;
+	changed				  = edges ;
+	changed.back().target = L"Other.HW" ;
+	DRIVERCRATE_EXPECT( context, !accepts( changed)) ;
+	changed						  = edges ;
+	changed.back().sourceIdentity = ROOT ;
+	DRIVERCRATE_EXPECT( context, !accepts( changed)) ;
+	changed						  = edges ;
+	changed.back().targetIdentity = ROOT ;
+	DRIVERCRATE_EXPECT( context, !accepts( changed)) ;
+	changed					 = edges ;
+	changed.back().directive = Directive::INCLUDE ;
+	DRIVERCRATE_EXPECT( context, !accepts( changed)) ;
+	DRIVERCRATE_EXPECT(
+		context, !matchesScopedNetPciAspmReferences( edges, ROOT, MACHINE, PCI, L"Other.NTamd64")) ;
+
+	constexpr std::array<std::array<std::uint64_t, 3U>, 6U> INVALID_IDS{{
+		{0U, MACHINE, PCI},
+		{ROOT, 0U, PCI},
+		{ROOT, MACHINE, 0U},
+		{ROOT, ROOT, PCI},
+		{ROOT, MACHINE, ROOT},
+		{ROOT, MACHINE, MACHINE},
+	}} ; // 元文書、転送元、転送先のいずれかがないか、二つの役割が衝突する
+	// 全ての無効なID組で、整合するように作った辺でも拒否する
+	for( const auto &ids : INVALID_IDS) {
+		DRIVERCRATE_EXPECT( context,
+						   !matchesScopedNetPciAspmReferences( makeEdges( ids[0], ids[1], ids[2]),
+															  ids[0], ids[1], ids[2], SELECTED)) ;
+	}
 }
 
 //------------------------------------------------------------------------------
@@ -4194,6 +4303,355 @@ void projectionScopeCases( TestContext &context)
 
 //------------------------------------------------------------------------------
 /**
+ * @brief PCI ASPMの二つの同梱文書と機器相対の全行を読み取り専用の対照で確認する
+ * @param[in,out] context 同じプロセスの試験集計
+ * @note 架空文書の読取りだけを許可し、端末のキーやサービスに接続しない
+ */
+//------------------------------------------------------------------------------
+void typedNetPciAspmInboxCases( TestContext &context)
+{
+	using Context	= SystemInfContext ;									// 到達節とデータの相対文脈
+	using Sections	= std::map<std::wstring, std::vector<SystemInfRow>> ;	// 同じ文書の全節と元行
+	using Documents = std::map<std::uint64_t, Sections> ;					// 文書ID単位の架空原文
+	static constexpr std::uint64_t MACHINE			= 2U ;					// 架空の転送元文書
+	static constexpr std::uint64_t PCI				= 3U ;					// 架空の転送先文書
+	constexpr std::uint64_t		   OTHER			= 4U ;					// 同名節がある別の文書
+	constexpr std::size_t		   GRAPH_REFERENCES = 4U ;					// 元IncludeとNeedsの全辺数
+	constexpr auto				   HARDWARE			= L"PciASPMOptIn.HW" ;	// 二文書の元HW節
+	constexpr auto				   REGISTRY = L"PciASPMOptIn.RegHW" ;		// PCI文書の元相対データ節
+	const std::array			   seeds{
+		  SystemInfSection{MACHINE, HARDWARE, Context::HARDWARE, Context::HARDWARE, {}},
+		  SystemInfSection{PCI, HARDWARE, Context::HARDWARE, Context::HARDWARE, {}},
+	  } ; // 既に元graphから同梱として解決した二つの入口
+	const SystemInfRow	   registryRow{0U,
+									   {},
+									   {L"HKR", L"e5b3b5ac-9725-4f78-963f-03dfb1d828c7", L"ASPMOptIn",
+										L"0x10001", L"1"}} ;	// 機器キーの単独DWORD行
+	const SystemInfSection registrySection{
+		PCI, REGISTRY, Context::REGISTRY, Context::HARDWARE, {}} ;	// 元HWから到達するPCIデータ
+	const Documents original{
+		{MACHINE,
+		 {{HARDWARE, {{0U, L"Include", {L"pci.inf"}}, {1U, L"Needs", {HARDWARE}}}},
+		  {L"Other.HW", {}}}},
+		{PCI, {{HARDWARE, {{0U, L"AddReg", {REGISTRY}}}}, {REGISTRY, {registryRow}}}},
+		{OTHER, {{HARDWARE, {{0U, L"AddReg", {REGISTRY}}}}, {REGISTRY, {registryRow}}}},
+	} ; // 未到達節と別文書にも行を置き、読取りで由来を作り替えない
+	const std::array expected{
+		SystemInfEffect{seeds[0], original.at( MACHINE).at( HARDWARE)[0]},
+		SystemInfEffect{seeds[0], original.at( MACHINE).at( HARDWARE)[1]},
+		SystemInfEffect{seeds[1], original.at( PCI).at( HARDWARE)[0]},
+		SystemInfEffect{registrySection, registryRow},
+	} ; // 四作用の元文書、文脈、行番号、全fieldを保つ
+
+	// 一試行の元節、行と期待を借用し、許可時の全作用と拒否時の空結果を照合する
+	const auto check = [&]( std::string_view trial, const Documents &source,
+						   std::span<const SystemInfSection> selection, bool accepted,
+						   std::uint64_t machine = MACHINE, std::uint64_t pci = PCI,
+						   std::uint64_t wifi = 0U) {
+		std::size_t		   registryRows{} ;	// 機器相対データが消費した元予算
+		std::size_t		   legacyCalls{} ;	// 旧読取検査に委譲した行数
+		std::size_t		   foreignCalls{} ;	// この作用にない実体又はサービス照会の回数
+		SystemInfEffectApi api ;			// 架空文書以外を読まない一試行用の操作表
+		api.registryRows			  = &registryRows ;
+		api.graphReferences			  = GRAPH_REFERENCES ;
+		api.netPciAspmMachineDocument = machine ;
+		api.netPciAspmPciDocument	  = pci ;
+		api.wifiBusInboxDocument	  = wifi ;
+		// 借用した原文から、同じ文書に属する指定節の全行を返す
+		api.read = [&source]( const SystemInfSection	   &section,
+							 std::vector<SystemInfRow> &rows) -> NativeError {
+			const auto document = source.find( section.document) ;	// 指示された元文書
+			// 登録外の文書からは元行を補完しない
+			if( document == source.end()) {
+				return E_INVALIDARG ;
+			}
+
+			const auto part = document->second.find( section.name) ;	// 同じ文書の指定節
+			// 同じ名前の別文書の節や暗黙の空節へ進まない
+			if( part == document->second.end()) {
+				return HRESULT_FROM_WIN32( ERROR_SECTION_NOT_FOUND) ;
+			}
+
+			rows = part->second ;
+			return 0U ;
+		} ;
+		// いずれの試行でも作用を別バイナリや実サービスへ結び直さない
+		api.module = [&foreignCalls]( std::uint64_t, std::wstring_view) -> NativeError {
+			++foreignCalls ;
+			return E_NOTIMPL ;
+		} ;
+		api.service = [&foreignCalls]( std::wstring_view, SystemServiceEvidence &) -> NativeError {
+			++foreignCalls ;
+			return E_NOTIMPL ;
+		} ;
+		// 無効時の従来経路も含め、検査の書込みや成功の補完を行わない
+		api.legacyRegistry = [&legacyCalls]( const SystemInfEffect &, bool) -> NativeError {
+			++legacyCalls ;
+			return E_NOTIMPL ;
+		} ;
+
+		SystemInfEffects result ;		// 全原文の条件が成立した場合だけ返る作用
+		std::uint32_t	 stage{} ;		// 最初の固定拒否地点
+		std::uint32_t	 observed{} ;	// 元診断の固定補足値
+		const auto		 error =
+			// 型付き検査結果
+			inspectSystemInfEffects( selection, api, result, stage, observed) ;
+		context.expect( (error == 0U) == accepted, trial, __FILE__, __LINE__) ;
+		DRIVERCRATE_EXPECT(
+			context, foreignCalls == 0U && result.copySections.empty() && result.services.empty() &&
+						 result.wifiBusFilterDocument == 0U && !result.delayedRegistration) ;
+		// 正例は原辺と追加AddReg参照を保持し、専用の一行だけを既存の結果形式で返す
+		if( accepted) {
+			DRIVERCRATE_EXPECT( context, stage == 0U && observed == 0U && legacyCalls == 0U &&
+											registryRows == 1U &&
+											result.references == GRAPH_REFERENCES + 1U &&
+											std::ranges::is_permutation( result.effects, expected)) ;
+		} else {
+			DRIVERCRATE_EXPECT( context, result.effects.empty() && result.references == 0U) ;
+			DRIVERCRATE_EXPECT( context, legacyCalls == (machine == 0U && pci == 0U ? 1U : 0U)) ;
+		}
+	} ;
+
+	check( "qualified documents and complete rows", original, seeds, true) ;
+	const std::array reversed{seeds[1], seeds[0]} ;	// 別の到達順でも元作用は同じ
+	check( "reversed seed order", original, reversed, true) ;
+	check( "missing machine seed", original, std::span{seeds}.last( 1U), false) ;
+	check( "missing pci seed", original, std::span{seeds}.first( 1U), false) ;
+	check( "missing machine qualification", original, seeds, false, 0U, PCI) ;
+	check( "missing pci qualification", original, seeds, false, MACHINE, 0U) ;
+	check( "both qualifications disabled", original, seeds, false, 0U, 0U) ;
+	check( "one document for both roles", original, seeds, false, MACHINE, MACHINE) ;
+	check( "machine also qualified for Wi-Fi", original, seeds, false, MACHINE, PCI, MACHINE) ;
+	check( "pci also qualified for Wi-Fi", original, seeds, false, MACHINE, PCI, PCI) ;
+
+	auto selection		  = seeds ;	// 元作用の由来又はHW文脈だけを変える対照
+	selection[1].document = OTHER ;
+	check( "pci rows from another document", original, selection, false) ;
+	selection		   = seeds ;
+	selection[1].scope = Context::DEVICE ;
+	check( "pci hardware section in device scope", original, selection, false) ;
+	selection			 = seeds ;
+	selection[1].context = Context::DEVICE ;
+	check( "pci hardware section in device context", original, selection, false) ;
+	const std::array unrelated{
+		seeds[0],
+		seeds[1],
+		SystemInfSection{MACHINE, L"Other.HW", Context::HARDWARE, Context::HARDWARE, {}},
+	} ; // 同一文書に存在するが今回の転送に不属の空節
+	check( "additional machine section", original, unrelated, false) ;
+
+	auto changed = original ;	// 原文の行だけを個別に改変する対照
+	changed.at( MACHINE).at( HARDWARE).pop_back() ;
+	check( "missing machine Needs", changed, seeds, false) ;
+	changed											   = original ;
+	changed.at( MACHINE).at( HARDWARE).front().values[0] = L"other.inf" ;
+	check( "different machine Include", changed, seeds, false) ;
+	changed											  = original ;
+	changed.at( MACHINE).at( HARDWARE).back().values[0] = L"Other.HW" ;
+	check( "different machine Needs", changed, seeds, false) ;
+	changed = original ;
+	changed.at( MACHINE).at( HARDWARE).push_back( {2U, L"Needs", {HARDWARE}}) ;
+	check( "duplicate machine Needs", changed, seeds, false) ;
+	changed = original ;
+	changed.at( PCI).at( HARDWARE).clear() ;
+	check( "missing pci AddReg", changed, seeds, false) ;
+	changed										   = original ;
+	changed.at( PCI).at( HARDWARE).front().values[0] = L"Other.RegHW" ;
+	changed.at( PCI).emplace( L"Other.RegHW", std::vector{registryRow}) ;
+	check( "pci AddReg to another valid section", changed, seeds, false) ;
+	changed = original ;
+	changed.at( PCI).at( HARDWARE).front().values.push_back( REGISTRY) ;
+	check( "duplicate pci AddReg reference", changed, seeds, false) ;
+	changed = original ;
+	changed.at( PCI).at( REGISTRY).clear() ;
+	check( "missing pci data row", changed, seeds, false) ;
+	changed = original ;
+	changed.at( PCI).at( REGISTRY).push_back( registryRow) ;
+	changed.at( PCI).at( REGISTRY).back().ordinal = 1U ;
+	check( "duplicate pci data row", changed, seeds, false) ;
+	changed										 = original ;
+	changed.at( PCI).at( REGISTRY).front().ordinal = 1U ;
+	check( "incorrect data row ordinal", changed, seeds, false) ;
+	changed									 = original ;
+	changed.at( PCI).at( REGISTRY).front().key = L"Value" ;
+	check( "named pci data row", changed, seeds, false) ;
+	changed = original ;
+	changed.at( PCI).at( REGISTRY).front().values.push_back( L"extra") ;
+	check( "additional data field", changed, seeds, false) ;
+
+	constexpr std::array DATA_CHANGES{
+		std::pair{0U, L"HKLM"},
+		std::pair{1U, L"Shared\\Configuration"},
+		std::pair{2U, L"UpperFilters"},
+		std::pair{3U, L"0"},
+		std::pair{4U, L"0"},
+	} ; // 共有root、subkey、別作用、型、DWORD値を一つずつ変える
+	// 変更していない四つの元fieldに依存して改変を受理しない
+	for( const auto &[index, value] : DATA_CHANGES) {
+		changed											   = original ;
+		changed.at( PCI).at( REGISTRY).front().values[index] = value ;
+		check( "modified pci data field " + std::to_string( index), changed, seeds, false) ;
+	}
+
+	changed										   = original ;
+	changed.at( PCI).at( REGISTRY).front().values[3] = L"0x10003" ;
+	check( "additional DWORD flag", changed, seeds, false) ;
+	changed										   = original ;
+	changed.at( PCI).at( REGISTRY).front().values[3] = L"0x4" ;
+	check( "registry delete flag", changed, seeds, false) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 標準PCIブリッジの全作用と現在の起動サービスの照合を架空APIで検証します
+ * @param[in,out] context 同一試験プロセスの集計です
+ * @note 実端末、Driver Store、SCMにアクセスしません
+ */
+//------------------------------------------------------------------------------
+void typedPciBridgeInboxCases( TestContext &context)
+{
+	using Context					 = SystemInfContext ;
+	using Stage						 = SystemInfDiagnosticStage ;
+	using SectionRows				 = std::map<std::wstring, std::vector<SystemInfRow>> ;
+	constexpr Stage			ACCEPTED = static_cast<Stage>( 0U) ;	// 成功時は拒否段階を設定しません
+	constexpr std::uint64_t MACHINE	 = 2U ;							// 署名確認済みの架空委譲元です
+	constexpr std::uint64_t PCI		 = 3U ;							// 署名確認済みの架空実装文書です
+	const std::array		selected{
+		   SystemInfSection{MACHINE, L"PCI_DRV", Context::DEVICE, Context::DEVICE, {}},
+		   SystemInfSection{MACHINE, L"PCI_DRV.HW", Context::HARDWARE, Context::HARDWARE, {}},
+		   SystemInfSection{MACHINE, L"PCI_DRV.Services", Context::SERVICES, Context::SERVICES, {}},
+		   SystemInfSection{PCI, L"PCI_BRIDGE", Context::DEVICE, Context::DEVICE, {}},
+		   SystemInfSection{PCI, L"PCI_BRIDGE.HW", Context::HARDWARE, Context::HARDWARE, {}},
+		   SystemInfSection{PCI, L"PCI_BRIDGE.Services", Context::SERVICES, Context::SERVICES, {}},
+	   } ; // 元graphで一意に解決した三つの文脈です
+	const SectionRows machine{
+		{L"PCI_DRV", {{0U, L"Include", {L"pci.inf"}}, {1U, L"Needs", {L"PCI_BRIDGE"}}}},
+		{L"PCI_DRV.HW", {{0U, L"Include", {L"pci.inf"}}, {1U, L"Needs", {L"PCI_BRIDGE.HW"}}}},
+		{L"PCI_DRV.Services",
+		 {{0U, L"Include", {L"pci.inf"}}, {1U, L"Needs", {L"PCI_BRIDGE.Services"}}}},
+	} ; // 委譲元は機器や共有サービスへ直接作用しません
+	const SectionRows pci{
+		{L"PCI_BRIDGE", {{0U, L"CopyFiles", {L"PCI_COPYFILES"}}}},
+		{L"PCI_BRIDGE.HW", {{0U, L"AddReg", {L"PCI_BRIDGE_HW.AddReg"}}}},
+		{L"PCI_BRIDGE_HW.AddReg",
+		 {{0U, {}, {L"HKR", L"", L"UINumberDescFormat", L"", L"Slot %1!u!"}},
+		  {1U, {}, {L"HKR", L"DMA Management", L"RemappingSupported", L"0x00010001", L"1"}}}},
+		{L"PCI_BRIDGE.Services",
+		 {{0U, L"AddService", {L"pci", L"0x2", L"pci_ServiceInstallSection"}}}},
+		{L"pci_ServiceInstallSection",
+		 {{0U, L"DisplayName", {L"Sample PCI driver"}},
+		  {1U, L"ServiceType", {L"1"}},
+		  {2U, L"StartType", {L"0"}},
+		  {3U, L"ErrorControl", {L"3"}},
+		  {4U, L"ServiceBinary", {L"%12%\\pci.sys"}},
+		  {5U, L"LoadOrderGroup", {L"Boot Bus Extender"}},
+		  {6U, L"AddReg", {L"pci_ServiceInstallSection_AddReg"}}}},
+		{L"pci_ServiceInstallSection_AddReg",
+		 {{0U, {}, {L"HKR", L"", L"Tag", L"0x10001", L"3"}},
+		  {1U, {}, {L"HKR", L"Parameters", L"PnpAsyncNewDevices", L"0x10001", L"1"}}}},
+	} ; // 同じWindows文書に閉じる機器設定、起動サービス、配備先です
+
+	PSECURITY_DESCRIPTOR raw{} ;	// Windowsが割り当てる架空サービスの記述子です
+	// 正例の保護情報をWindowsと同じ表現で生成できなければ試験を失敗させます
+	if( !ConvertStringSecurityDescriptorToSecurityDescriptorW(
+		   L"O:BAG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;WD)", SDDL_REVISION_1, &raw, nullptr)) {
+		throw std::runtime_error( "PCI bridge service SD fixture rejected") ;
+	}
+
+	const std::unique_ptr<void, decltype( &LocalFree)> sd( raw,
+														 LocalFree) ;	// 記述子を例外時も解放します
+	const auto bytes = static_cast<const std::byte *>( sd.get()) ;		// 記述子の全バイトを複製します
+	SystemServiceEvidence live ;										// 検査中だけ借用する変更前の架空SCM構成です
+	live.name		  = L"pci" ;
+	live.type		  = SERVICE_KERNEL_DRIVER ;
+	live.start		  = SERVICE_BOOT_START ;
+	live.errorControl = SERVICE_ERROR_CRITICAL ;
+	live.tag		  = 3U ;
+	live.binary		  = L"\\SystemRoot\\System32\\drivers\\pci.sys" ;
+	live.group		  = L"Boot Bus Extender" ;
+	live.display	  = L"Localized PCI description" ;
+	live.security.assign( bytes, bytes + GetSecurityDescriptorLength( sd.get())) ;
+
+	// 各試行で原文と元サービスを同期借用し、外部操作には進みません
+	const auto check = [&]( const SectionRows &terminal, const SystemServiceEvidence &service,
+						   Stage expected, bool qualify) {
+		std::size_t		   rows{} ;			// 共有するレジストリ行数です
+		std::size_t		   fileReads{} ;	// 現用と宣言の署名付き同梱SYS照合数です
+		SystemInfEffectApi api ;			// 架空文書と固定観測だけを返すAPIです
+		api.graphReferences			 = 12U ;
+		api.registryRows			 = &rows ;
+		api.pciBridgeMachineDocument = qualify ? MACHINE : 0U ;
+		api.pciBridgePciDocument	 = qualify ? PCI : 0U ;
+		api.read					 = [&]( const SystemInfSection	 &section,
+					   std::vector<SystemInfRow> &output) -> NativeError {
+			// 同名でも署名確認を終えた二文書に属さない節は読みません
+			if( section.document != MACHINE && section.document != PCI) {
+				return E_INVALIDARG ;
+			}
+
+			const auto &document =
+				// 原文の所有元です
+				section.document == MACHINE ? machine : terminal ;
+			const auto found = document.find( section.name) ;	// 実在する同名節だけを使用します
+			// 欠けた節を同名の別文書や空節で補いません
+			if( found == document.end()) {
+				return HRESULT_FROM_WIN32( ERROR_SECTION_NOT_FOUND) ;
+			}
+
+			output = found->second ;
+			return 0U ;
+		} ;
+		// 元証拠にないモジュールの照会は失敗を返します
+		api.module = [&]( std::uint64_t document, std::wstring_view value) -> NativeError {
+			++fileReads ;
+			return document == PCI && (value == L"%12%\\pci.sys" ||
+									   value == L"\\SystemRoot\\System32\\drivers\\pci.sys")
+					   ? 0U
+					   : E_INVALIDARG ;
+		} ;
+		// 正確なサービス名を使う場合だけ、同じ試行の現在観測を返します
+		api.service = [&]( std::wstring_view name, SystemServiceEvidence &output) -> NativeError {
+			// 別の既存サービスへの転用を拒否します
+			if( name != L"pci") {
+				return E_INVALIDARG ;
+			}
+
+			output = service ;
+			return 0U ;
+		} ;
+		// 専用検査で全行を確かめるため、従来のregistry許可へ委譲すれば失敗とします
+		api.legacyRegistry = []( const SystemInfEffect &, bool) -> NativeError { return E_NOTIMPL ; } ;
+
+		SystemInfEffects result ;		// 成功した場合だけ全作用を受け取ります
+		std::uint32_t	 stage{} ;		// 最初の固定診断値です
+		std::uint32_t	 observed{} ;	// 診断に付属する有限値です
+		// 架空APIで元選択の作用を読み取った診断値です
+		const auto		 error = inspectSystemInfEffects( selected, api, result, stage, observed) ;
+		DRIVERCRATE_EXPECT( context, stage == static_cast<std::uint32_t>( expected)) ;
+		// 正例では現用と元宣言の両方を同じCATへ結び、全相対行とコピー元を残します
+		if( expected == ACCEPTED) {
+			DRIVERCRATE_EXPECT( context, error == 0U && fileReads == 2U && rows == 4U &&
+											result.services == std::vector{live} &&
+											result.copySections == std::vector{selected[3]}) ;
+		} else {
+			DRIVERCRATE_EXPECT( context, error != 0U && fileReads == 0U && rows == 0U &&
+											result.effects.empty() && result.services.empty()) ;
+		}
+	} ;
+
+	check( pci, live, ACCEPTED, true) ;
+	check( pci, live, Stage::SERVICE, false) ;
+	auto changed = pci ;	// 同名の原作用へ余分な行を追加する対照です
+	changed.at( L"pci_ServiceInstallSection_AddReg")
+		.push_back( {2U, {}, {L"HKR", L"Parameters", L"Extra", L"0x10001", L"1"}}) ;
+	check( changed, live, Stage::REGISTRY, true) ;
+	auto different	= live ;	// 稼働サービスの開始方法だけが異なる対照です
+	different.start = SERVICE_DEMAND_START ;
+	check( pci, different, Stage::SERVICE_SNAPSHOT, true) ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 同梱WinUSBの三選択節、相対値およびサービス実体を同じ文書で要求することを確認します
  * @param[in,out] context 同じ試験processの集計です
  * @note 文書と実体の証拠を架空化し、端末のサービス設定を読み取らずに検査します
@@ -4800,6 +5258,162 @@ int referenceSystemMedia( const bool camera = false)
 	return error != 0U ? 1 : 0 ;
 }
 
+//------------------------------------------------------------------------------
+/**
+ * @brief 標準音声INFの不在、別位置の同名、署名拒否が内容検査を呼ばないことを確認します
+ * @param[in,out] context この試験の合否集計です
+ */
+//------------------------------------------------------------------------------
+void protectedAudioRejections( TestContext &context)
+{
+	// 不在、System32の競合、標準位置の署名不成立をそれぞれ独立した保護領域で確認します
+	for( const auto expected :
+		{HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND), HRESULT_FROM_WIN32( ERROR_DUP_NAME),
+		 HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED)}) {
+		Fixture fixture( Fault::NONE) ;	// 架空Windowsだけを所有します
+		// 競合には標準位置を照会する前に拒否できる通常ファイルを用意します
+		if( expected == HRESULT_FROM_WIN32( ERROR_DUP_NAME)) {
+			static_cast<void>( fixture.file( L"windows\\System32\\wdmaudio.inf", "synthetic")) ;
+		}
+
+		// 署名拒否では標準位置の不在と同じ分岐を通らないようにします
+		if( expected == HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED)) {
+			static_cast<void>( fixture.file( L"windows\\INF\\wdmaudio.inf", "synthetic")) ;
+		}
+
+		std::size_t						  reads{} ;			// 内容確認が呼ばれた回数です
+		std::size_t						  signatures{} ;	// 架空署名照会の回数です
+		inf_dependency_native_detail::Api api ;				// この保護領域だけを使う代替APIです
+		api.version			 = fixture.api.version ;
+		api.windowsDirectory = fixture.api.windowsDirectory ;
+		api.infSignature	 = [&signatures]( const auto &, auto &) -> NativeError {
+			++signatures ;
+			return E_ACCESSDENIED ;
+		} ; // この試験の有限回数だけを借用します
+		api.catalogSignature = fixture.api.catalogSignature ;
+		api.driverStore		 = fixture.api.driverStore ;
+		auto scope =
+			// 同期内で固定します
+			inf_dependency_native_detail::Access::create( std::move( api)) ;
+		DRIVERCRATE_EXPECT( context, scope != nullptr) ;
+		// 架空表を確立できない場合は実Windowsを参照しません
+		if( !scope) {
+			continue ;
+		}
+
+		const auto error = inf_dependency_native_detail::inspectProtectedAudioInf(
+			fixture.workspace, [&reads]( const auto &, auto, auto) -> NativeError {
+				++reads ;
+				return 0U ;
+			}) ; // 拒否では同期の読取りへ到達しません
+		DRIVERCRATE_EXPECT( context, error == static_cast<NativeError>( expected) && reads == 0U) ;
+		DRIVERCRATE_EXPECT(
+			context, signatures == (expected == HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ? 1U : 0U)) ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 読取り終了時に別のStore対応先を返す対照を、実Windowsの署名と保護で検査します
+ * @param[in] workspace 標準音声INFを読み取る元保護領域です
+ * @param[in] windows 正常例が読み取った同じWindows起点です
+ * @param[in] store 正常例が読み取った同じ対応先です
+ * @return 内容確認に到達して再照合で異なる対応先を拒否した場合trueです
+ */
+//------------------------------------------------------------------------------
+bool protectedAudioStoreChange( const OfficialDownloadWorkspace &workspace,
+							   const std::wstring &windows, const std::wstring &store)
+{
+	std::size_t						  storeCalls{} ;	// 開始時と終了時の対応先照会回数です
+	std::size_t						  reads{} ;			// 内容確認へ到達した回数です
+	inf_dependency_native_detail::Api api ;				// 対応先の変化だけを注入する所有表です
+	api.version			 = []( auto &, auto &) -> NativeError { return E_UNEXPECTED ; } ;
+	api.windowsDirectory = [&windows]( std::wstring &value) {
+		value = windows ;
+		return NativeError{} ;
+	} ; // 同じ正常例のWindows起点だけを同期で借用します
+	api.infSignature = []( const std::wstring &path, SP_INF_SIGNER_INFO_W &signer) -> NativeError {
+		return SetupVerifyInfFileW( path.c_str(), nullptr, &signer)
+				   ? 0U
+				   : HRESULT_FROM_WIN32( GetLastError()) ;
+	} ; // 署名は実Windowsの結果を維持します
+	api.catalogSignature = []( const std::wstring &path, std::span<const std::wstring> members) {
+		return verifyOfficialCatalogMembers( path, members) ;
+	} ; // 同じ実CATとメンバーを照合します
+	api.driverStore = [&storeCalls, &store]( const auto &, std::wstring &value) {
+		value = store ;
+		// 第二の照会だけ別の対応先とし、Windowsの実登録は変更しません
+		if( ++storeCalls == 2U) {
+			value += L".changed" ;
+		}
+
+		return NativeError{} ;
+	} ; // 正常例の対応先とこの試験の回数だけを借用します
+	auto scope =
+		// 同期中だけ固定します
+		inf_dependency_native_detail::Access::create( std::move( api)) ;
+	// 試験表を確定できない場合は変更を注入した証拠を作りません
+	if( !scope) {
+		return false ;
+	}
+
+	const auto error = inf_dependency_native_detail::inspectProtectedAudioInf(
+		workspace, [&reads]( const auto &, auto, auto) -> NativeError {
+			++reads ;
+			return 0U ;
+		}) ; // 内容確認の後で変更したStore対応先を拒否します
+	return reads == 1U && storeCalls == 2U && error == HRESULT_FROM_WIN32( ERROR_FILE_INVALID) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 明示実行時だけ、実Windowsの標準音声INFを非実行で署名と登録先へ結びます
+ * @return 元バイトと対応Storeの照合、読取りと再照合の拒否確認が成功した場合0です
+ */
+//------------------------------------------------------------------------------
+int protectedAudioReadOnly()
+{
+	OfficialDownloadWorkspace workspace ;						// Windowsの信頼照会専用でファイルを作成しません
+	const std::wstring_view	  suffix = L"\\INF\\wdmaudio.inf" ;	// 正規Windows起点を分ける位置です
+	std::wstring			  windows ;							// 正常例で確認したWindows起点です
+	std::wstring			  originalStore ;					// 正常例で確認した対応Storeの位置です
+	std::size_t				  reads{} ;							// 元の同期読取りへ到達した回数です
+	std::size_t				  count{} ;							// 署名と同じ元バイトの長さです
+	const auto				  error = inf_dependency_native_detail::inspectProtectedAudioInf(
+		   workspace,
+		   [&]( const std::wstring &published, std::wstring_view store,
+			   std::span<const std::byte> bytes) -> NativeError {
+			   ++reads ;
+			   count = bytes.size() ;
+			   // 正規位置を確認した場合だけ再照合の対照に渡します
+			   if( count == 0U || !published.ends_with( suffix) || !store.ends_with( L"\\wdmaudio.inf") ||
+				  store == published) {
+				   return E_FAIL ;
+			   }
+
+			   windows		 = published.substr( 0U, published.size() - suffix.size()) ;
+			   originalStore = store ;
+			   return 0U ;
+		   }) ; // 長さ以外の端末固有情報を出しません
+	// 実Windowsで同じ原信頼に到達した後、読取り元の拒否が保たれることを確認します
+	const auto refusal =
+		error == 0U
+			? inf_dependency_native_detail::inspectProtectedAudioInf(
+				  workspace, []( const auto &, auto, auto) -> NativeError { return E_ABORT ; })
+			: error ;
+	const bool rejectedStoreChange =
+		error == 0U &&
+		protectedAudioStoreChange( workspace, windows,
+								  originalStore) ;	// 内容確認後のStore対応先の変化を拒否したか
+	std::cout << "AUDIO_INBOX_READONLY error=" << error << " reads=" << reads << " bytes=" << count
+			  << " callbackRejection=" << refusal << " storeChangeRejected=" << rejectedStoreChange
+			  << " realInstall=0\n" ;
+	return error == 0U && reads == 1U && refusal == static_cast<NativeError>( E_ABORT) &&
+				   rejectedStoreChange
+			   ? 0
+			   : 1 ;
+}
+
 } // namespace
 } // namespace drivercrate::test
 
@@ -4814,6 +5428,11 @@ int referenceSystemMedia( const bool camera = false)
 int main( int argc, char **argv)
 {
 	SetErrorMode( SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX) ;
+	// OS信頼の正常例は要求時だけ実行し、通常の人工API試験に混ぜません
+	if( argc == 2 && std::string_view( argv[1]) == "--audio-inbox-readonly") {
+		return drivercrate::test::protectedAudioReadOnly() ;
+	}
+
 	_set_abort_behavior( 0U, _WRITE_ABORT_MSG | _CALL_REPORTFAULT) ;
 #if defined( _DEBUG)
 	_CrtSetReportMode( _CRT_ASSERT, _CRTDBG_MODE_FILE) ;
@@ -4895,9 +5514,11 @@ int main( int argc, char **argv)
 		drivercrate::test::junction( context) ;
 		drivercrate::test::payloadObservation( context) ;
 		drivercrate::test::referenceOpenAbsence( context) ;
+		drivercrate::test::protectedAudioRejections( context) ;
 		drivercrate::test::needsRegistry( context) ;
 		drivercrate::test::legacyWifiBusEdges( context) ;
 		drivercrate::test::scopedBluetoothUsbEdges( context) ;
+		drivercrate::test::scopedNetPciAspmEdges( context) ;
 		drivercrate::test::scopedBluetoothUsbCopyCases( context) ;
 		drivercrate::test::scopedBluetoothUsbHardwareCases( context) ;
 		drivercrate::test::needsRegistryDiagnostics( context) ;
@@ -4907,6 +5528,8 @@ int main( int argc, char **argv)
 		drivercrate::test::typedSdBusCases( context) ;
 		drivercrate::test::typedMsPortsCases( context) ;
 		drivercrate::test::typedNvmeInboxCases( context) ;
+		drivercrate::test::typedNetPciAspmInboxCases( context) ;
+		drivercrate::test::typedPciBridgeInboxCases( context) ;
 		drivercrate::test::typedWinUsbInboxCases( context) ;
 		drivercrate::test::rangedStoragePowerCases( context) ;
 		drivercrate::test::storagePowerChangeCases( context) ;

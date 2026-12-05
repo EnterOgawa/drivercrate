@@ -2,7 +2,7 @@
 /**
  * @file official_seven_zip_tests.cpp
  * @brief 公式7z有限展開単体試験実装
- * @version 01.01.02
+ * @version 01.03.00
  * @date 2026/09/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -32,6 +32,8 @@
  * Ver.01.01.00 Shunji Ogawa  2026/11/03  有界large archiveと共有内容保持・標準serviceを接続
  * Ver.01.01.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.01.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.02.00 Shunji Ogawa  2026/11/29  保持枠内の複数solidと再展開を検証
+ * Ver.01.03.00 Shunji Ogawa  2026/12/01  solid一時領域と選択出力の保護用途を対照検証
  * </pre>
  *
  * @note 7-Zip 26.01で合成した非driver fixtureをBase64として保持します。Solid展開量判定はpacked dataを展開せず、過大時のfile非作成を確認しま
@@ -138,6 +140,12 @@ constexpr std::string_view SOLID_ARCHIVE_BASE64 =
 	"MPvQFyTT/rNwGIFAHj7mswbwKmIO9CmsPiYv1clSC3ZTnlwD7GWzub5DPDwDiWaiRoLZ/f1clxzjx"
 	"+cTCmq/Uv5WmlLoIZ+dLsvL/sU2lQc0u2Otf4+DUyVuOZiGFwaAvAEJZQAHCwEAASMDAQEFXQAQAA"
 	"AMfgoBiYAApQAA" ;
+
+// 24 byteと20 byteのCopyブロックを別々に持つ合成archive。両方のCRCを宣言します
+constexpr std::string_view TWO_COPY_FOLDERS_BASE64 =
+	"N3q8ryccAARQrGc7LAAAAAAAAABBAAAAAAAAANCZdeVBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFC"
+	"QkJCQkJCQkJCQkJCQkJCQkJCQgEEBgACCRgUAAcLAgABAQABAQAMGBQKAXasKT4n95+xAAAFAhEZ"
+	"AGEALgBpAG4AZgAAAGIALgBzAHkAcwAAAAAA" ;
 
 // Directory entryと配下fileの関係を検証する固定入力
 constexpr std::string_view DIRECTORY_ARCHIVE_BASE64 =
@@ -807,6 +815,94 @@ void testMappedSolidSession( TestContext &context)
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 同時には収まらないsolidを順に展開し、管理者と本人の同用途出力を比較する
+ * @param[in,out] context 元出力の保持、再展開、単独容量超過の集計先
+ */
+//------------------------------------------------------------------------------
+void testMappedSolidQuotaAcrossFolders( TestContext &context)
+{
+	std::vector<std::byte> archive ;	// 独立二ブロックを持つ固定fixture
+	DRIVERCRATE_EXPECT( context, decodeFixture( TWO_COPY_FOLDERS_BASE64, archive)) ;
+	OfficialSevenZipExtractionPolicy policy = POLICY ;	// 両ブロックをfile-backed経路に送る
+	policy.maximumSingleAllocationBytes		= 16U ;
+	policy.maximumMappedOutputBytes			= 40U ;
+	OfficialSevenZipSession reader ;	// 一方を解放して次を収容する共有reader
+	DRIVERCRATE_EXPECT( context, reader.initialize( archive, policy) == 0) ;
+	const auto entries = reader.entries() ;	// 二件の異なるブロックの元選択
+	DRIVERCRATE_EXPECT( context, entries.size() == 2U) ;
+	// 一覧の成立前は選択indexを構築しない
+	if( entries.size() != 2U) {
+		return ;
+	}
+
+	OfficialDownloadWorkspace workspace ;	// 両方の保存済み出力を保護する領域
+	DRIVERCRATE_EXPECT( context, workspace.initialize( L"mapped-solid-switch", 1644U) == 0) ;
+	const std::array first{entries[0].archiveIndex} ;	// 再要求する先頭ブロック
+	const std::array second{entries[1].archiveIndex} ;	// 累積では同時保持できない後続ブロック
+	std::vector<OfficialSevenZipEntry> output ;			// 今回保存された選択と検証hash
+	DRIVERCRATE_EXPECT( context,
+					   reader.extract( first, workspace, output) == 0 && output.size() == 1U) ;
+	DRIVERCRATE_EXPECT( context, reader.mappedPeakBytes() == policy.maximumMappedOutputBytes) ;
+	// 初回展開の成立前は出力hashを比較しない
+	if( output.size() != 1U) {
+		return ;
+	}
+
+	const auto firstHash = output.front().sha256 ;	// 先頭blockの元ファイルの検証hash
+	DRIVERCRATE_EXPECT( context,
+					   reader.extract( second, workspace, output) == 0 && output.size() == 1U) ;
+	DRIVERCRATE_EXPECT( context, reader.decodedBlockCount() == 2U) ;
+	DRIVERCRATE_EXPECT( context, verifyOfficialFileMetadata( workspace.path( entries[0].relativePath),
+														   {24U, firstHash}) == 0) ;
+
+	OfficialDownloadWorkspace repeated ;	// 同名の再要求を別の保護出力で受ける
+	DRIVERCRATE_EXPECT( context, repeated.initialize( L"mapped-solid-redecode", 1645U) == 0) ;
+	DRIVERCRATE_EXPECT( context,
+					   reader.extract( first, repeated, output) == 0 && output.size() == 1U) ;
+	DRIVERCRATE_EXPECT( context, output.size() == 1U && output.front().sha256 == firstHash &&
+									reader.decodedBlockCount() == 3U &&
+									reader.mappedPeakBytes() == policy.maximumMappedOutputBytes) ;
+
+	OfficialDownloadWorkspace inspected ;	// 本人用と管理者用の保存境界を分ける領域です
+	DRIVERCRATE_EXPECT( context,
+					   inspected.initialize( L"mapped-solid-inspection", 1647U,
+											OfficialWorkspaceMode::CURRENT_USER_INSPECTION) == 0) ;
+	OfficialSevenZipSession inspection ;	// 同じ原byteを本人モードで独立に開きます
+	DRIVERCRATE_EXPECT( context,
+					   inspection.initialize( archive, policy, {}, inspected.protectionMode()) == 0) ;
+	DRIVERCRATE_EXPECT( context, reader.extract( first, inspected, output) ==
+										static_cast<NativeError>( E_ACCESSDENIED) &&
+									output.empty() &&
+									!workspaceFileExists( inspected, entries[0].relativePath)) ;
+	DRIVERCRATE_EXPECT( context, inspection.extract( second, repeated, output) ==
+										static_cast<NativeError>( E_ACCESSDENIED) &&
+									output.empty() &&
+									!workspaceFileExists( repeated, entries[1].relativePath)) ;
+	DRIVERCRATE_EXPECT( context, inspection.decodedBlockCount() == 0U) ;
+	DRIVERCRATE_EXPECT( context,
+					   inspection.extract( first, inspected, output) == 0 && output.size() == 1U &&
+						   output.front().sha256 == firstHash &&
+						   inspection.mappedPeakBytes() == policy.maximumMappedOutputBytes) ;
+	OfficialSevenZipSession invalid ;	// 定義外modeを別用途で再試行しません
+	DRIVERCRATE_EXPECT(
+		context, invalid.initialize( archive, policy, {}, static_cast<OfficialWorkspaceMode>( -1)) ==
+						 static_cast<NativeError>( E_INVALIDARG) &&
+					 invalid.entries().empty()) ;
+
+	policy.maximumMappedOutputBytes = 39U ;
+	OfficialSevenZipSession limited ;	// 元データ自身は収まるが管理領域が収まらない独立reader
+	DRIVERCRATE_EXPECT( context, limited.initialize( archive, policy) == 0) ;
+	OfficialDownloadWorkspace rejected ;	// 単独上限超過時に空を維持する領域
+	DRIVERCRATE_EXPECT( context, rejected.initialize( L"mapped-solid-header", 1646U) == 0) ;
+	DRIVERCRATE_EXPECT( context,
+					   limited.extract( first, rejected, output) ==
+						   static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_FILE_TOO_LARGE))) ;
+	DRIVERCRATE_EXPECT( context, output.empty() && limited.decodedBlockCount() == 0U &&
+									!workspaceFileExists( rejected, entries[0].relativePath)) ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 固定入力と所有出力のmapping・保存失敗・回収だけを確認する
  * @param[in,out] context 架空fileだけのassertion集計先
  */
@@ -858,6 +954,7 @@ void testOwnedFileMapping( TestContext &context)
 void runOfficialSevenZipTests( TestContext &context)
 {
 	testMappedSolidSession( context) ;
+	testMappedSolidQuotaAcrossFolders( context) ;
 	testOwnedFileMapping( context) ;
 	testValidInspectionAndExtraction( context) ;
 	testEncryptionAndCodecRejection( context) ;

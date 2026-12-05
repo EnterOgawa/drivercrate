@@ -2,7 +2,7 @@
 /**
  * @file asus_system_identity.h
  * @brief ASUS公式support page用local system識別定義
- * @version 01.02.02
+ * @version 01.03.00
  * @date 2026/09/04
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -31,6 +31,7 @@
  * Ver.01.02.00 Shunji Ogawa  2026/09/24  公開model明示の非registry公式page要求を追加
  * Ver.01.02.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.02.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.03.00 Shunji Ogawa  2026/11/29  署名済み機種別ZIP用の基板観測を公開
  * </pre>
  *
  * @note Serial numberを読まず、SMBIOS表示名とWindows世代だけから固定ASUS support page要求を構築します。Hardware IDをnetworkへ送信
@@ -127,5 +128,17 @@ struct AsusSupportPageRequest {
 //------------------------------------------------------------------------------
 [[nodiscard]] NativeError readLocalAsusSupportPageRequest( AsusSupportPageRequest &request,
 														  bool					 &applicable) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief ASUSマザーボードの公開型番とクライアントOSの区分を端末内で確認します
+ * @param[out] request 対象機種の場合だけ確認した型番、OS、固定公式ページを持ちます
+ * @param[out] applicable ASUS製基板と有効な型番を確認できたときだけtrueです
+ * @return 観測または対象外は0、読取り失敗または必須値が不正なら元HRESULTです
+ * @note 完成機のSystemProductNameで基板型番を補わず、通信は行いません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError readLocalAsusBoardSupportPageRequest( AsusSupportPageRequest &request,
+															   bool					  &applicable) ;
 
 } // namespace drivercrate

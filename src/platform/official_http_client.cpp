@@ -2,7 +2,7 @@
 /**
  * @file official_http_client.cpp
  * @brief 公式配布元限定HTTP client実装
- * @version 01.37.00
+ * @version 01.45.00
  * @date 2026/09/23
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -85,6 +85,14 @@
  * Ver.01.35.00 Shunji Ogawa  2026/11/27  AMD検索の受信待ちと期限付き公式起点の失効判定を修正
  * Ver.01.36.00 Shunji Ogawa  2026/11/27  同元AMD配布への初回要求に公式参照元を送信
  * Ver.01.37.00 Shunji Ogawa  2026/11/28  固定した旧索引と個別期限索引の入口を区別
+ * Ver.01.38.00 Shunji Ogawa  2026/11/29  ASUS機種別ZIPの公式一覧を固定URLと転送なしの収集へ接続
+ * Ver.01.39.00 Shunji Ogawa  2026/11/29  公式一覧の固定URL構成を原観測の読戻しと共用
+ * Ver.01.40.00 Shunji Ogawa  2026/11/29  ASUS機種別ZIP署名索引の固定匿名取得を追加
+ * Ver.01.41.00 Shunji Ogawa  2026/11/29  二段リンク規約署名索引の固定匿名取得を追加
+ * Ver.01.42.00 Shunji Ogawa  2026/11/29  Catalog追加配布索引の固定匿名取得を追加
+ * Ver.01.43.00 Shunji Ogawa  2026/11/29  Catalog追加配布索引の固定署名ファイル読戻しを追加
+ * Ver.01.44.00 Shunji Ogawa  2026/12/02  配置付きSFX専用索引の固定匿名取得を追加
+ * Ver.01.45.00 Shunji Ogawa  2026/12/02  配置付きSFX索引の不変署名ファイルを匿名で読み戻す
  * </pre>
  *
  * @note WinHTTP handleは本file内のRAII wrapperが所有します。Catalog cacheが破損した場合は破棄し、stale fallbackを行わず公式
@@ -94,6 +102,8 @@
 
 #include "platform/official_http_client.h"
 #include "platform/app_update_service_internal.h"
+#include "platform/asus_catalog_parser.h"
+#include "platform/official_cdn_token.h"
 #include "platform/official_html_terms.h"
 #include "platform/official_collector_dns.h"
 #include "platform/signed_index_manifest.h"
@@ -184,6 +194,9 @@ private:
 thread_local decltype( &FlushFileBuffers) OfficialHttpClient::collectorFlushProbe_{} ;
 #endif
 namespace {
+constexpr std::wstring_view ASUS_DRIVER_LIST_HOST = L"www.asus.com" ;	// 公式一覧の固定起点です
+constexpr std::wstring_view ASUS_DRIVER_LIST_PATH =
+	L"/support/webapi/ProductV2/GetPDDrivers" ;	// 型付き収集専用の公式一覧です
 
 //------------------------------------------------------------------------------
 // 定数定義
@@ -5725,6 +5738,91 @@ NativeError OfficialHttpClient::getCollectorInspectionPage(
 	CollectorHttpTransferObservation *transfer, std::vector<std::byte> *raw,
 	const bool collectorJson, const bool allowRedirects)
 {
+	const auto kind = collectorJson ? CollectorInspectionPageKind::JSON
+									: CollectorInspectionPageKind::HTML ;	// 従来の用途と媒体型です
+	return getCollectorInspectionPageImpl( url, host, cancellation, text, finalUrl, observation,
+										  transfer, raw, kind, allowRedirects) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief ASUS機種別ZIPの公式一覧へ送る完全URLを公開機種と対象OSから構成する
+ * @param[in] model 符号化する前の公式公開機種名
+ * @param[in] os Windowsクライアントx64の公式選択肢
+ * @return 元値が有効なら一意なHTTPS URL、不正な機種・OSなら空
+ * @throws std::bad_alloc URLの所有領域を確保できない場合
+ * @note 通信や配布の取得許可を発行しない
+ */
+//------------------------------------------------------------------------------
+std::wstring makeAsusModelDriverZipListUrl( const std::wstring_view	  model,
+										   const AsusModelDriverZipOs os)
+{
+	const auto osId = asusModelDriverZipOsId( os) ;	// 公式一覧と元配布行で共通の選択値
+	// 不正な機種名と未知のOSからは公式要求を組み立てない
+	if( !validAsusModelDriverZipModel( model) || osId.empty()) {
+		return {} ;
+	}
+
+	std::wstring url = L"https://" ;	// 唯一の公式起点に閉じたURL
+	url.append( ASUS_DRIVER_LIST_HOST).append( ASUS_DRIVER_LIST_PATH) ;
+	url.append( L"?website=global&model=") ;
+	// 公式一覧のqueryではASCII空白を+で表し、他の元機種文字はそのまま保持する
+	for( const wchar_t c : model) {
+		url.push_back( c == L' ' ? L'+' : c) ;
+	}
+
+	url.append( L"&osid=").append( osId).append( L"&siteID=www&sitelang=en") ;
+	return url ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief ASUSの公開機種名とWindows x64の選択値から構成した一つの公式一覧を取得します
+ * @param[in] model 符号化前の公式公開機種名です
+ * @param[in] os 一覧要求に結ぶWindowsクライアントx64の公式選択肢です
+ * @param[in] cancellation 同じ収集workerの期限と取消しです
+ * @param[out] text 成功時だけ厳密UTF-8を復号したJSON本文です
+ * @param[out] finalUrl 成功時だけ同じ固定要求の完全URLです
+ * @param[out] observation 任意の成功応答の原時刻・hashです。失敗時は空です
+ * @param[out] transfer 任意のHTTPの実数です。失敗時も元statusと受信量を保持します
+ * @param[out] raw 任意の応答原byteです。成功時だけ渡します
+ * @return HTTPS・公開DNS・転送0・HTTP200・JSON・有限全受信成功時は0です
+ */
+//------------------------------------------------------------------------------
+NativeError OfficialHttpClient::getCollectorAsusModelDriverZipList(
+	const std::wstring_view model, const AsusModelDriverZipOs os,
+	const HttpCancellationCallback &cancellation, std::wstring &text, std::wstring &finalUrl,
+	CollectorInspectionPageObservation *observation, CollectorHttpTransferObservation *transfer,
+	std::vector<std::byte> *raw)
+{
+	const auto url = makeAsusModelDriverZipListUrl( model, os) ;	// 原観測の読戻しと共通の固定URL
+	return getCollectorInspectionPageImpl(
+		url, ASUS_DRIVER_LIST_HOST, cancellation, text, finalUrl, observation, transfer, raw,
+		CollectorInspectionPageKind::ASUS_MODEL_DRIVER_ZIP_LIST, false) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 収集頁のHTTPS、公開DNS、応答型と原byte観測を共通処理します
+ * @param[in] url 検査するHTTPS起点です。型付き一覧では元値から構成した固定URLです
+ * @param[in] host 固定の小文字DNS hostです
+ * @param[in] cancellation 同じworkerの期限と取消しです
+ * @param[out] text 全受信と厳密UTF-8復号に成功した本文です
+ * @param[out] finalUrl 成功時の最終URLです
+ * @param[out] observation 任意の成功応答原byteの観測です。失敗時は空です
+ * @param[out] transfer 任意のHTTP実数です。失敗時も元statusと受信量を保持します
+ * @param[out] raw 任意の成功応答の原byteです
+ * @param[in] kind 収集頁の媒体型と固定経路の区分です
+ * @param[in] allowRedirects 従来の対応形式だけ同一originの転送を許す場合trueです
+ * @return 同じ元応答を全検査できた場合は0、それ以外は元HRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError OfficialHttpClient::getCollectorInspectionPageImpl(
+	std::wstring_view url, std::wstring_view host, const HttpCancellationCallback &cancellation,
+	std::wstring &text, std::wstring &finalUrl, CollectorInspectionPageObservation *observation,
+	CollectorHttpTransferObservation *transfer, std::vector<std::byte> *raw,
+	const CollectorInspectionPageKind kind, const bool allowRedirects)
+{
 	text.clear() ;
 	finalUrl.clear() ;
 	CollectorHttpTransferObservation ignored ;	// 旧callerも実I/Oの意味は同じです
@@ -5741,6 +5839,15 @@ NativeError OfficialHttpClient::getCollectorInspectionPage(
 		*observation = {} ;
 	}
 
+	const bool asusDriverList =
+		// 型付き公式一覧です
+		kind == CollectorInspectionPageKind::ASUS_MODEL_DRIVER_ZIP_LIST ;
+	const bool collectorJson = kind != CollectorInspectionPageKind::HTML ;	// 対応するJSON媒体型です
+	// 型付き構成が成立しなかった入力は、DNSやHTTPを開始せず拒否します
+	if( asusDriverList && url.empty()) {
+		return E_INVALIDARG ;
+	}
+
 	const std::array<std::wstring_view, 1U> hosts{host} ;	// 外部定義の一hostです
 	ParsedUrl parsed ;										// 共通照合で確定した接続先を用途の判定にも使います
 	try {
@@ -5751,6 +5858,16 @@ NativeError OfficialHttpClient::getCollectorInspectionPage(
 		}
 	} catch( ...) {
 		// 共通URL検証中の例外も取得開始前の拒否として扱う
+		return E_ACCESSDENIED ;
+	}
+
+	const std::wstring_view pathQuery{parsed.pathQuery} ;				// 構造検査済みの配布元pathとqueryです
+	const auto path = pathQuery.substr( 0U, pathQuery.find( L'?')) ;	// 固定endpointの比較対象です
+	const bool asusEndpoint = parsed.host == ASUS_DRIVER_LIST_HOST &&
+							  // 型付き一覧の固定起点です
+							  path == ASUS_DRIVER_LIST_PATH ;
+	// 通常HTMLや従来JSONからの直接指定を型付き一覧の権限に置き換えません
+	if( asusDriverList != asusEndpoint) {
 		return E_ACCESSDENIED ;
 	}
 
@@ -5771,8 +5888,8 @@ NativeError OfficialHttpClient::getCollectorInspectionPage(
 		url.substr( REPO_PREFIX.size(), url.size() - REPO_PREFIX.size() - INDEX_SUFFIX.size())
 				.find_first_not_of( L"abcdefghijklmnopqrstuvwxyz0123456789-_") ==
 			url.npos ;	// 単一のリポジトリの索引です
-	// JSON用途を固定WCH API、GooGet索引、閉model APIに限定する
-	if( collectorJson && !wchMetadata && !gooGetIndex &&
+	// JSON用途を先に検証した固定API、固定索引と従来の閉model APIに限定する
+	if( collectorJson && !asusDriverList && !wchMetadata && !gooGetIndex &&
 	   (host != L"www.asus.com" ||
 		!url.starts_with(
 			L"https://www.asus.com/support/webapi/ProductV2/GetPDBIOS?website=global&model="))) {
@@ -5795,7 +5912,9 @@ NativeError OfficialHttpClient::getCollectorInspectionPage(
 	std::vector<std::uint32_t> origins ;				// 非永続の最大三hop
 	std::wstring			   receivedUrl ;			// 同じ応答の相対link base
 	const std::uint32_t		   redirectLimit =
-		   allowRedirects && !gooGetIndex && !wchMetadata ? 2U : 0U ;	// 固定索引と固定APIは転送しません
+		   allowRedirects && !asusDriverList && !gooGetIndex && !wchMetadata
+				   ? 2U
+				   : 0U ;	// 固定索引と固定APIは転送しません
 	auto error = openGetRequestFollowingRedirects( url, hosts, redirectLimit, {}, cancellation,
 												  session, connection, request, status, origins,
 												  nullptr, transport, true, &receivedUrl, true,
@@ -5803,6 +5922,11 @@ NativeError OfficialHttpClient::getCollectorInspectionPage(
 	// 同一origin・全public・HTTP200確認前に本文を認定しない
 	if( error != 0 || status != HTTP_STATUS_OK) {
 		return error != 0 ? error : HRESULT_FROM_WIN32( ERROR_WINHTTP_INVALID_SERVER_RESPONSE) ;
+	}
+
+	// 型付き一覧の観測は構成時の完全な元URLと一致した応答だけに結びます
+	if( asusDriverList && receivedUrl != url) {
+		return nativeErrorFromWin32( ERROR_WINHTTP_REDIRECT_FAILED) ;
 	}
 
 	error =
@@ -6056,6 +6180,338 @@ NativeError OfficialHttpClient::getSignedIndexManifestAsset(
 }
 //------------------------------------------------------------------------------
 /**
+ * @brief ASUS機種別ZIP索引の固定ポインターを匿名取得します
+ * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+ * @param[out] raw 転送なしで受信に成功した最大96KiBの原バイトです。失敗時は空です
+ * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+ * @return HTTP検査成功時は0、失敗時は元HRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError OfficialHttpClient::getAsusModelZipIndexCurrent( SignedIndexHttpControl &control,
+															std::vector<std::byte> &raw,
+															std::uint32_t		   &status)
+{
+	// 署名索引と公開で共通の固定パスをRaw配布元へ結びます
+	const std::wstring url =
+		L"https://raw.githubusercontent.com/EnterOgawa/drivercrate/driver-index/" +
+		std::wstring( ASUS_MODEL_ZIP_INDEX_POINTER.begin(), ASUS_MODEL_ZIP_INDEX_POINTER.end()) ;
+	return getSignedIndexBytes( url, SignedIndexRole::CURRENT, INDEX_ENVELOPE_MAX_BYTES, control,
+							   raw, status) ;
+}
+//------------------------------------------------------------------------------
+/**
+ * @brief 認証済みの専用Releaseから固定GZipを匿名取得し、署名された実長を照合します
+ * @param[in] manifest 専用署名を同じ親v2に結合済みの不変値です
+ * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+ * @param[out] raw HTTPと実長の検査に成功した原圧縮バイトです。失敗時は空です
+ * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+ * @return HTTPと実長の検査成功時は0、失敗時は元HRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError OfficialHttpClient::getAsusModelZipIndexAsset(
+	const AuthenticatedAsusModelZipIndexManifest &manifest, SignedIndexHttpControl &control,
+	std::vector<std::byte> &raw, std::uint32_t &status)
+{
+	const auto &asset = manifest.data().asset ;	// 専用署名に結合した元タグ・元サイズです
+	// 移動後の欠損や専用名以外を送信前に拒否します
+	if( !asset.tag.starts_with( ASUS_MODEL_ZIP_INDEX_TAG_PREFIX) ||
+	   asset.name != ASUS_MODEL_ZIP_INDEX_ASSET || asset.sizeBytes == 0U ||
+	   asset.sizeBytes > INDEX_ASSET_MAX_BYTES) {
+		raw.clear() ;
+		status = 0U ;
+		return E_INVALIDARG ;
+	}
+
+	// 検査済みのASCIIタグと固定名に限って配布先を構成します
+	const std::wstring url =
+		L"https://github.com/EnterOgawa/drivercrate/releases/download/" +
+		std::wstring( asset.tag.begin(), asset.tag.end()) + L"/" +
+		std::wstring( ASUS_MODEL_ZIP_INDEX_ASSET.begin(), ASUS_MODEL_ZIP_INDEX_ASSET.end()) ;
+	return getSignedIndexBytes( url, SignedIndexRole::GZIP, asset.sizeBytes, control, raw, status,
+							   true) ;
+}
+//------------------------------------------------------------------------------
+/**
+ * @brief 認証済みの専用Releaseから固定manifest.jsonを匿名取得します
+ * @param[in] manifest 専用署名を同じ親v2に結合済みの不変値です
+ * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+ * @param[out] raw HTTP検査に成功した最大96KiBの原バイトです。失敗時は空です
+ * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+ * @return HTTP検査成功時は0、失敗時は元HRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError OfficialHttpClient::getAsusModelZipIndexManifestAsset(
+	const AuthenticatedAsusModelZipIndexManifest &manifest, SignedIndexHttpControl &control,
+	std::vector<std::byte> &raw, std::uint32_t &status)
+{
+	const auto &asset = manifest.data().asset ;	// 専用署名に結合した元タグです
+	// 移動後の欠損や専用名以外を送信前に拒否します
+	if( !asset.tag.starts_with( ASUS_MODEL_ZIP_INDEX_TAG_PREFIX) ||
+	   asset.name != ASUS_MODEL_ZIP_INDEX_ASSET) {
+		raw.clear() ;
+		status = 0U ;
+		return E_INVALIDARG ;
+	}
+
+	// 検査済みのASCIIタグから同じReleaseにある固定署名ファイルを選びます
+	const std::wstring url = L"https://github.com/EnterOgawa/drivercrate/releases/download/" +
+							 std::wstring( asset.tag.begin(), asset.tag.end()) + L"/manifest.json" ;
+	return getSignedIndexBytes( url, SignedIndexRole::MANIFEST, INDEX_ENVELOPE_MAX_BYTES, control,
+							   raw, status) ;
+}
+//------------------------------------------------------------------------------
+/**
+ * @brief 二段リンク規約索引の固定ポインターを匿名取得します
+ * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+ * @param[out] raw 転送なしで受信に成功した最大96KiBの原バイトです。失敗時は空です
+ * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+ * @return HTTP検査成功時は0、失敗時は元HRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError OfficialHttpClient::getLinkedTermsIndexCurrent( SignedIndexHttpControl &control,
+														   std::vector<std::byte> &raw,
+														   std::uint32_t		  &status)
+{
+	// 既存の公開branchに固定した二段規約の署名ポインターです
+	const std::wstring url =
+		L"https://raw.githubusercontent.com/EnterOgawa/drivercrate/driver-index/" +
+		std::wstring( LINKED_TERMS_INDEX_POINTER.begin(), LINKED_TERMS_INDEX_POINTER.end()) ;
+	// 同じ固定パスを公開処理と共用し、currentの転送は認めません
+	return getSignedIndexBytes( url, SignedIndexRole::CURRENT, INDEX_ENVELOPE_MAX_BYTES, control,
+							   raw, status) ;
+}
+//------------------------------------------------------------------------------
+/**
+ * @brief 認証済みの二段リンク規約索引のReleaseから固定GZipを匿名取得します
+ * @param[in] manifest 二段リンク規約の専用署名を同じ親v2に結合済みの不変値です
+ * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+ * @param[out] raw HTTPと署名済み実長の検査に成功した原圧縮バイトです。失敗時は空です
+ * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+ * @return HTTPと実長の検査成功時は0、失敗時は元HRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError OfficialHttpClient::getLinkedTermsIndexAsset(
+	const AuthenticatedLinkedTermsIndexManifest &manifest, SignedIndexHttpControl &control,
+	std::vector<std::byte> &raw, std::uint32_t &status)
+{
+	const auto &asset = manifest.data().asset ;	// 専用署名に結合した元タグ・元サイズです
+	// 移動後の欠損や専用名以外を送信前に拒否します
+	if( !asset.tag.starts_with( LINKED_TERMS_INDEX_TAG_PREFIX) ||
+	   asset.name != LINKED_TERMS_INDEX_ASSET || asset.sizeBytes == 0U ||
+	   asset.sizeBytes > INDEX_ASSET_MAX_BYTES) {
+		raw.clear() ;
+		status = 0U ;
+		return E_INVALIDARG ;
+	}
+
+	// 認証済み元タグの同じ不変Releaseからだけ原GZipを取得します
+	const std::wstring url =
+		L"https://github.com/EnterOgawa/drivercrate/releases/download/" +
+		std::wstring( asset.tag.begin(), asset.tag.end()) + L"/" +
+		std::wstring( LINKED_TERMS_INDEX_ASSET.begin(), LINKED_TERMS_INDEX_ASSET.end()) ;
+	// 同じ共通HTTPで署名済みの実長まで照合します
+	return getSignedIndexBytes( url, SignedIndexRole::GZIP, asset.sizeBytes, control, raw, status,
+							   true) ;
+}
+//------------------------------------------------------------------------------
+/**
+ * @brief 認証済みの二段リンク規約索引のReleaseから固定manifest.jsonを匿名取得します
+ * @param[in] manifest 二段リンク規約の専用署名を同じ親v2に結合済みの不変値です
+ * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+ * @param[out] raw HTTP検査に成功した最大96KiBの原バイトです。失敗時は空です
+ * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+ * @return HTTP検査成功時は0、失敗時は元HRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError OfficialHttpClient::getLinkedTermsIndexManifestAsset(
+	const AuthenticatedLinkedTermsIndexManifest &manifest, SignedIndexHttpControl &control,
+	std::vector<std::byte> &raw, std::uint32_t &status)
+{
+	const auto &asset = manifest.data().asset ;	// 専用署名に結合した元タグです
+	// 移動後の欠損や専用名以外を送信前に拒否します
+	if( !asset.tag.starts_with( LINKED_TERMS_INDEX_TAG_PREFIX) ||
+	   asset.name != LINKED_TERMS_INDEX_ASSET) {
+		raw.clear() ;
+		status = 0U ;
+		return E_INVALIDARG ;
+	}
+
+	// 認証済みのASCIIタグから同じReleaseにある固定署名ファイルを選びます
+	const std::wstring url = L"https://github.com/EnterOgawa/drivercrate/releases/download/" +
+							 std::wstring( asset.tag.begin(), asset.tag.end()) + L"/manifest.json" ;
+	return getSignedIndexBytes( url, SignedIndexRole::MANIFEST, INDEX_ENVELOPE_MAX_BYTES, control,
+							   raw, status) ;
+}
+//------------------------------------------------------------------------------
+/**
+ * @brief Catalog追加配布索引の固定ポインターを転送なしで匿名取得します
+ * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+ * @param[out] raw 全HTTP検査に成功した最大96KiBの原バイトです。失敗時は空です
+ * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+ * @return HTTP検査成功時は0、失敗時は元HRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError OfficialHttpClient::getCatalogOverflowIndexCurrent( SignedIndexHttpControl &control,
+															   std::vector<std::byte> &raw,
+															   std::uint32_t		  &status)
+{
+	// 認証対象を配布プロファイルの固定ポインターに限定します
+	const std::wstring url =
+		L"https://raw.githubusercontent.com/EnterOgawa/drivercrate/driver-index/" +
+		std::wstring( CATALOG_OVERFLOW_INDEX_POINTER.begin(), CATALOG_OVERFLOW_INDEX_POINTER.end()) ;
+	// 公開と共通の固定パスを転送なしで取得します
+	return getSignedIndexBytes( url, SignedIndexRole::CURRENT, INDEX_ENVELOPE_MAX_BYTES, control,
+							   raw, status) ;
+}
+//------------------------------------------------------------------------------
+/**
+ * @brief 親v2に結合したCatalog追加配布用Releaseの固定GZipを匿名取得します
+ * @param[in] manifest 独立署名と同じ親v2への結合を検査した不変値です
+ * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+ * @param[out] raw HTTPと署名済み実長を検査した原圧縮バイトです。失敗時は空です
+ * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+ * @return 全検査成功時は0、失敗時は元HRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError OfficialHttpClient::getCatalogOverflowIndexAsset(
+	const AuthenticatedCatalogOverflowIndexManifest &manifest, SignedIndexHttpControl &control,
+	std::vector<std::byte> &raw, std::uint32_t &status)
+{
+	const auto &asset = manifest.data().asset ;	// 専用署名に結合した元タグと元サイズです
+	// 移動後の欠損や用途外の配布名を送信前に拒否します
+	if( !asset.tag.starts_with( CATALOG_OVERFLOW_INDEX_TAG_PREFIX) ||
+	   asset.name != CATALOG_OVERFLOW_INDEX_ASSET || asset.sizeBytes == 0U ||
+	   asset.sizeBytes > INDEX_ASSET_MAX_BYTES) {
+		raw.clear() ;
+		status = 0U ;
+		return E_INVALIDARG ;
+	}
+
+	// 検査済みのASCIIタグと固定名に限って配布先を構成します
+	const std::wstring url =
+		L"https://github.com/EnterOgawa/drivercrate/releases/download/" +
+		std::wstring( asset.tag.begin(), asset.tag.end()) + L"/" +
+		std::wstring( CATALOG_OVERFLOW_INDEX_ASSET.begin(), CATALOG_OVERFLOW_INDEX_ASSET.end()) ;
+	return getSignedIndexBytes( url, SignedIndexRole::GZIP, asset.sizeBytes, control, raw, status,
+							   true) ;
+}
+//------------------------------------------------------------------------------
+/**
+ * @brief 親v2に結合したCatalog追加配布用Releaseの固定manifest.jsonを匿名取得します
+ * @param[in] manifest 独立署名と同じ親v2への結合を検査した不変値です
+ * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+ * @param[out] raw HTTP検査に成功した最大96KiBの原バイトです。失敗時は空です
+ * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+ * @return HTTP検査成功時は0、失敗時は元HRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError OfficialHttpClient::getCatalogOverflowIndexManifestAsset(
+	const AuthenticatedCatalogOverflowIndexManifest &manifest, SignedIndexHttpControl &control,
+	std::vector<std::byte> &raw, std::uint32_t &status)
+{
+	const auto &asset = manifest.data().asset ;	// 専用署名に結合した元タグです
+	// 移動後の欠損や用途外の配布名を送信前に拒否します
+	if( !asset.tag.starts_with( CATALOG_OVERFLOW_INDEX_TAG_PREFIX) ||
+	   asset.name != CATALOG_OVERFLOW_INDEX_ASSET) {
+		raw.clear() ;
+		status = 0U ;
+		return E_INVALIDARG ;
+	}
+
+	// 認証済み元タグの同じ不変Releaseからだけ固定署名ファイルを取得します
+	const std::wstring url = L"https://github.com/EnterOgawa/drivercrate/releases/download/" +
+							 std::wstring( asset.tag.begin(), asset.tag.end()) + L"/manifest.json" ;
+	return getSignedIndexBytes( url, SignedIndexRole::MANIFEST, INDEX_ENVELOPE_MAX_BYTES, control,
+							   raw, status) ;
+}
+//------------------------------------------------------------------------------
+/**
+ * @brief 配置付きSFX専用索引の現在署名を固定ポインターから匿名取得する
+ * @param[in,out] control 同一の索引取得に使う期限・停止・通信観測
+ * @param[out] raw 検査済みHTTP本文の原バイト。失敗時は空
+ * @param[out] status 元HTTP状態。応答前に失敗した場合は0
+ * @return 成功時は0、失敗時は元HRESULT
+ * @note 取得先からの転送を許可しない
+ */
+//------------------------------------------------------------------------------
+NativeError OfficialHttpClient::getCopyInfIndexCurrent( SignedIndexHttpControl &control,
+													   std::vector<std::byte> &raw,
+													   std::uint32_t		  &status)
+{
+	const std::wstring url =
+		L"https://raw.githubusercontent.com/EnterOgawa/drivercrate/driver-index/" +
+		std::wstring{COPY_INF_INDEX_POINTER.begin(),
+					 // 固定の公開索引先
+					 COPY_INF_INDEX_POINTER.end()} ;
+	return getSignedIndexBytes( url, SignedIndexRole::CURRENT, INDEX_ENVELOPE_MAX_BYTES, control,
+							   raw, status) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ親v2に結合した署名が示す配置付きSFX専用GZipを取得する
+ * @param[in] manifest 専用署名と元親を認証した不変値
+ * @param[in,out] control 現在署名の取得と共有する期限・停止・通信観測
+ * @param[out] raw 署名の実長とHTTP検査が成立した元圧縮。失敗時は空
+ * @param[out] status 元HTTP状態。応答前に失敗した場合は0
+ * @return 成功時は0、失敗時は元HRESULT
+ * @note 元GZipの署名ハッシュと本文は取得後に共通codecが検査する
+ */
+//------------------------------------------------------------------------------
+NativeError OfficialHttpClient::getCopyInfIndexAsset(
+	const AuthenticatedCopyInfIndexManifest &manifest, SignedIndexHttpControl &control,
+	std::vector<std::byte> &raw, std::uint32_t &status)
+{
+	const auto &asset = manifest.data().asset ;	// 認証済みの元タグ・元ファイル名・実長
+	// 移動済みの値や用途が異なる配布先を送信前に拒否する
+	if( !asset.tag.starts_with( COPY_INF_INDEX_TAG_PREFIX) || asset.name != COPY_INF_INDEX_ASSET ||
+	   asset.sizeBytes == 0U || asset.sizeBytes > INDEX_ASSET_MAX_BYTES) {
+		raw.clear() ;
+		status = 0U ;
+		return E_INVALIDARG ;
+	}
+
+	const std::wstring url = L"https://github.com/EnterOgawa/drivercrate/releases/download/" +
+							 std::wstring{asset.tag.begin(), asset.tag.end()} + L"/" +
+							 std::wstring{COPY_INF_INDEX_ASSET.begin(),
+										  // 元タグに固定した匿名配布先
+										  COPY_INF_INDEX_ASSET.end()} ;
+	return getSignedIndexBytes( url, SignedIndexRole::GZIP, asset.sizeBytes, control, raw, status,
+							   true) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 認証済みの配置付きSFX専用タグから不変の署名ファイルを匿名で取得する
+ * @param[in] manifest 同じ親v2と専用用途を認証した不変値
+ * @param[in,out] control 同じ公開読戻しの期限・停止・通信観測
+ * @param[out] raw 検査した署名ファイルの原バイト。失敗時は空
+ * @param[out] status 元HTTP状態。応答前に失敗した場合は0
+ * @return 成功時は0、失敗時は元HRESULT
+ * @note 原署名の一致は同じ予約の読戻しで別に確認する
+ */
+//------------------------------------------------------------------------------
+NativeError OfficialHttpClient::getCopyInfIndexManifestAsset(
+	const AuthenticatedCopyInfIndexManifest &manifest, SignedIndexHttpControl &control,
+	std::vector<std::byte> &raw, std::uint32_t &status)
+{
+	const auto &asset = manifest.data().asset ;	// 親v2と専用署名を照合した元タグ
+	// 移動後の欠損のある値や別の署名用途からは送信しない
+	if( !asset.tag.starts_with( COPY_INF_INDEX_TAG_PREFIX) || asset.name != COPY_INF_INDEX_ASSET) {
+		raw.clear() ;
+		status = 0U ;
+		return E_INVALIDARG ;
+	}
+
+	const std::wstring url = L"https://github.com/EnterOgawa/drivercrate/releases/download/" +
+							 std::wstring( asset.tag.begin(), asset.tag.end()) +
+							 L"/manifest.json" ;	// 元タグに結ぶ不変の署名ファイル
+	return getSignedIndexBytes( url, SignedIndexRole::MANIFEST, INDEX_ENVELOPE_MAX_BYTES, control,
+							   raw, status) ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 索引専用policyを共通URL/DNS/request/streamへ適用します
  * @param[in] url 固定currentか認証済みassetの起点だけです
  * @param[in] role 私有の三用途からMIMEとredirect規則を選びます
@@ -6063,12 +6519,16 @@ NativeError OfficialHttpClient::getSignedIndexManifestAsset(
  * @param[in,out] control 同一refreshの協調停止状態です
  * @param[out] raw 全成功時の所有原byteです
  * @param[out] status 失敗時も保持する実HTTP statusです
+ * @param[in] exactSize trueの場合は実受信長とmaximumBytesの一致も要求します
  * @return 成功0、元拒否診断です。通常cache/ledgerは使いません
  */
 //------------------------------------------------------------------------------
-NativeError OfficialHttpClient::getSignedIndexBytes(
-	const std::wstring_view url, const SignedIndexRole role, const std::uint64_t maximumBytes,
-	SignedIndexHttpControl &control, std::vector<std::byte> &raw, std::uint32_t &status)
+NativeError OfficialHttpClient::getSignedIndexBytes( const std::wstring_view url,
+													const SignedIndexRole	role,
+													const std::uint64_t		maximumBytes,
+													SignedIndexHttpControl &control,
+													std::vector<std::byte> &raw,
+													std::uint32_t &status, const bool exactSize)
 {
 	raw.clear() ;
 	status			   = 0 ;
@@ -6194,8 +6654,8 @@ NativeError OfficialHttpClient::getSignedIndexBytes(
 			return control.stopped ;
 		}
 
-		// 部分受信・長さ矛盾・空本文は発行しません
-		if( error != 0 || body.empty()) {
+		// 部分受信・長さ矛盾・空本文を拒否し、必要な場合は署名長まで照合します
+		if( error != 0 || body.empty() || (exactSize && body.size() != maximumBytes)) {
 			return error != 0 ? error : nativeErrorFromWin32( ERROR_INVALID_DATA) ;
 		}
 

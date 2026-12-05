@@ -2,7 +2,7 @@
 /**
  * @file inf_dependency_native.h
  * @brief 実INFの非実行依存観測と個別署名診断の定義
- * @version 01.18.00
+ * @version 01.20.00
  * @date 2026/10/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -43,6 +43,8 @@
  * Ver.01.16.00 Shunji Ogawa  2026/11/24  混在シリアルの二選択を同じ同梱観測へ結ぶ
  * Ver.01.17.00 Shunji Ogawa  2026/11/27  内容計画のDisplay現用所有照会を宣言
  * Ver.01.18.00 Shunji Ogawa  2026/11/27  同じDisplay必要子の元宣言だけを借用する契約を追加
+ * Ver.01.19.00 Shunji Ogawa  2026/11/29  PCI ASPMを収集限定の同梱依存として区別
+ * Ver.01.20.00 Shunji Ogawa  2026/11/29  検査したPCIフィルター追記のサービス名を私有計画に渡す
  * </pre>
  *
  * @note Workerで同期借用し、実device、実行command、導入許可を扱わない
@@ -78,6 +80,7 @@ struct OfficialZipEntry ;
 struct OfficialDisplayAuxiliaryService ;
 struct OfficialType1Registration ;
 struct DisplayAuxiliaryOwnershipProof ;
+enum class ScopedNetInboxDependency ;
 
 //------------------------------------------------------------------------------
 /**
@@ -240,6 +243,10 @@ struct InfDependencyNativeResult {
 	std::vector<SystemServiceEvidence>		systemServices ;
 	/// 元選択が端末の上位フィルターを単一の仮想Wi-Fiバスへ置換する場合trueです
 	bool									replacesWifiBusUpperFilters{} ;
+	/// 元INFと非競合を確認したPCI上位フィルター名です。該当しない選択では空です
+	std::wstring							pciBridgeFilterService ;
+	/// 収集側のPCI ASPM二文書と機器別DWORDを再検査した場合true
+	bool									netPciAspmVerified{} ;
 	/// 固定SWENUM登録が実際に成立した場合だけtrueです
 	bool									delayedRegistration{} ;
 } ;
@@ -344,22 +351,24 @@ struct ScopedWifiBusDependencyEvidence {
 
 //------------------------------------------------------------------------------
 /**
- * @brief 一つの公式Net選択から実解決した全仮想Wi-Fiバス参照と現状態を確認する
+ * @brief 公式Net選択が参照した同梱INFの作用を確認する
  * @param[in] workspace 同じ原アーカイブから展開した保護閉包の領域
  * @param[in] closure 原CATと全参照を確認した一つの公式Net基本INF
  * @param[in] archiveEntries 元CABの同じ容器内の全通常ファイル。部分展開一覧は不可
  * @param[in] selected 同じ元INFバイトから読んだ実導入節と付随節の棚卸し
  * @param[in] observationId 現workerの非零の観測世代
  * @param[out] evidence 非nullの場合、全確認後だけ元観測を返す。失敗時は空
- * @return 全元参照、同梱署名・Storeと現サービスが一致すれば0、失敗はHRESULT
+ * @param[out] kind 収集専用の検査依存種別。非nullかつevidenceがnullの現在ユーザー領域でPCI ASPMを検査する
+ * @return 全元参照、同梱署名・Storeと該当する作用が一致すれば0、失敗はHRESULT
  * @pre 端末側では呼出し側が公式レコードと現在の実選択を確定する
  * @note 読取り専用。元端末と導入資格は発行しない
  */
 //------------------------------------------------------------------------------
-[[nodiscard]] NativeError inspectScopedWifiBusDependencies(
+[[nodiscard]] NativeError inspectScopedNetInboxDependencies(
 	const OfficialDownloadWorkspace &workspace, const OfficialDriverClosure &closure,
 	std::span<const OfficialZipEntry> archiveEntries, const OfficialInfInstallInventory &selected,
-	std::uint64_t observationId, ScopedWifiBusDependencyEvidence *evidence = nullptr) ;
+	std::uint64_t observationId, ScopedWifiBusDependencyEvidence *evidence = nullptr,
+	ScopedNetInboxDependency *kind = nullptr) ;
 
 /** @brief 封印所有者だけが呼べるnative接続。公開boolや任意callbackを認証にしない */
 class AcquiredInfNativeAccess final {

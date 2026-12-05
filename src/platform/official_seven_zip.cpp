@@ -2,7 +2,7 @@
 /**
  * @file official_seven_zip.cpp
  * @brief 公式7z package有限展開実装
- * @version 01.02.02
+ * @version 01.03.01
  * @date 2026/09/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -35,6 +35,8 @@
  * Ver.01.02.00 Shunji Ogawa  2026/11/03  署名原範囲の非実行resource内容を接続
  * Ver.01.02.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.02.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.03.00 Shunji Ogawa  2026/11/29  共有solidの同時保持枠に応じて古いmappingを解放
+ * Ver.01.03.01 Shunji Ogawa  2026/12/01  共有solidへ元workspaceの保護用途を継承
  * </pre>
  *
  * @note LZMA SDKをread-only memory streamと有限allocatorの内側で使用します。選択fileが要求するsolid folder量をdecodeとfile作
@@ -329,6 +331,21 @@ NativeError UniqueFile::close() noexcept
 
 //------------------------------------------------------------------------------
 /**
+ * @brief SDK要求を私有file-backed出力へ割り当てるか判定する
+ * @param[in] allocator 同じdecode操作の有限allocator
+ * @param[in] size 管理領域を除くSDK要求byte数
+ * @return 共有mappingの枠から確保する場合はtrue
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool mapsSdkAllocation( const BoundedAllocator &allocator,
+									 const std::uint64_t	 size) noexcept
+{
+	return allocator.mappedWorkspace != nullptr &&
+		   size > (std::min)( allocator.maximumSingleBytes, std::size_t{4U * 1024U * 1024U}) ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief SDK用memoryを有限に確保する
  *
  * 一要求、合計、加算overflowを確認し、C境界から例外を出さない
@@ -347,8 +364,7 @@ NativeError UniqueFile::close() noexcept
 
 	BoundedAllocator &allocator = allocatorFromInterface( interface) ;	// 所有上限状態
 	// 大きなdecode出力だけを私有fileへ置き、heap上限を撤廃しません
-	if( allocator.mappedWorkspace != nullptr &&
-	   size > (std::min)( allocator.maximumSingleBytes, std::size_t{4U * 1024U * 1024U})) {
+	if( mapsSdkAllocation( allocator, size)) {
 		// headerも含めて共同disk quotaへ先に予約します
 		if( size > std::numeric_limits<std::size_t>::max() - sizeof( AllocationHeader) ||
 		   allocator.mappedBytes > allocator.maximumMappedBytes ||
@@ -730,11 +746,13 @@ public:
      *
      * @param[in] archive Instance存続中に有効な7z全byte列
      * @param[in] policy 事前検証済みのallocator上限
+     * @param[in] mappedWorkspaceMode 信頼済みcallerが指定するfile-backed固有領域の保護用途
      * @param[in] cancellation 同期readerより長く生存する任意の取消し照会。nullptrは照会なし
      */
 	//------------------------------------------------------------------------------
 	SevenZipReader( const std::span<const std::byte>		   archive,
 				   const OfficialSevenZipExtractionPolicy &policy,
+				   const OfficialWorkspaceMode			   mappedWorkspaceMode,
 				   const std::function<bool()>			  *cancellation = nullptr)
 	{
 		mainAllocator_.interface.Alloc	  = allocateBoundedSdkMemory ;
@@ -771,7 +789,8 @@ public:
 				static_cast<std::size_t>( policy.maximumSingleAllocationBytes) ;
 			mainAllocator_.maximumSingleBytes =
 				static_cast<std::size_t>( policy.maximumSingleAllocationBytes) ;
-			mainAllocator_.ioError = mappedWorkspace_.initialize( L"seven-zip-solid", 1U) ;
+			mainAllocator_.ioError =
+				mappedWorkspace_.initialize( L"seven-zip-solid", 1U, mappedWorkspaceMode) ;
 			// scratchを作れない場合にheap全展開へ戻りません
 			if( mainAllocator_.ioError == 0) {
 				mainAllocator_.mappedWorkspace	  = &mappedWorkspace_ ;
@@ -889,22 +908,39 @@ public:
 			return SZ_ERROR_PROGRESS ;
 		}
 
-		// 同一操作の選択folderだけを保持し、再照会で大solidを再decodeしません
+		// 収まる選択folderは同一操作で再利用し、容量不足の場合だけ古い出力を解放します
 		if( mainAllocator_.mappedWorkspace != nullptr) {
+			// 前回の回収またはmappingに失敗していれば新たな一時領域を作成しません
+			if( mainAllocator_.ioError != 0) {
+				return SZ_ERROR_READ ;
+			}
+
 			const auto folder = database_.FileToFolder[archiveIndex] ;	// preflight済みの元folderです
-			// 同readerの一意folderを探し、cacheはこの呼出し中生存します
+			// cache変更があっても既存bufferのiteratorを再使用しません
 			const auto cached = std::ranges::find_if(
 				folderCache_, [&]( const auto &item) { return item.index == folder ; }) ;
-			blockIndex_			 = cached == folderCache_.end() ? NO_FOLDER_INDEX : folder ;
-			extractedBuffer_	 = cached == folderCache_.end() ? nullptr : cached->buffer ;
-			extractedBufferSize_ = cached == folderCache_.end() ? 0U : cached->bytes ;
+			const bool cacheMiss = cached == folderCache_.end() ;	// 次の展開と回収を制御します
+			blockIndex_			 = cacheMiss ? NO_FOLDER_INDEX : folder ;
+			extractedBuffer_	 = cacheMiss ? nullptr : cached->buffer ;
+			extractedBufferSize_ = cacheMiss ? 0U : cached->bytes ;
+			// 空fileにはfolder確保がなく、既存cacheを回収する必要がありません
+			if( cacheMiss && folder != NO_FOLDER_INDEX) {
+				// SDKが次に一括確保する元ブロックの展開量です
+				const auto unpackBytes = SzAr_GetFolderUnpackSize( &database_.db, folder) ;
+				// SDKに同じ要求を渡す前に、必要な分だけ同時保持枠を空けます
+				if( mapsSdkAllocation( mainAllocator_, unpackBytes) &&
+				   !releaseSolidMappingsFor( unpackBytes)) {
+					return SZ_ERROR_MEM ;
+				}
+			}
+
 			// 同じSDKのdecodeとCRC検証の元結果です
 			const auto result =
 				SzArEx_Extract( &database_, &stream_.interface, archiveIndex, &blockIndex_,
 							   &extractedBuffer_, &extractedBufferSize_, &offset, &processedSize,
 							   &mainAllocator_.interface, &temporaryAllocator_.interface) ;
 			// 完全decode/CRC成功の新folderだけを元予約済みvectorへ登録します
-			if( cached == folderCache_.end() && extractedBuffer_ != nullptr) {
+			if( cacheMiss && extractedBuffer_ != nullptr) {
 				// 破損や取消し途中の出力を次回の検査済みcacheへ残しません
 				if( result != SZ_OK) {
 					ISzAlloc_Free( &mainAllocator_.interface, extractedBuffer_) ;
@@ -913,6 +949,7 @@ public:
 					blockIndex_			 = NO_FOLDER_INDEX ;
 				} else {
 					folderCache_.push_back( {blockIndex_, extractedBuffer_, extractedBufferSize_}) ;
+					++decodedBlockCount_ ;
 				}
 			}
 
@@ -953,12 +990,12 @@ public:
 		return mainAllocator_.mappedPeakBytes ;
 	}
 	/**
-	 * @brief 共有された一意folderのdecode回数を取得する
-	 * @return cacheに保持したfolder数
+	 * @brief 共有readerのdecode完了回数を取得する
+	 * @return 解放後の再展開を含む成功回数
 	 */
 	[[nodiscard]] std::size_t decodedBlockCount() const noexcept
 	{
-		return folderCache_.size() ;
+		return decodedBlockCount_ ;
 	}
 
 private:
@@ -971,10 +1008,55 @@ private:
 		/// 実buffer byte数
 		std::size_t bytes ;
 	} ;
+
+	/**
+	 * @brief 必要な枠に収まるまで古い私有solid mappingを解放する
+	 * @param[in] unpackBytes 次の出力に必要な元folderの展開byte数
+	 * @pre 前回の借用は終了し、現在の展開bufferを指すaliasは空です
+	 * @return 管理領域を含む新規出力の枠を確保できた場合はtrue
+	 */
+	[[nodiscard]] bool releaseSolidMappingsFor( const std::uint64_t unpackBytes) noexcept
+	{
+		const auto quota = mainAllocator_.maximumMappedBytes ;	// headerを含む同時保持枠
+		// 単独で枠を超える要求では、今使えるcacheを変更しません
+		if( unpackBytes > quota || sizeof( AllocationHeader) > quota - unpackBytes) {
+			mainAllocator_.limitExceeded = true ;
+			return false ;
+		}
+
+		const auto remaining =
+			quota - unpackBytes - sizeof( AllocationHeader) ;	// 旧mappingに使える枠
+		// 既存出力を保持できる場合は走査も解放も省きます
+		if( mainAllocator_.mappedBytes <= remaining) {
+			return true ;
+		}
+
+		// 正常に回収できる古いmappingだけを作成順に捨てます。heap出力は同じ枠を消費しません
+		std::erase_if( folderCache_, [&]( const CachedFolder &item) noexcept {
+			// 次の出力が収まるか、OSの回収に失敗した時点で残りを維持します
+			if( mainAllocator_.mappedBytes <= remaining || mainAllocator_.ioError != 0 ||
+			   !mapsSdkAllocation( mainAllocator_, item.bytes)) {
+				return false ;
+			}
+
+			ISzAlloc_Free( &mainAllocator_.interface, item.buffer) ;
+			return true ;
+		}) ;
+		// 他用途の確保分が残る場合も同じ容量拒否を返します
+		if( mainAllocator_.mappedBytes > remaining) {
+			mainAllocator_.limitExceeded = true ;
+			return false ;
+		}
+
+		return mainAllocator_.ioError == 0 ;
+	}
+
 	/// SDK bufferが解放されるまで先に生存する私有scratch所有者
 	OfficialDownloadWorkspace mappedWorkspace_ ;
 	/// 元folder数を事前reserveした共有decode出力
 	std::vector<CachedFolder> folderCache_ ;
+	/// 再展開を含む共有readerのdecode成功回数
+	std::size_t				  decodedBlockCount_{} ;
 	/// Databaseと展開buffer用有限allocator
 	BoundedAllocator		  mainAllocator_{} ;
 	/// Openとdecode作業用有限allocator
@@ -2061,6 +2143,8 @@ struct OfficialSevenZipSession::State {
 	std::function<bool()>			   cancellation ;
 	/// 原heap/disk/metadata上限
 	OfficialSevenZipExtractionPolicy   policy{} ;
+	/// 私有solidと選択出力を同じ保護用途に結ぶcallerの指定
+	OfficialWorkspaceMode			   mappedWorkspaceMode{OfficialWorkspaceMode::ADMINISTRATOR} ;
 	/// 借用原viewと私有solid出力を保持するSDK reader
 	std::unique_ptr<SevenZipReader>	   reader ;
 	/// 一度preflightした通常entry一覧
@@ -2085,12 +2169,14 @@ OfficialSevenZipSession::~OfficialSevenZipSession() = default ;
  * @param[in] archive readerより長く固定される原7z view
  * @param[in] policy heapとfile-backed出力の有限枠
  * @param[in] cancellation 同期期間中生存する任意の非blocking取消し照会
+ * @param[in] mappedWorkspaceMode 信頼済みcallerが選ぶsolid一時領域の保護用途。既定は管理者用
  * @return 全metadata受理0、失敗は元HRESULT
  */
 //------------------------------------------------------------------------------
-NativeError OfficialSevenZipSession::initialize( std::span<const std::byte>				archive,
+NativeError OfficialSevenZipSession::initialize( const std::span<const std::byte>		archive,
 												const OfficialSevenZipExtractionPolicy &policy,
-												const std::function<bool()> &cancellation)
+												const std::function<bool()> &cancellation,
+												const OfficialWorkspaceMode	 mappedWorkspaceMode)
 {
 	// 生存readerを別入力で上書きしません
 	if( state_) {
@@ -2104,10 +2190,12 @@ NativeError OfficialSevenZipSession::initialize( std::span<const std::byte>				a
 	}
 
 	try {
-		auto state			= std::make_unique<State>() ;	// 全preflightまで非公開です
-		state->cancellation = cancellation ;
-		state->policy		= policy ;
-		state->reader = std::make_unique<SevenZipReader>( archive, policy, &state->cancellation) ;
+		auto state				   = std::make_unique<State>() ;	// 全preflightまで非公開です
+		state->cancellation		   = cancellation ;
+		state->policy			   = policy ;
+		state->mappedWorkspaceMode = mappedWorkspaceMode ;
+		state->reader = std::make_unique<SevenZipReader>( archive, policy, mappedWorkspaceMode,
+														 &state->cancellation) ;
 		// 同じ入力・所有操作の元診断です
 		const auto error = preflightArchive( *state->reader, policy, state->entries) ;
 		// 全entry・path・coder・辞書検査の失敗を部分一覧へ縮約しません
@@ -2134,9 +2222,9 @@ std::span<const OfficialSevenZipEntry> OfficialSevenZipSession::entries() const 
 }
 //------------------------------------------------------------------------------
 /**
- * @brief 同一solidを一度decodeし、選択memberだけを新規保存する
+ * @brief 保持枠内でsolidを再利用し、選択memberだけを新規保存する
  * @param[in] requested 同じreaderの検査済み通常index集合
- * @param[in,out] workspace 自身が作成する選択fileだけを所有する領域
+ * @param[in,out] workspace 選択fileだけを所有する領域。file-backed時はsolidと同じ保護用途が必要
  * @param[out] result 全成功時だけSHA付き選択一覧。失敗時は空
  * @return CRC・保存・hash成功0、失敗時は今回分だけを回収する
  */
@@ -2149,6 +2237,12 @@ NativeError OfficialSevenZipSession::extract( std::span<const std::uint32_t>		 r
 	// 空・未初期化を全member選択へ変換しません
 	if( !state_ || requested.empty()) {
 		return E_INVALIDARG ;
+	}
+
+	// 異なる保護用途の出力へ同じsolid内容を書き出しません
+	if( state_->policy.maximumMappedOutputBytes != 0U &&
+	   workspace.protectionMode() != state_->mappedWorkspaceMode) {
+		return E_ACCESSDENIED ;
 	}
 
 	try {
@@ -2191,8 +2285,8 @@ std::uint64_t OfficialSevenZipSession::mappedPeakBytes() const noexcept
 }
 //------------------------------------------------------------------------------
 /**
- * @brief 実decodeした一意solid block数を返す
- * @return 同操作のdecode成功回数
+ * @brief 共有readerで完了したsolid展開の回数を返す
+ * @return 解放後の再展開も含む同操作の成功回数
  */
 //------------------------------------------------------------------------------
 std::size_t OfficialSevenZipSession::decodedBlockCount() const noexcept
@@ -2223,7 +2317,8 @@ NativeError inspectOfficialSevenZip( const std::span<const std::byte>		archive,
 	}
 
 	try {
-		SevenZipReader reader( archive, policy) ;	// Scope内でSDK resourceを所有するreader
+		// この入口には本人検査の保護用途を指定するworkspaceがありません
+		SevenZipReader reader( archive, policy, OfficialWorkspaceMode::ADMINISTRATOR) ;
 		return preflightArchive( reader, policy, entries) ;
 	} catch( const std::bad_alloc &) {
 		entries.clear() ;
@@ -2271,8 +2366,9 @@ NativeError assessOfficialSevenZipSelection(
 		// Decode出力用の個別上限をmetadata構築へ誤適用しない有限policy
 		OfficialSevenZipExtractionPolicy metadataPolicy = policy ;
 		metadataPolicy.maximumSingleAllocationBytes		= policy.maximumAllocatorBytes ;
-		SevenZipReader reader( archive, metadataPolicy) ;	// Packed dataをdecodeしないSDK reader
-		std::vector<OfficialSevenZipEntry> inspected ;		// 全archiveの検証済み通常file一覧
+		// Packed dataをdecodeしない既定管理者用途のSDK readerです
+		SevenZipReader reader( archive, metadataPolicy, OfficialWorkspaceMode::ADMINISTRATOR) ;
+		std::vector<OfficialSevenZipEntry> inspected ;	// 全archiveの検証済み通常file一覧
 		// Archive全体の事前構造検査結果。選択index検証の前に確認する
 		const NativeError preflightError = preflightArchive( reader, policy, inspected) ;
 		// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す
@@ -2324,9 +2420,9 @@ NativeError extractOfficialSevenZipFile( const std::span<const std::byte>		archi
 	}
 
 	try {
-		SevenZipReader					   reader( archive, policy,
-												  &cancellation) ;	// Scope内でSDK resourceを所有するreader
-		std::vector<OfficialSevenZipEntry> entries ;				// 再preflightした通常file一覧
+		SevenZipReader reader( archive, policy, OfficialWorkspaceMode::ADMINISTRATOR,
+							  &cancellation) ;			// Scope内でSDK resourceを所有するreader
+		std::vector<OfficialSevenZipEntry> entries ;	// 再preflightした通常file一覧
 		// 展開予算の評価前に行う、archive全体の事前検査結果
 		const NativeError preflightError = preflightArchive( reader, policy, entries) ;
 		// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す
@@ -2417,8 +2513,9 @@ NativeError extractOfficialSevenZipFiles(
 	}
 
 	try {
-		SevenZipReader					   reader( archive, policy) ;	// 一回だけ開く有限SDK reader
-		std::vector<OfficialSevenZipEntry> inspected ;					// 再preflightする通常file一覧
+		// 選択出力を所有する既存領域と同じ保護用途で一回だけ開きます
+		SevenZipReader					   reader( archive, policy, workspace.protectionMode()) ;
+		std::vector<OfficialSevenZipEntry> inspected ;	// 再preflightする通常file一覧
 		// 実際の選択展開前に行う、archive全体の事前検査結果
 		const NativeError preflightError = preflightArchive( reader, policy, inspected) ;
 		// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す

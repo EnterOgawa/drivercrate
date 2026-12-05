@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.28)
 
 project(
     DriverCrate
-    VERSION 1.0.14
+    VERSION 1.0.29
     DESCRIPTION "Torrent-free Windows driver update manager"
     LANGUAGES C CXX RC
 )
@@ -23,8 +23,10 @@ if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
     set(ENV{VSLANG} "${drivercrate_compiler_language}")
     set(drivercrate_include_probe "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/DriverCrateShowIncludes")
     file(MAKE_DIRECTORY "${drivercrate_include_probe}")
-    file(WRITE "${drivercrate_include_probe}/drivercrate_include_probe.h" "\n")
-    file(WRITE "${drivercrate_include_probe}/main.c" "#include \"drivercrate_include_probe.h\"\n")
+    file(WRITE "${drivercrate_include_probe}/drivercrate_include_probe.h" "
+")
+    file(WRITE "${drivercrate_include_probe}/main.c" "#include \"drivercrate_include_probe.h\"
+")
     execute_process(
         COMMAND "${CMAKE_CXX_COMPILER}" /nologo /showIncludes /EP /TC main.c
         WORKING_DIRECTORY "${drivercrate_include_probe}"
@@ -36,8 +38,11 @@ if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
     if(NOT drivercrate_include_result EQUAL 0)
         message(FATAL_ERROR "MSVC include dependency probe failed: ${drivercrate_include_result}")
     endif()
-    string(REGEX MATCH "(^|\n)([^\n]+: +)[A-Za-z]:[/\\\\]" drivercrate_include_match
-        "${drivercrate_include_output}\n${drivercrate_include_error}")
+    string(REGEX MATCH "(^|
+)([^
+]+: +)[A-Za-z]:[/\\\\]" drivercrate_include_match
+        "${drivercrate_include_output}
+${drivercrate_include_error}")
     if(NOT drivercrate_include_match)
         message(FATAL_ERROR "MSVC include dependency prefix could not be detected.")
     endif()
@@ -228,6 +233,7 @@ add_library(drivercrate_platform STATIC
     src/platform/broadcom_update_provider.cpp
     src/platform/broadcom_preparation.cpp
     src/platform/asus_catalog_parser.cpp
+    src/platform/asus_model_driver_zip_evidence.cpp
     src/platform/asus_collector_target_assessment.cpp
     src/platform/local_collector_metadata_projection.cpp
     src/platform/local_collector_projected_executor.cpp
@@ -295,6 +301,7 @@ add_library(drivercrate_platform STATIC
     src/platform/nvidia_winof2_update_provider.cpp
     src/platform/official_cab.cpp
     src/platform/official_catalog_cache.cpp
+    src/platform/program_data_root.cpp
     src/platform/official_catalog_validation.cpp
     src/platform/official_driver_closure.cpp
     src/platform/official_driver_package.cpp
@@ -336,6 +343,8 @@ add_library(drivercrate_platform STATIC
     src/platform/openpgp_signature_verifier.cpp
     src/platform/signed_index_manifest.cpp
     src/platform/signed_index_refresh.cpp
+    src/platform/signed_index_asus_model_zip.cpp
+    src/platform/signed_index_asus_model_zip_record.cpp
     src/platform/public_index_readback.cpp
     src/platform/signed_index_asset_bytes.cpp
     src/platform/signed_index_records.cpp
@@ -347,6 +356,7 @@ add_library(drivercrate_platform STATIC
     src/platform/signed_index_store.cpp
     src/platform/signed_index_record_lookup.cpp
     src/platform/signed_index_scan.cpp
+    src/platform/signed_index_copy_inf_content.cpp
     src/platform/signed_index_candidate_binding.cpp
     src/platform/signed_index_wix_content.cpp
     src/platform/official_msi.cpp
@@ -498,6 +508,11 @@ if(BUILD_TESTING)
     drivercrate_apply_linker_options(drivercrate_local_diagnostic_log_tests)
     add_test(NAME drivercrate_local_diagnostic_log_tests COMMAND drivercrate_local_diagnostic_log_tests)
     target_compile_definitions(drivercrate_platform PRIVATE DRIVERCRATE_INTERNAL_INDEX_TESTS)
+    if(MSVC)
+        # 索引の回帰試験で使用する翻訳単位のCOFFセクション上限を拡張する
+        set_property(SOURCE tests/unit/signed_index_candidate_binding_tests.cpp
+            APPEND PROPERTY COMPILE_OPTIONS /bigobj)
+    endif()
     add_executable(drivercrate_published_inf_identity_tests tests/unit/published_inf_identity_tests.cpp)
     target_link_libraries(drivercrate_published_inf_identity_tests PRIVATE drivercrate_platform)
     drivercrate_apply_compiler_options(drivercrate_published_inf_identity_tests)

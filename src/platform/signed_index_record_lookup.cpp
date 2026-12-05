@@ -2,7 +2,7 @@
 /**
  * @file signed_index_record_lookup.cpp
  * @brief 保存snapshotの期限とcontextを確認して公開ID照合関係を保持します
- * @version 01.11.01
+ * @version 01.18.00
  * @date 2026/10/11
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -34,6 +34,13 @@
  * Ver.01.10.00 Shunji Ogawa  2026/11/22  ベンダー配布の完全Hardware IDを端末照合と証拠凍結に接続
  * Ver.01.11.00 Shunji Ogawa  2026/11/23  WiX配布のWindows対象条件と完全Hardware IDを同じ端末へ照合
  * Ver.01.11.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
+ * Ver.01.12.00 Shunji Ogawa  2026/11/29  互換属性を限定用途と個別端末に結び付ける証拠を追加
+ * Ver.01.13.00 Shunji Ogawa  2026/11/29  Catalogの元端末ごとにHardwareの一致を優先して取得候補を選択
+ * Ver.01.14.00 Shunji Ogawa  2026/11/29  二段規約の署名領域を完全Hardware IDと同じ端末証拠へ結合
+ * Ver.01.15.00 Shunji Ogawa  2026/12/02  連続する元属性欠損の保持と凍結を集約
+ * Ver.01.16.00 Shunji Ogawa  2026/12/02  配置付きSFXの元位置を完全Hardware IDだけに限定
+ * Ver.01.17.00 Shunji Ogawa  2026/12/02  配置付きSFXの元OSと完全IDを同じ検索で照合
+ * Ver.01.18.00 Shunji Ogawa  2026/12/02  配置付き表示INFに限りPCI互換属性を元証拠へ結合
  * </pre>
  *
  * @note 原公開metadataを保持し、Windows適合・rank・導入許可へ昇格しません
@@ -174,6 +181,7 @@ bool NativeIndexPositiveProof::matches( const IndexLookupContext context, const 
  * @param[in] deviceIdentity 完全個別観測が成立したopaque一件をcopyします
  * @param[in] hardwareOnly 端末HardwareIdsだけを照合した観測の場合true
  * @param[in] hardwareIds 同じPnPインスタンスで読んだ全HardwareIdsへの弱参照です
+ * @param[in] catalogCompatible 同じ既登録端末のCompatibleIdsを公式Catalog用途で完全照合した場合true
  */
 //------------------------------------------------------------------------------
 NativeIndexDeviceProof::NativeIndexDeviceProof(
@@ -181,11 +189,12 @@ NativeIndexDeviceProof::NativeIndexDeviceProof(
 	std::string_view classGuid, std::uint32_t ownerThread, std::weak_ptr<const void> lease,
 	std::vector<std::wstring> devices, NativeError error, bool completed,
 	std::wstring deviceIdentity, bool hardwareOnly,
-	std::weak_ptr<const std::vector<std::wstring>> hardwareIds)
+	std::weak_ptr<const std::vector<std::wstring>> hardwareIds, bool catalogCompatible)
 	: context_( context), kind_( kind), publishedId_( publishedId), classGuid_( classGuid),
 	  ownerThread_( ownerThread), lease_( std::move( lease)), devices_( std::move( devices)),
 	  error_( error), completed_( completed), deviceIdentity_( std::move( deviceIdentity)),
-	  hardwareOnly_( hardwareOnly), hardwareIds_( std::move( hardwareIds))
+	  hardwareOnly_( hardwareOnly), catalogCompatible_( catalogCompatible),
+	  hardwareIds_( std::move( hardwareIds))
 {
 	static_cast<void>( key) ;
 }
@@ -203,6 +212,7 @@ NativeIndexDeviceProof::NativeIndexDeviceProof(
  * @param[in] completed 元callbackの完了区分です
  * @param[in] deviceIdentity 使用対象のopaque一件です。同cohortの他deviceも拒否します
  * @param[in] hardwareOnly 使用時に要求する端末HardwareIds限定の照合区分
+ * @param[in] allowCatalogCompatible 同じ公開用途と端末条件で互換属性の証拠を許可する場合true
  * @return 全一致と元leaseの生存が成立した場合だけtrueです
  */
 //------------------------------------------------------------------------------
@@ -210,15 +220,31 @@ bool NativeIndexDeviceProof::matches(
 	const IndexLookupContext context, const IndexPnpIdKind kind, const std::string_view publishedId,
 	const std::string_view classGuid, const std::uint32_t ownerThread,
 	const std::span<const std::wstring> devices, const NativeError error, const bool completed,
-	const std::wstring_view deviceIdentity, const bool hardwareOnly) const noexcept
+	const std::wstring_view deviceIdentity, const bool hardwareOnly,
+	const bool allowCatalogCompatible) const noexcept
 {
-	return hardwareOnly == hardwareOnly_ && context == context_ && kind == kind_ &&
-		   publishedId == publishedId_ && classGuid == classGuid_ && ownerThread == ownerThread_ &&
-		   !lease_.expired() && error == error_ && completed == completed_ &&
-		   deviceIdentity == deviceIdentity_ && !deviceIdentity_.empty() && !devices_.empty() &&
-		   devices_.size() <= 32U && devices.size() == devices_.size() &&
+	const bool matchScope = catalogCompatible_
+								? (hardwareOnly && hardwareOnly_ && allowCatalogCompatible)
+								: hardwareOnly == hardwareOnly_ ;	// 別用途への証拠の流用を拒否します
+	return matchScope && context == context_ && kind == kind_ && publishedId == publishedId_ &&
+		   classGuid == classGuid_ && ownerThread == ownerThread_ && !lease_.expired() &&
+		   error == error_ && completed == completed_ && deviceIdentity == deviceIdentity_ &&
+		   !deviceIdentity_.empty() && !devices_.empty() && devices_.size() <= 32U &&
+		   devices.size() == devices_.size() &&
 		   std::equal( devices.begin(), devices.end(), devices_.begin()) &&
 		   std::ranges::find( devices_, deviceIdentity_) != devices_.end() ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 一致に使った端末属性がCatalog用途のCompatibleIdsかを返します
+ * @return 発行元が既登録・既知Classと同じCompatibleIdsを完全照合した場合trueです
+ * @note 取得や導入の前には、同じ公開位置と端末についてmatchesと現在の属性を検証します
+ */
+//------------------------------------------------------------------------------
+bool NativeIndexDeviceProof::catalogCompatible() const noexcept
+{
+	return catalogCompatible_ ;
 }
 
 //------------------------------------------------------------------------------
@@ -237,8 +263,8 @@ IndexPlatformFirmwareMatch NativeIndexDeviceProof::platformFirmwareMatch(
 	const std::uint32_t ownerThread, const std::wstring_view deviceIdentity) const noexcept
 {
 	// 同じスキャン・所有スレッド・PnPインスタンスの観測だけを使います
-	if( !hardwareOnly_ || kind_ != IndexPnpIdKind::HARDWARE || context != context_ ||
-	   ownerThread != ownerThread_ || GetCurrentThreadId() != ownerThread_ ||
+	if( !hardwareOnly_ || catalogCompatible_ || kind_ != IndexPnpIdKind::HARDWARE ||
+	   context != context_ || ownerThread != ownerThread_ || GetCurrentThreadId() != ownerThread_ ||
 	   deviceIdentity.empty() || deviceIdentity != deviceIdentity_ ||
 	   record.publishedIdentityEvidence.classGuid != classGuid_) {
 		return {} ;
@@ -270,6 +296,24 @@ IndexPublicIdResolution IndexPublicIdResolver::resolveHardwareId(
 	static_cast<void>( classGuid) ;
 	static_cast<void>( present) ;
 	return {.context = context} ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 公式Catalogの公表IDを既定のHardwareIds限定照合へ委譲します
+ * @param[in] publishedId 同じ公開対象表とModels行に載る公表Hardware IDです
+ * @param[in] classGuid 元Catalog配布のClassGUIDです
+ * @param[in] context 元scanとinventoryの照合contextです
+ * @param[in] present 同期中に借用する同scanの全present opaqueです
+ * @return 既存のHardwareIds限定照合の結果です
+ * @note 互換属性の証拠は専用のnative実装だけが発行できます
+ */
+//------------------------------------------------------------------------------
+IndexPublicIdResolution IndexPublicIdResolver::resolveCatalogId(
+	std::string_view publishedId, std::string_view classGuid, IndexLookupContext context,
+	std::span<const std::wstring> present) const
+{
+	return resolveHardwareId( publishedId, classGuid, context, present) ;
 }
 
 //------------------------------------------------------------------------------
@@ -330,15 +374,17 @@ IndexPlatformMachineIdentity parseIndexPlatformMachine( std::wstring_view manufa
  * @brief 元ModelsのID位置を型付き配布対象条件に照合します
  * @param[in] record 元Modelsと対象位置を持つ認証済みレコード
  * @param[in] publicIdIndex 元ModelsでのID位置
- * @return 位置が存在し、対象条件を満たす場合trueです。WiXでは完全Hardware IDに限ります
+ * @param[in] requireExactHardware 真の場合は完全なHardware IDだけを認めます
+ * @return 位置と元対象条件が成立した場合trueです。WiXと配置付きSFXは完全Hardware IDに限ります
  */
 //------------------------------------------------------------------------------
-bool isIndexLookupIdEligible( const IndexDistributionRecord &record,
-							 const std::size_t				publicIdIndex) noexcept
+bool isIndexLookupIdEligible( const IndexDistributionRecord &record, const std::size_t publicIdIndex,
+							 const bool requireExactHardware) noexcept
 {
 	const auto &ids = record.publishedIdentityEvidence.pnpIds ;	// 同じ公開Modelsの元ID群です
 	return publicIdIndex < ids.size() &&
-		   (!record.wixContentEvidence || isExactWixHardwareId( ids[publicIdIndex])) &&
+		   (!(requireExactHardware || record.wixContentEvidence || record.copyInfEvidence) ||
+			isExactWixHardwareId( ids[publicIdIndex])) &&
 		   (!record.catalogHardwareScope ||
 			std::ranges::binary_search( record.catalogHardwareScope->hardwareIdIndices,
 									   publicIdIndex)) &&
@@ -353,21 +399,21 @@ bool isIndexLookupIdEligible( const IndexDistributionRecord &record,
 namespace {
 //------------------------------------------------------------------------------
 /**
- * @brief WiXの元配布が同じスキャンで観測したWindowsに合わない理由を返します
+ * @brief 専用配布が同じスキャンで観測したWindowsに合わない理由を返します
  * @param[in] record 同じ署名索引で確認した元レコードです
  * @param[in] host 同じ操作で取得したWindowsの元観測です。未実施ならnullです
- * @return 対象条件が合うかWiX以外なら空、観測不足又は対象外ならその理由です
+ * @return 対象条件が合うか専用配布以外なら空、観測不足又は対象外ならその理由です
  */
 //------------------------------------------------------------------------------
-[[nodiscard]] std::optional<IndexRecordMatchReason> wixHostRejection(
+[[nodiscard]] std::optional<IndexRecordMatchReason> inspectionHostRejection(
 	const IndexDistributionRecord &record, const WindowsHostPlatformObservation *host) noexcept
 {
-	// 従来の配布レコードにはWiX専用の対象条件を適用しません
-	if( !record.wixContentEvidence) {
+	// 従来の配布レコードには専用配布の対象条件を適用しません
+	if( !record.wixContentEvidence && !record.copyInfEvidence) {
 		return std::nullopt ;
 	}
 
-	const auto result = matchWixIndexHost(
+	const auto result = matchIndexInspectionHost(
 		record, host ? *host : WindowsHostPlatformObservation{}) ;	// 同じスキャンの元観測に限ります
 	// Windowsの対象条件が合う場合だけ端末のHardware IDとの照合を許可します
 	if( result.state == IndexHostGateState::ALLOW_UNVERIFIED) {
@@ -375,8 +421,41 @@ namespace {
 	}
 
 	return result.state == IndexHostGateState::UNKNOWN
-			   ? IndexRecordMatchReason::WIX_HOST_UNAVAILABLE
-			   : IndexRecordMatchReason::WIX_HOST_MISMATCH ;
+			   ? IndexRecordMatchReason::INSPECTION_HOST_UNAVAILABLE
+			   : IndexRecordMatchReason::INSPECTION_HOST_MISMATCH ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ元署名行と現在のクライアント観測に限ってCatalog互換照合を許可します
+ * @param[in] snapshot 発行元と同じ署名済み索引です
+ * @param[in] recordIndex 端末用レコードの検査済み位置です
+ * @param[in] context 元スキャンとインベントリの文脈です
+ * @return 公式Catalog公開用途と対象x64クライアントの条件が成立したときtrueです
+ * @pre recordIndexは端末用レコード数未満です
+ * @note 端末の登録状態・Class・属性は個別のnative照合へ任せます
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool allowsCatalogCompatibleLookup( const AuthenticatedIndexSnapshot &snapshot,
+												 std::size_t					   recordIndex,
+												 IndexLookupContext				   context) noexcept
+{
+	const auto *host = snapshot.windowsHost( context) ;	// 同スキャンのWindows観測です
+	// 対象OS不明、Server、非x64では既存のHardware限定を維持します
+	if( !snapshot.allowsCatalogCompatibleIds( recordIndex) || !host ||
+	   host->state != WindowsHostObservationState::OBSERVED || !host->value ||
+	   host->value->majorVersion != 10U || host->value->minorVersion != 0U ||
+	   host->value->productType != VER_NT_WORKSTATION ||
+	   host->value->nativeArchitecture != PROCESSOR_ARCHITECTURE_AMD64) {
+		return false ;
+	}
+
+	const auto &record = snapshot.consumerRecords()[recordIndex] ;	// 同じ元配布行です
+	const auto	target = host->value->buildNumber >= 22000U
+							 ? IndexTargetOs::WINDOWS_11
+							 : IndexTargetOs::WINDOWS_10 ;	// 同じ対象OSです
+	return host->value->buildNumber != 0U && record.targetOs.value == target &&
+		   !record.platformDeviceScope && record.platformFirmwareGroups.empty() ;
 }
 
 //------------------------------------------------------------------------------
@@ -435,12 +514,14 @@ std::optional<IndexRecordMatchReason> platformMachineRejection(
  * @param[in] publishedId 原recordの公開IDです
  * @param[in] classGuid 原recordの公開Classです
  * @param[in] hardwareOnly 元の照合が端末HardwareIdsに限定される場合true
+ * @param[in] allowCatalogCompatible 同じ公式Catalog用途で端末互換属性を許可する場合true
  * @return 一件以上の認証済みslotがあり、存在する証拠が全て完全一致した場合trueです
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] bool verifiedDeviceProofs( const IndexPublicIdResolution &resolution,
 										IndexPnpIdKind kind, std::string_view publishedId,
-										std::string_view classGuid, bool hardwareOnly)
+										std::string_view classGuid, bool hardwareOnly,
+										bool allowCatalogCompatible)
 {
 	// 欠損や大量cohortを一部の成功証拠で補完しません
 	if( resolution.devices.empty() || resolution.devices.size() > 32U ||
@@ -460,7 +541,7 @@ std::optional<IndexRecordMatchReason> platformMachineRejection(
 		// 同cohortの他deviceや別公開tupleへの転用を認めません
 		if( !proof->matches( resolution.context, kind, publishedId, classGuid, GetCurrentThreadId(),
 						   resolution.devices, resolution.error, resolution.completed,
-						   resolution.devices[index], hardwareOnly)) {
+						   resolution.devices[index], hardwareOnly, allowCatalogCompatible)) {
 			return false ;
 		}
 
@@ -482,12 +563,14 @@ std::optional<IndexRecordMatchReason> platformMachineRejection(
  * @param[in] publishedId 元recordの公開identifierです。保持しません
  * @param[in] classGuid 元recordの公開Classです。保持しません
  * @param[in] hardwareOnly 元の照合が端末HardwareIdsに限定される場合true
+ * @param[in] allowCatalogCompatible 同じ公式Catalog用途で端末互換属性を許可する場合true
  */
 //------------------------------------------------------------------------------
 void applyResolution( IndexRecordRelation &relation, const IndexPublicIdResolution &resolution,
 					 const std::set<std::wstring_view> &present, std::size_t &retainedIdentities,
 					 std::size_t maximumRelatedIdentities, IndexPnpIdKind kind,
-					 std::string_view publishedId, std::string_view classGuid, bool hardwareOnly)
+					 std::string_view publishedId, std::string_view classGuid, bool hardwareOnly,
+					 bool allowCatalogCompatible)
 {
 	relation.error = resolution.error ;
 	// 古いcallbackを現在のrelationへ適用しない
@@ -501,8 +584,9 @@ void applyResolution( IndexRecordRelation &relation, const IndexPublicIdResoluti
 		resolution.positiveProof->matches(
 			relation.context, kind, publishedId, classGuid, GetCurrentThreadId(),
 			resolution.devices, resolution.error) ;	// 公開DTOだけでは成立しない同native根拠です
-	const bool verifiedDevices = verifiedDeviceProofs( resolution, kind, publishedId, classGuid,
-													  hardwareOnly) ;	// 同用途の個別証拠
+	const bool verifiedDevices =
+		verifiedDeviceProofs( resolution, kind, publishedId, classGuid, hardwareOnly,
+							 allowCatalogCompatible) ;	// 同用途の個別証拠
 	// 存在する個別証拠が不正な結果を完全DTOへ読み替えません
 	if( (!resolution.deviceProofs.empty() || (hardwareOnly && !resolution.devices.empty())) &&
 	   !verifiedDevices) {
@@ -589,6 +673,22 @@ void applyResolution( IndexRecordRelation &relation, const IndexPublicIdResoluti
 	}
 }
 
+//------------------------------------------------------------------------------
+/**
+ * @brief 端末へ結び付かない属性欠損の元関係かを確認します
+ * @param[in] relation 保持又は凍結する同じ元公開IDの関係です
+ * @return 公開IDがあり、端末と証拠のない未判定のERROR_NOT_FOUNDだけtrueです
+ */
+//------------------------------------------------------------------------------
+bool isMissingPropertyRelation( const IndexRecordRelation &relation) noexcept
+{
+	return relation.publicIdIndex && relation.state == IndexRecordMatchState::UNDETERMINED &&
+		   relation.reason == IndexRecordMatchReason::RESOLVER_FAILED &&
+		   relation.error == static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_NOT_FOUND)) &&
+		   !relation.deviceIdentity && relation.relatedDevices.empty() && !relation.positiveProof &&
+		   !relation.deviceProof && !relation.resolutionCompleted ;
+}
+
 } // namespace
 
 //------------------------------------------------------------------------------
@@ -608,6 +708,49 @@ SignedIndexRecordLookup::SignedIndexRecordLookup(
 	: snapshot_( std::move( snapshot)), relations_( std::move( relations)), context_( context),
 	  progress_( progress), nativeLease_( std::move( nativeLease))
 {
+	// 互換属性がなければ既存の関係だけを保持し、一時的な端末別の集合を確保しません
+	if( std::ranges::none_of( relations_, []( const IndexRecordRelation &relation) {
+		   return relation.deviceProof && relation.deviceProof->catalogCompatible() ;
+	   })) {
+		return ;
+	}
+
+	std::set<std::pair<std::size_t, std::wstring_view>>
+		selected ;	// 同じ端末と元行を構築中だけ借用します
+	// 元行のどの位置に一致した場合も完全Hardware IDを先に採用します
+	for( const auto &relation : relations_) {
+		// 元行の互換属性を使える場合でも、同じ機器にあるHardwareの証拠を先に採用する
+		if( relation.deviceIdentity && relation.deviceProof &&
+		   !relation.deviceProof->catalogCompatible() &&
+		   (snapshot_->allowsCatalogCompatibleIds( relation.recordIndex) ||
+			snapshot_->consumerRecords()[relation.recordIndex].copyInfEvidence)) {
+			selected.emplace( relation.recordIndex, *relation.deviceIdentity) ;
+		}
+	}
+
+	// 完全Hardware IDで同じ候補が得られない端末には最初の互換属性を一件だけ選びます
+	for( std::size_t index{}; index < relations_.size(); ++index) {
+		const auto &relation = relations_[index] ;	// 同lookupが所有する元位置です
+		// 完全Hardware IDとの重複と同じ端末の複数IDを取得枠へ数えません
+		if( relation.deviceIdentity && relation.deviceProof &&
+		   relation.deviceProof->catalogCompatible() &&
+		   selected.emplace( relation.recordIndex, *relation.deviceIdentity).second) {
+			preferredCatalogCompatible_.push_back( index) ;
+		}
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ署名行と端末で取得に使う互換属性の証拠かを調べます
+ * @param[in] relationIndex 同lookupの元関係位置です
+ * @return 完全Hardware IDの一致がなく最初の互換属性証拠に結んだ位置だけtrueです
+ */
+//------------------------------------------------------------------------------
+bool SignedIndexRecordLookup::preferredCatalogCompatibleRelation(
+	const std::size_t relationIndex) const noexcept
+{
+	return std::ranges::binary_search( preferredCatalogCompatible_, relationIndex) ;
 }
 
 //------------------------------------------------------------------------------
@@ -772,22 +915,35 @@ IndexRecordLookupResult lookupSignedIndexRecords(
 			// 端末条件の拒否を優先し、通過したレコードだけWiXのWindows条件を適用します
 			const auto recordRejection =
 				machineRejection ? machineRejection
-								 : wixHostRejection( record, snapshot->windowsHost( request)) ;
+								 : inspectionHostRejection( record, snapshot->windowsHost( request)) ;
+			const bool linkedTerms = snapshot->isLinkedTermsRecord( index) ;	// 専用の署名領域です
 			const bool hardwareOnly =
 				// 照合する端末IDの範囲です
-				requiresExactIndexHardwareMatch( record) ;
-			const auto requiredCalls =
+				linkedTerms || requiresExactIndexHardwareMatch( record) ;
+			const bool allowCatalogCompatible =
+				hardwareOnly && allowsCatalogCompatibleLookup( *snapshot, index,
+															  request) ;	// 同じ原署名と端末条件です
+			auto requiredCalls =
 				// 全Modelsの処理件数と端末照合の呼出し数を分ける
-				record.wixContentEvidence && publicIds != 0U
+				(record.wixContentEvidence || record.copyInfEvidence) && publicIds != 0U
 					? static_cast<std::size_t>(
 						  std::ranges::count_if( evidence.pnpIds, isExactWixHardwareId))
-				: hardwareOnly && publicIds != 0U
+				: !linkedTerms && hardwareOnly && publicIds != 0U
 					? (record.archiveHardwareScope
 						   ? record.archiveHardwareScope->hardwareIdIndices.size()
 					   : record.catalogHardwareScope
 						   ? record.catalogHardwareScope->hardwareIdIndices.size()
 						   : record.platformDeviceScope->hardwareIdIndices.size())
 					: publicIds ;
+			// 専用索引の呼出し数は、完全Hardware IDと元対象位置の積集合だけです
+			if( linkedTerms) {
+				requiredCalls = 0U ;
+				// 全公開位置を確認し、許可した元IDだけをcallback枠に算入します
+				for( std::size_t idIndex = 0U; idIndex < publicIds; ++idIndex) {
+					requiredCalls += isIndexLookupIdEligible( record, idIndex, true) ? 1U : 0U ;
+				}
+			}
+
 			// 取消し・期限後に次recordを開始しません
 			if( budget.stopRequested && budget.stopRequested()) {
 				progress.stopReason = IndexLookupStopReason::STOP_REQUESTED ;
@@ -810,12 +966,14 @@ IndexRecordLookupResult lookupSignedIndexRecords(
 			std::vector<IndexRecordRelation> staged ;			// 原aggregateと全投影をrecord単位で保留します
 			auto		stagedIdentities = retainedIdentities ;	// 未commit時は元累計へ戻ります
 			std::size_t definitive{} ;							// このrecordの完了した確定不一致ID数です
-			const auto	isDefinitive = []( const IndexRecordRelation &relation) {
-				 return relation.state == IndexRecordMatchState::UNMATCHED &&
-						relation.reason == IndexRecordMatchReason::NO_RELATION &&
-						relation.error == 0U && !relation.deviceIdentity &&
-						relation.relatedDevices.empty() && !relation.positiveProof &&
-						!relation.deviceProof ;
+			std::optional<std::size_t>
+					   previousMissingId ;	// 同じ属性欠損を観測した直前の元ID位置です
+			const auto isDefinitive = []( const IndexRecordRelation &relation) {
+				return relation.state == IndexRecordMatchState::UNMATCHED &&
+					   relation.reason == IndexRecordMatchReason::NO_RELATION &&
+					   relation.error == 0U && !relation.deviceIdentity &&
+					   relation.relatedDevices.empty() && !relation.positiveProof &&
+					   !relation.deviceProof ;
 			} ; // 唯一の不一致集約条件です
 			bool stopped{} ;	// 一件でも途中停止ならrecord全体を未commitにします
 			// 失効行は全IDの元位置を保持したまま、レコード単位の未判定一件だけを発行します
@@ -828,7 +986,7 @@ IndexRecordLookupResult lookupSignedIndexRecords(
 				base.reason = *recordRejection ;
 				base.state =
 					(*recordRejection == IndexRecordMatchReason::PLATFORM_MACHINE_MISMATCH ||
-					 *recordRejection == IndexRecordMatchReason::WIX_HOST_MISMATCH)
+					 *recordRejection == IndexRecordMatchReason::INSPECTION_HOST_MISMATCH)
 						? IndexRecordMatchState::UNMATCHED
 						: IndexRecordMatchState::UNDETERMINED ;
 				staged.push_back( std::move( base)) ;
@@ -849,8 +1007,12 @@ IndexRecordLookupResult lookupSignedIndexRecords(
 					auto relation		   = base ;	// 元recordへ結ぶ独立したID結果です
 					relation.publicIdIndex = idIndex ;
 					const auto &id		   = evidence.pnpIds[idIndex] ;	// 原公開IDの借用です
+					const bool	scopedCompatible =
+						allowCatalogCompatible ||
+						// この元IDだけの用途
+						snapshot->allowsCopyInfCompatibleId( index, idIndex) ;
 					// 公式表の対象外は端末への照合を試みず、確定不一致として元位置を保持する
-					if( !isIndexLookupIdEligible( record, idIndex)) {
+					if( !isIndexLookupIdEligible( record, idIndex, linkedTerms)) {
 						relation.state	= IndexRecordMatchState::UNMATCHED ;
 						relation.reason = IndexRecordMatchReason::NO_RELATION ;
 					}
@@ -865,8 +1027,11 @@ IndexRecordLookupResult lookupSignedIndexRecords(
 						const auto identitiesBefore = stagedIdentities ;	// このID前のopaque累計です
 						try {
 							const auto resolution =
-								// 公式配布対象だけをHardwareIds限定で照合します
-								hardwareOnly
+								// 認証した対象だけを専用の端末属性照合へ渡します
+								scopedCompatible
+									? resolver->resolveCatalogId( id.value, evidence.classGuid,
+																 request, present)
+								: hardwareOnly
 									? resolver->resolveHardwareId( id.value, evidence.classGuid,
 																  request, present)
 									: resolver->resolve( id.kind, id.value, evidence.classGuid,
@@ -881,10 +1046,25 @@ IndexRecordLookupResult lookupSignedIndexRecords(
 
 							applyResolution( relation, resolution, identities, stagedIdentities,
 											budget.maximumRelatedIdentities, id.kind, id.value,
-											evidence.classGuid, hardwareOnly) ;
+											evidence.classGuid, hardwareOnly, scopedCompatible) ;
 							// 最初の元診断は保持容量拒否時にも失いません
 							if( result.error == 0U) {
 								result.error = relation.error ;
+							}
+
+							// 未検証の候補を返した応答を含めず、直前の同じ欠損範囲だけを延ばす
+							if( budget.compactMissingProperties &&
+							   isMissingPropertyRelation( relation) && !resolution.completed &&
+							   resolution.devices.empty() && resolution.deviceProofs.empty() &&
+							   !resolution.positiveProof) {
+								// 元IDの間に別の照合結果があれば、新しい範囲として保持する
+								if( previousMissingId && *previousMissingId + 1U == idIndex) {
+									++staged.back().additionalMissingPropertyIds ;
+									previousMissingId = idIndex ;
+									continue ;
+								}
+
+								previousMissingId = idIndex ;
 							}
 
 							// Opaque不足を一部のpositiveへ切り詰めません
@@ -897,7 +1077,8 @@ IndexRecordLookupResult lookupSignedIndexRecords(
 							// 認証済み個別投影は原aggregateと全slotを原子的に保留します
 							if( !relation.deviceIdentity && !relation.relatedDevices.empty() &&
 							   verifiedDeviceProofs( resolution, id.kind, id.value,
-													evidence.classGuid, hardwareOnly)) {
+													evidence.classGuid, hardwareOnly,
+													scopedCompatible)) {
 								const auto proofCount =
 									static_cast<std::size_t>( std::ranges::count_if(
 										resolution.deviceProofs, []( const auto &proof) {
@@ -964,7 +1145,7 @@ IndexRecordLookupResult lookupSignedIndexRecords(
 						// 私有coverageへ集約できる元結果です
 						isDefinitive( relation) ;
 					definitive += noRelation ? 1U : 0U ;
-					// 集約可能な確定不一致以外は、一時結果も残保持枠内だけで保持します
+					// 確定不一致と既存の属性欠損範囲を除き、残保持枠内で元関係を保持する
 					if( !budget.compactNoRelations || !noRelation) {
 						// 次tupleの確保前にrecord全体を残件へ戻します
 						if( staged.size() >= budget.maximumRelations - relations.size()) {
@@ -1108,11 +1289,18 @@ IndexRecordLookupResult SignedIndexRecordLookup::freezeOwnedBatches(
 			}
 
 			std::size_t aggregateIds{} ;	// 投影を重複加算しない元公開IDtuple数です
+			std::pair<std::size_t, std::size_t> earliestPosition{
+				coverage.recordOffset, 0U} ;	// 次に許可する最小のrecordとID位置です
 			// 全保持tupleを元record/hash/source/公開IDとleaseへ結び直します
 			for( const auto &relation : batch.relations_) {
+				const std::pair position{relation.recordIndex,
+										 // 走査順の元位置です
+										 relation.publicIdIndex.value_or( 0U)} ;
+				// 個別投影は同じ位置、集約範囲後は範囲の外にあることを要求する
 				// 他recordへの転用や重複tupleを拒否します
 				if( relation.context != context || relation.recordIndex < coverage.recordOffset ||
 				   relation.recordIndex >= coverage.nextRecordOffset ||
+				   position < earliestPosition ||
 				   !seen.emplace( relation.recordIndex, relation.publicIdIndex,
 								 relation.deviceIdentity)
 						.second) {
@@ -1132,16 +1320,50 @@ IndexRecordLookupResult SignedIndexRecordLookup::freezeOwnedBatches(
 					return result ;
 				}
 
+				const bool linkedTerms =
+					// 元署名の専用領域
+					snapshot->isLinkedTermsRecord( relation.recordIndex) ;
+				earliestPosition = position ;
+				// 端末証拠のない元範囲の形と、同じ署名行に収まる連続位置だけを受理する
+				if( relation.additionalMissingPropertyIds != 0U) {
+					// 別の診断やレコードをまたぐ範囲から凍結済み結果を作らない
+					if( !isMissingPropertyRelation( relation) ||
+					   relation.additionalMissingPropertyIds >=
+						   evidence.pnpIds.size() - position.second) {
+						result.status = IndexRecordLookupStatus::STALE_CONTEXT ;
+						return result ;
+					}
+
+					earliestPosition.second += 1U + relation.additionalMissingPropertyIds ;
+					// 照合を許可していないIDを元エラーの範囲へ含めない
+					for( auto idIndex = position.second; idIndex < earliestPosition.second;
+						++idIndex) {
+						// 公式対象外の位置を照合済みとして認めない
+						if( !isIndexLookupIdEligible( record, idIndex, linkedTerms)) {
+							result.status = IndexRecordLookupStatus::STALE_CONTEXT ;
+							return result ;
+						}
+					}
+				}
+
 				const bool hardwareOnly =
 					// 元配布の完全ID条件です
-					requiresExactIndexHardwareMatch( record) ;
-				// 端末へ結び付く対象付き関係は元位置とHardwareIds限定の証拠を必要とする
+					linkedTerms || requiresExactIndexHardwareMatch( record) ;
+				const bool allowCatalogCompatible =
+					// 署名領域と元端末の両方で成立した互換IDの例外
+					hardwareOnly &&
+					(allowsCatalogCompatibleLookup( *snapshot, relation.recordIndex, context) ||
+					 (relation.publicIdIndex &&
+					  snapshot->allowsCopyInfCompatibleId( relation.recordIndex,
+														  *relation.publicIdIndex))) ;
+				// 凍結時も同じ元公開用途とWindowsに限ります
+				// 端末へ結び付く対象付き関係は元位置と端末属性の証拠を必要とする
 				if( hardwareOnly && relation.deviceIdentity &&
 				   (!relation.publicIdIndex ||
-					!isIndexLookupIdEligible( record, *relation.publicIdIndex) ||
+					!isIndexLookupIdEligible( record, *relation.publicIdIndex, linkedTerms) ||
 					!relation.deviceProof || relation.positiveProof ||
 					platformMachineRejection( record, snapshot->platformMachine( context)) ||
-					wixHostRejection( record, snapshot->windowsHost( context)))) {
+					inspectionHostRejection( record, snapshot->windowsHost( context)))) {
 					result.status = IndexRecordLookupStatus::STALE_CONTEXT ;
 					return result ;
 				}
@@ -1165,7 +1387,7 @@ IndexRecordLookupResult SignedIndexRecordLookup::freezeOwnedBatches(
 						!relation.deviceProof->matches(
 							context, id.kind, id.value, evidence.classGuid, GetCurrentThreadId(),
 							relation.relatedDevices, relation.error, relation.resolutionCompleted,
-							*relation.deviceIdentity, hardwareOnly))) {
+							*relation.deviceIdentity, hardwareOnly, allowCatalogCompatible))) {
 						result.status = IndexRecordLookupStatus::STALE_CONTEXT ;
 						return result ;
 					}
@@ -1175,13 +1397,15 @@ IndexRecordLookupResult SignedIndexRecordLookup::freezeOwnedBatches(
 				if( !relation.publicIdIndex &&
 				   (relation.reason == IndexRecordMatchReason::RECORD_REGION_EXPIRED ||
 					relation.reason == IndexRecordMatchReason::PLATFORM_MACHINE_UNAVAILABLE ||
-					relation.reason == IndexRecordMatchReason::PLATFORM_MACHINE_MISMATCH)) {
+					relation.reason == IndexRecordMatchReason::PLATFORM_MACHINE_MISMATCH ||
+					relation.reason == IndexRecordMatchReason::INSPECTION_HOST_UNAVAILABLE ||
+					relation.reason == IndexRecordMatchReason::INSPECTION_HOST_MISMATCH)) {
 					aggregateIds += publishedIdCount( record) ;
 				}
 
 				aggregateIds += relation.publicIdIndex &&
 										relation.state != IndexRecordMatchState::VERIFIED_DEVICE
-									? 1U
+									? 1U + relation.additionalMissingPropertyIds
 									: 0U ;
 				// Batch完了後に失効した元関係から取得に使える端末証拠を発行しません
 				if( !relation.relatedDevices.empty() &&

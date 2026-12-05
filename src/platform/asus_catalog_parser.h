@@ -1,8 +1,8 @@
 //------------------------------------------------------------------------------
 /**
  * @file asus_catalog_parser.h
- * @brief ASUS公式support page parser定義
- * @version 01.05.02
+ * @brief ASUS公式support pageとOS別配布一覧のparser定義
+ * @version 01.07.00
  * @date 2026/09/04
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -34,9 +34,11 @@
  * Ver.01.05.00 Shunji Ogawa  2026/09/28  収集専用の必須制御付き入口を追加
  * Ver.01.05.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.05.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.06.00 Shunji Ogawa  2026/11/29  OS別一覧の機種別ドライバーZIP選択と再照合を追加
+ * Ver.01.07.00 Shunji Ogawa  2026/11/30  元パッケージ版の表記形式と順位の読取りを追加
  * </pre>
  *
- * @note ASUS公式製品pageのserver-side HTMLに埋め込まれたNuxt JSONだけを有限に解析します。本結果だけでPnP適用性またはinstall可否を決定しません
+ * @note ASUS公式製品page内のNuxt JSONとGetPDDriversのJSONを有限に解析します。PnP適用性および取得・導入許可は呼出し側で扱います
  */
 //------------------------------------------------------------------------------
 
@@ -46,6 +48,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -239,4 +242,153 @@ struct AsusCollectorPageResult {
 	std::wstring_view html, std::wstring_view expectedModel, std::wstring_view expectedOsName,
 	std::wstring_view expectedCategory, std::uint64_t maximumBytes,
 	OfficialCollectorHttpControl &control, AsusCollectorPageResult &result) ;
+
+//------------------------------------------------------------------------------
+// ASUS公式OS別配布一覧の値型定義
+//------------------------------------------------------------------------------
+
+/** @brief GetPDDriversで確認したWindowsクライアントx64の選択肢です */
+enum class AsusModelDriverZipOs {
+	/// Windows 10 x64に対応する選択値45です
+	WINDOWS_10_X64,
+	/// Windows 11 x64に対応する選択値52です
+	WINDOWS_11_X64,
+} ;
+
+/** @brief 外部定義で固定する元機種・OS・配布系列を同期呼出し中だけ借用します */
+struct AsusModelDriverZipSelector {
+	/// 公式要求に使うASCII空白を含む元機種名。応答と完全一致させます
+	std::wstring_view	 model ;
+	/// 公式要求と元行の両方に結ぶ選択肢
+	AsusModelDriverZipOs os{AsusModelDriverZipOs::WINDOWS_11_X64} ;
+	/// 公式一覧で選ぶ非boot-critical driver分類の元表示名
+	std::wstring_view	 category ;
+	/// 版や日付より前にある系列固有の公式タイトル接頭辞。大文字と小文字を区別します
+	std::wstring_view	 titlePrefix ;
+	/// 版や日付より前にある系列固有の公式ZIP basename接頭辞。大文字と小文字を区別します
+	std::wstring_view	 basenamePrefix ;
+	/// 非空なら選択行へ要求する大文字小文字を保持した元SHA-256。再照合に使用できます
+	std::wstring_view	 expectedPublishedSha256{} ;
+} ;
+
+/** @brief 一意の公式一覧行が所有する公開値です。本体取得・検査の許可は含みません */
+struct AsusModelDriverZipRow {
+	/// 応答に記載された元機種名
+	std::wstring				model ;
+	/// 公式要求と一致した元OSの選択肢
+	AsusModelDriverZipOs		os{AsusModelDriverZipOs::WINDOWS_11_X64} ;
+	/// 元行が属する分類名
+	std::wstring				category ;
+	/// OS選択値とbasenameを含む元の七要素Id
+	std::wstring				id ;
+	/// 元の公式表示名
+	std::wstring				title ;
+	/// 十進四要素又は暦日形式を保持した一覧の元パッケージ版
+	std::wstring				version ;
+	/// 実在するYYYY/MM/DDの元公開日
+	std::wstring				releaseDate ;
+	/// 元のDownloadUrl.Global相対path。queryや認証値は含みません
+	std::wstring				globalPath ;
+	/// 応答に公表された大小文字を保持した64桁SHA-256
+	std::wstring				publishedSha256 ;
+	/// 本体のhash照合に渡せる小文字64桁SHA-256
+	std::wstring				sha256 ;
+	/// 有効な元容量表示。取得できない表示はnulloptで、実バイト数と取得上限は別に決定します
+	std::optional<std::wstring> displaySize ;
+
+	/**
+	 * @brief 再確認した行と元の公開証拠の完全一致を判定します
+	 * @param[in] other 比較する元一覧行
+	 * @return 全公開値が元表記まで等しい場合true
+	 */
+	[[nodiscard]] bool			operator==( const AsusModelDriverZipRow &other) const = default ;
+} ;
+
+/**
+ * @brief 同じ表記形式の中だけで順位に使う公式パッケージ版です
+ */
+struct AsusModelDriverZipPackageVersion {
+	/// 四要素版のpacked値又は暦日のYYYYMMDDです
+	std::uint64_t order{} ;
+	/// 暦日形式の版が成立した場合にtrueです
+	bool		  calendar{} ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief ASUS機種別ZIPの公式パッケージ版を表記形式と順位へ読み取ります
+ * @param[in] version 公式一覧または元行から借りたパッケージ版です
+ * @return 十進四要素又は実在するASCII YYYY.MM.DDの順位です。不正値は空です
+ * @note 端末の更新判定には元INFのドライバー版を使います
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::optional<AsusModelDriverZipPackageVersion> parseAsusModelDriverZipPackageVersion(
+	std::wstring_view version) ;
+
+/** @brief 選択判定の固定終了理由です。本文や機種の自由文を診断に含めません */
+enum class AsusModelDriverZipHold {
+	/// 制御による中止、有限上限または基盤障害で判定が完了しませんでした
+	NOT_EVALUATED,
+	/// 確認した一行を返しました
+	NONE,
+	/// 要求した機種・OS・系列または元hashの設定が不正です
+	INVALID_SELECTOR,
+	/// JSON本文、成功状態または選択対象の一覧構造が不正です
+	INVALID_RESPONSE,
+	/// 応答の元機種が要求と異なります
+	MODEL_MISMATCH,
+	/// 要求した分類が見つかりません
+	CATEGORY_NOT_FOUND,
+	/// 分類内に対応する系列の行がありません
+	FAMILY_NOT_FOUND,
+	/// 同名分類または系列内で同値の最高版が複数あります
+	AMBIGUOUS,
+	/// 系列識別、ID、版、公開日または付随公開値が不正です
+	INVALID_ROW,
+	/// 系列行の元OSが要求と異なります
+	OS_MISMATCH,
+	/// 元ZIPのpathが範囲外、またはId末尾と一致しません
+	INVALID_PATH,
+	/// 公開SHA-256が未掲載です
+	HASH_NOT_PUBLISHED,
+	/// 掲載済みのSHA-256が不正です
+	INVALID_HASH,
+	/// 選択行の元値または元hashが再照合の期待値と異なります
+	ROW_CHANGED,
+} ;
+
+/** @brief 一覧選択の所有結果です。選択できないときの行は空です */
+struct AsusModelDriverZipSelection {
+	/// 元行を採用できない第一理由。採用時はNONEです
+	AsusModelDriverZipHold				 hold{AsusModelDriverZipHold::NOT_EVALUATED} ;
+	/// 有効で一意な最高版の元公開行
+	std::optional<AsusModelDriverZipRow> row ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 既知のWindowsクライアントx64の選択肢を公式GetPDDriversのIDへ変換します
+ * @param[in] os 公式要求と行の検証に共通する選択肢
+ * @return 元の十進選択値。未知値の場合は空
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::wstring_view		asusModelDriverZipOsId( AsusModelDriverZipOs os) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief GetPDDrivers公式JSONから指定系列の元ZIP一行を有限に選択し、指定時は元行を再照合します
+ * @param[in] json 同じ元要求へ返ったUTF-16 JSON。公式出典は呼出し側で確認します
+ * @param[in] selector 機種・OS・分類・系列を固定する借用設定
+ * @param[in,out] control 元要求の必須制御
+ * @param[out] result 選択行または固定保留理由。停止・上限・基盤障害では既定値
+ * @param[in] expectedRow 再照合で一致が必要な元行。初回の選択ではnullptr
+ * @return 解析手順の型付き終了。完了時の元行の有無はresultが示します
+ * @pre 呼出しthreadでCOM apartmentが初期化されていること
+ * @note タイトル・ID・配布pathのいずれかが系列を示す行を確認し、不正行から旧版へ戻しません。通信や本体取得許可を発行しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] CollectorParserResult parseAsusModelDriverZipListControlled(
+	std::wstring_view json, const AsusModelDriverZipSelector &selector,
+	OfficialCollectorHttpControl &control, AsusModelDriverZipSelection &result,
+	const AsusModelDriverZipRow *expectedRow = nullptr) ;
 } // namespace drivercrate

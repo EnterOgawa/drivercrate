@@ -2,7 +2,7 @@
 /**
  * @file official_release_observation_store.cpp
  * @brief 公式release観測と自動探索cacheの端末内永続化実装
- * @version 01.02.02
+ * @version 01.02.03
  * @date 2026/09/07
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -33,6 +33,7 @@
  * Ver.01.02.00 Shunji Ogawa  2026/11/10  最新実確認の選択表示と日内復元保護の実在再利用を接続
  * Ver.01.02.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.02.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.02.03 Shunji Ogawa  2026/11/29  共有親の公開用権限を保持
  * </pre>
  *
  * @note Version付きsnapshotと端末固有keyを有限bufferで扱い、reparse pointを拒否します。Production rootは
@@ -42,6 +43,7 @@
 //------------------------------------------------------------------------------
 
 #include "platform/official_release_observation_store.h"
+#include "platform/program_data_root.h"
 #include <cstring>
 
 #include <Windows.h>
@@ -1361,7 +1363,7 @@ void appendUint64( const std::uint64_t value, std::vector<std::byte> &output)
 /**
  * @brief Release observation rootを初期化する
  *
- * ProductionではProgramData直下から二段を検証して保護する
+ * Productionでは共有製品親の既存ACLを保持し、専用子を検証して保護する
  *
  * @param[in] overridePath 空または試験用絶対path
  * @param[out] root 成功時の通常directory絶対path
@@ -1396,7 +1398,7 @@ void appendUint64( const std::uint64_t value, std::vector<std::byte> &output)
 										 &CoTaskMemFree) ;							// CoTaskMemFree対象path
 	std::wstring productRoot( static_cast<const wchar_t *>( programData.get())) ;	// 製品root
 	productRoot.append( L"\\").append( PRODUCT_DIRECTORY_NAME) ;
-	NativeError error = ensureDirectory( productRoot, true) ;	// 製品root初期化結果
+	NativeError error = ensureProgramDataRoot( productRoot.c_str()) ;	// 共有親の保護確認結果
 	// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す
 	if( error != 0) {
 		return error ;
@@ -1759,6 +1761,13 @@ void discardFile( const std::wstring_view path) noexcept
 
 	const UniqueCoTaskMemory path( raw, &CoTaskMemFree) ;	// 元pathを所有します
 	root = static_cast<const wchar_t *>( path.get()) ;
+	root.append( L"\\").append( PRODUCT_DIRECTORY_NAME) ;
+	const auto parentError = ensureProgramDataRoot( root.c_str()) ;	// 共有親の保護確認
+	// 無効な共有親の下には復元メモを作成しません
+	if( parentError != 0) {
+		return parentError ;
+	}
+
 	PSECURITY_DESCRIPTOR descriptor{} ;	// 新規作成にだけ適用し既存ACLを書換えません
 	// 新規作成時の固定DACLを生成できなければ停止します
 	if( !ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -1770,33 +1779,23 @@ void discardFile( const std::wstring_view path) noexcept
 		descriptor, &LocalFree) ;	// 既存helperと同じDACLです
 	SECURITY_ATTRIBUTES attributes{sizeof( SECURITY_ATTRIBUTES), descriptor,
 								   FALSE} ;	// 作成時から保護します
-	// 既製品parentとstateの二段階だけを確認します
-	for( const auto name : {PRODUCT_DIRECTORY_NAME, STATE_DIRECTORY_NAME}) {
-		root += L"\\" ;
-		root += name ;
-		// 新規directory作成の失敗を未知rootの採用へ変換しません
-		if( !CreateDirectoryW( root.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) {
-			return nativeErrorFromWin32( GetLastError()) ;
-		}
-
-		UniqueWin32Handle directory(
-			CreateFileW( root.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
-						FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-						FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr),
-			&CloseHandle) ;	// 不明directoryをadoptしません
-		// 同directoryをno-follow handleで開けることを要求します
-		if( directory.get() == INVALID_HANDLE_VALUE) {
-			return nativeErrorFromWin32( GetLastError()) ;
-		}
-
-		const auto error = validateDailyRestoreHandle( directory.get(), true) ;	// read-only検査です
-		// 既存ownerとACLの不一致では変更せず元errorを返します
-		if( error) {
-			return error ;
-		}
+	root.append( L"\\").append( STATE_DIRECTORY_NAME) ;
+	// 新規directory作成の失敗を未知rootの採用へ変換しません
+	if( !CreateDirectoryW( root.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) {
+		return nativeErrorFromWin32( GetLastError()) ;
 	}
 
-	return 0 ;
+	UniqueWin32Handle directory(
+		CreateFileW( root.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+					FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+					FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr),
+		&CloseHandle) ;	// 不明directoryをadoptしません
+	// 同directoryをno-follow handleで開けることを要求します
+	if( directory.get() == INVALID_HANDLE_VALUE) {
+		return nativeErrorFromWin32( GetLastError()) ;
+	}
+
+	return validateDailyRestoreHandle( directory.get(), true) ;
 }
 /** @brief 復元memoだけのroot pinとshare0 lockを所有します */
 struct DailyRestoreLease {
@@ -2271,7 +2270,7 @@ NativeError OfficialReleaseObservationStore::lockDailyRestoreMemo(
 
 	// Productionではpinした両directoryの所有を検証します
 	if( rootOverride_.empty() &&
-	   ((error = validateDailyRestoreHandle( owned->parent.get(), true)) != 0 ||
+	   ((error = validateProgramDataRoot( owned->parent.get())) != 0 ||
 		(error = validateDailyRestoreHandle( owned->root.get(), true)) != 0)) {
 		return error ;
 	}

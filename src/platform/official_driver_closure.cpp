@@ -2,7 +2,7 @@
 /**
  * @file official_driver_closure.cpp
  * @brief 公式archiveの選択的driver閉包抽出実装
- * @version 01.21.00
+ * @version 01.23.00
  * @date 2026/09/04
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -53,6 +53,10 @@
  * Ver.01.19.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
  * Ver.01.20.00 Shunji Ogawa  2026/11/27  端末用Displayの付随INFを元配布の全相対名と照合
  * Ver.01.21.00 Shunji Ogawa  2026/11/27  SFXの付随INF不在をWindows登録元に限定して分類
+ * Ver.01.21.01 Shunji Ogawa  2026/11/29  solid展開回数の説明を実測値に整合
+ * Ver.01.22.00 Shunji Ogawa  2026/11/29  同じINF媒体位置にある単一MSZipを検査展開
+ * Ver.01.22.01 Shunji Ogawa  2026/12/01  solid一時領域へ取得時の保護用途を継承
+ * Ver.01.23.00 Shunji Ogawa  2026/12/02  原SFXと完全な元memberに結び付けた収集用配置を検査
  * </pre>
  *
  * @note 全entryを有限に事前検証し、INFから参照閉包を確定します。公式Models範囲付き収集は選択INFとCATを先に展開します
@@ -103,6 +107,8 @@ struct DriverArchiveExtractionCache::State {
 	OfficialDriverArchiveFormat						   format{} ;
 	/// 共有元の完全なresource計画
 	std::shared_ptr<const OfficialResourceContentPlan> resourcePlan ;
+	/// 同じ原入力と検査領域で共有する明示の収集用配置
+	std::shared_ptr<const OfficialCopyInfPlacement>	   copyInfPlacement ;
 	/// 原viewより先に破棄しない固定入力owner
 	OfficialMappedFile								   mapped ;
 	/// 同操作の選択solidを保持するreader
@@ -161,8 +167,8 @@ std::uint64_t DriverArchiveExtractionCache::mappedPeakBytes() const noexcept
 }
 //------------------------------------------------------------------------------
 /**
- * @brief 実decodeした一意solid block数を返す
- * @return 未使用なら0
+ * @brief 共有readerで完了したsolid展開の回数を返す
+ * @return 再展開を含む成功回数。未使用なら0
  */
 //------------------------------------------------------------------------------
 std::size_t DriverArchiveExtractionCache::decodedBlockCount() const noexcept
@@ -179,7 +185,10 @@ namespace {
 constexpr std::wstring_view NESTED_WORKSPACE_TAG =
 	L"driver-closure-nested" ;	// 一段archive専用workspace識別子
 constexpr std::uint64_t MAXIMUM_SCOPED_ROOT_INF_BYTES =
-	4ULL * 1024ULL * 1024ULL ;	// Version節先行読取りにも適用する既存の一INF上限
+	4ULL * 1024ULL * 1024ULL ;								// Version節先行読取りにも適用する既存の一INF上限
+constexpr std::size_t	MAXIMUM_COPY_INF_PLACEMENTS = 24U ;	// 一つの基本INFに結ぶ配置件数
+constexpr std::uint64_t MAXIMUM_COPY_INF_PLACEMENT_BYTES =
+	64ULL * 1024ULL * 1024ULL ;	// 原と配置先の保持量を閉包とは別にも制限する
 
 //------------------------------------------------------------------------------
 // 内部型定義
@@ -539,9 +548,13 @@ NativeError prepareSevenReader( const ArchiveSource				 &source,
 			? 3ULL * 1024ULL * 1024ULL * 1024ULL
 			: 0U} ;						// 同期共有選択だけがfile-backed枠を使用します
 	const std::function<bool()> empty ;	// 単独旧callerには取消しを補完しません
+	// File-backed枠を使う共有操作は元取得と出力に結合済みの保護用途を継承します
+	const auto					mappedWorkspaceMode =
+		 source.cache ? source.cache->workspaceMode : OfficialWorkspaceMode::ADMINISTRATOR ;
 	error = reader->initialize( bytes.subspan( static_cast<std::size_t>( layout.archiveOffset),
 											 static_cast<std::size_t>( layout.archiveSize)),
-							   sevenPolicy, source.cache ? source.cache->cancellation : empty) ;
+							   sevenPolicy, source.cache ? source.cache->cancellation : empty,
+							   mappedWorkspaceMode) ;
 	// 全元entryを検査したreaderだけを共有します
 	if( error == 0 && source.cache) {
 		source.cache->sevenReady = true ;
@@ -1023,6 +1036,350 @@ NativeError extractArchiveFiles( const ArchiveSource				  &source,
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 配置の完全名と元一覧を照合し、展開する原memberを固定する
+ * @param[in] placement 検査する一つの基本INFと元・配置先の組
+ * @param[in] inventory 改名していない元SFXの検証済み一覧
+ * @param[out] originals 元一覧が所有する完全名。失敗時は使用しない
+ * @return 元・配置先の一意性、親、形式、衝突と上限を確認できた場合0
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError collectCopyInfSourcePaths(
+	const OfficialCopyInfPlacement &placement, const std::span<const OfficialZipEntry> inventory,
+	std::vector<std::wstring_view> &originals)
+{
+	const auto parentEnd = placement.rootInf.find_last_of( L'\\') ;	// 基本INFの元親区切り
+	// 一つの元親のもとへ固定した有限な配置だけを受理する
+	if( parentEnd == std::wstring::npos || placement.members.empty() ||
+	   placement.members.size() > MAXIMUM_COPY_INF_PLACEMENTS) {
+		return E_INVALIDARG ;
+	}
+
+	const std::wstring_view		   parent{placement.rootInf.data(), parentEnd} ;	// 基本INFの元親
+	std::vector<std::wstring_view> targets ;										// 既確認の配置先一覧
+	std::uint64_t				   bytes{} ;										// 原と配置先の共同保持量
+	// 原一覧と配置先を同時に照合し、同名探索を行わない
+	for( const auto &member : placement.members) {
+		const auto *original = findEntry( inventory, member.originalPath) ;	// 一つの明示元
+		// 原一覧にない名前を別のmemberで補完しない
+		if( !original) {
+			return nativeErrorFromWin32( ERROR_FILE_NOT_FOUND) ;
+		}
+
+		const std::wstring_view path{member.targetPath} ;						// 配置先の完全名
+		const auto				targetEnd = path.find_last_of( L'\\') ;			// 配置先の親区切り
+		const auto originalEnd = original->relativePath.find_last_of( L'\\') ;	// 元の親区切り
+		// 基本INF直下に同じleafを置く指定以外を拒否する
+		if( targetEnd == path.npos || originalEnd == std::wstring::npos ||
+		   !stringsEqual( path.substr( 0U, targetEnd), parent) ||
+		   !stringsEqual( path.substr( targetEnd + 1U),
+						 std::wstring_view( original->relativePath).substr( originalEnd + 1U)) ||
+		   !isSha256( member.sha256)) {
+			return E_INVALIDARG ;
+		}
+
+		// 同じ原や同じ配置先の再指定、実在memberとの置換を拒否する
+		if( findEntry( inventory, path) ||
+		   std::ranges::any_of( targets,
+							   [path]( const auto old) { return stringsEqual( old, path) ; }) ||
+		   std::ranges::any_of( originals, [original]( const auto old) {
+			   return stringsEqual( old, original->relativePath) ;
+		   })) {
+			return nativeErrorFromWin32( ERROR_DUP_NAME) ;
+		}
+
+		const auto dot = path.find_last_of( L'.') ;	// 標準圧縮名へ対応する拡張子境界
+		// 元の圧縮メンバーを配置で覆い隠さない
+		if( dot != path.npos && dot > targetEnd && path.size() - dot == 4U) {
+			auto alias	 = member.targetPath ;	// 同じ位置のWindows標準圧縮名
+			alias.back() = L'_' ;
+			// 圧縮版との二重入力は検査対象を一意にしない
+			if( findEntry( inventory, alias)) {
+				return nativeErrorFromWin32( ERROR_DUP_NAME) ;
+			}
+		}
+
+		// 配置先と原の両方を保持できる件数とbyte数に限る
+		if( original->uncompressedSize == 0U ||
+		   original->uncompressedSize > (MAXIMUM_COPY_INF_PLACEMENT_BYTES - bytes) / 2U) {
+			return nativeErrorFromWin32( ERROR_FILE_TOO_LARGE) ;
+		}
+
+		bytes += original->uncompressedSize * 2U ;
+		originals.emplace_back( original->relativePath) ;
+		targets.push_back( path) ;
+	}
+
+	return 0 ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元メンバーの実hashに一致する検査用ファイルだけを別名で保持する
+ * @param[in] source hashを固定した元SFXと同操作cache
+ * @param[in] placement 一つの元基本INFへの明示配置
+ * @param[in] policy 同閉包に適用する内容および容量上限
+ * @param[in,out] workspace 原と配置先を同じ操作中だけ所有する領域
+ * @param[in,out] inventory 元一覧。検証した配置を後段の同一親検索に加える
+ * @param[in,out] extracted 実byte取得済みの一覧。失敗時のファイルは領域ownerが回収する
+ * @return 元hashと配置先の読み戻しが一致した場合0
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError materializeCopyInfPlacement( const ArchiveSource				&source,
+													  const OfficialCopyInfPlacement	&placement,
+													  const OfficialDriverClosurePolicy &policy,
+													  OfficialDownloadWorkspace			&workspace,
+													  std::vector<OfficialZipEntry>		&inventory,
+													  std::vector<OfficialZipEntry>		&extracted)
+{
+	std::vector<std::wstring_view> originals ;									// 原一覧から借りる選択元
+	auto error = collectCopyInfSourcePaths( placement, inventory, originals) ;	// 配置の事前検査
+	// 配置衝突や違う原を正常な欠落として扱わない
+	if( error != 0) {
+		return error ;
+	}
+
+	std::vector<OfficialZipEntry> originalFiles ;	// 一操作で取り出した原memberの実hash
+	error = extractArchiveFiles( source, policy, originals, workspace, originalFiles) ;
+	// 部分展開から配置を作らない
+	if( error != 0) {
+		return error ;
+	}
+
+	// 一致した原byteだけを保護された配置先へ保存する
+	for( const auto &member : placement.members) {
+		const auto *original = findEntry( originalFiles, member.originalPath) ;	// 展開した明示元
+		// 期待した元memberの実hashが違う場合は後段の署名検査へ進まない
+		if( !original || original->sha256 != member.sha256) {
+			return nativeErrorFromWin32( ERROR_CRC) ;
+		}
+
+		// 同じ操作で配置済みのmemberだけを共有一覧から借りる
+		const auto *cached =
+			source.cache ? findEntry( source.cache->extracted, member.targetPath) : nullptr ;
+		OfficialZipEntry placed ;	// 検証した配置情報
+		// 同じ保護領域の既知の配置だけは実byteを照合して再利用する
+		if( cached) {
+			// hashと長さの両方を元展開結果へ結ぶ
+			if( cached->sha256 != original->sha256 ||
+			   cached->uncompressedSize != original->uncompressedSize) {
+				return nativeErrorFromWin32( ERROR_CRC) ;
+			}
+
+			error  = verifyOfficialFileMetadata( workspace.path( cached->relativePath),
+												{cached->uncompressedSize, cached->sha256}) ;
+			placed = *cached ;
+		} else {
+			// 共有の上限を越える派生memberを作成しない
+			if( source.cache &&
+			   (source.cache->retained > policy.maximumClosureBytes ||
+				original->uncompressedSize > policy.maximumClosureBytes - source.cache->retained)) {
+				return nativeErrorFromWin32( ERROR_FILE_TOO_LARGE) ;
+			}
+
+			OfficialMappedFile fixed ;	// 保護された原の読取りowner
+			error = fixed.open( workspace.path( original->relativePath), original->uncompressedSize) ;
+			// 原を固定できない場合や別の長さに変わった場合はファイルを作成しない
+			if( error != 0 || fixed.bytes().size() != original->uncompressedSize) {
+				return error != 0 ? error : nativeErrorFromWin32( ERROR_CRC) ;
+			}
+
+			const std::function<bool()> cancellation ;	// 単独閉包の空の照会
+			error = writeCollectorArchiveMember(
+				{member.targetPath, fixed.bytes()}, workspace,
+				source.cache ? source.cache->cancellation : cancellation, placed) ;
+			// 同じ操作の共有一覧には原と同じhashが成立した出力だけを入れる
+			if( error == 0 && source.cache && placed.sha256 == original->sha256) {
+				source.cache->extracted.push_back( placed) ;
+				source.cache->retained += placed.uncompressedSize ;
+			}
+		}
+
+		// 書込みの成功だけを内容の一致に置き換えない
+		if( error != 0 || placed.sha256 != original->sha256) {
+			return error != 0 ? error : nativeErrorFromWin32( ERROR_CRC) ;
+		}
+
+		inventory.push_back( placed) ;
+		extracted.push_back( std::move( placed)) ;
+	}
+
+	return 0 ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 配置した全memberを基本INFが直接参照する子とその内容に限定する
+ * @param[in] placement 原SFXと基本INFへ固定した配置
+ * @param[in] packages 基本INFを先頭とする解析済みの通常閉包
+ * @return 全配置を直接CopyINFの子かそのCAT・媒体参照へ結べた場合true
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool matchesCopyInfPlacement( const OfficialCopyInfPlacement			&placement,
+										   const std::span<const OfficialInfPackage> packages)
+{
+	// 基本INFの解析成功なしに配置へ意味を付けない
+	if( packages.empty()) {
+		return false ;
+	}
+
+	const auto &root = packages.front() ;	// 元の選択基本INF
+	return std::ranges::all_of( placement.members, [&]( const auto &member) {
+		return std::ranges::any_of( packages.subspan( 1U), [&]( const auto &child) {
+			const auto contains = []( const auto &paths, const auto &wanted) {
+				return std::ranges::any_of(
+					paths, [&wanted]( const auto &path) { return stringsEqual( path, wanted) ; }) ;
+			} ; // 検査済み相対名の完全一致だけを許可
+			return contains( root.requiredInfPaths, child.infRelativePath) &&
+				   (stringsEqual( child.infRelativePath, member.targetPath) ||
+					stringsEqual( child.catalogRelativePath, member.targetPath) ||
+					contains( child.sourceFiles, member.targetPath)) ;
+		}) ;
+	}) ;
+}
+
+/** @brief 固定した圧縮元から確認した解凍方式と出力宣言を表す */
+struct CompressedSourceLayout {
+	/// 展開前に確認した出力byte数
+	std::uint64_t expandedBytes{} ;
+	/// CAB展開で選ぶ平坦な元内包名。SZDDでは空
+	std::wstring  cabinetMember ;
+	/// 原headerで確認したWindowsの圧縮方式
+	UINT		  compression{} ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 固定された単一MSZip CABの形状と出力宣言を確認する
+ * @param[in] header 原CABから読み取った固定先頭byte列
+ * @param[in] encoded 元圧縮memberの検査済み相対名・実長・SHA-256
+ * @param[in] encodedPath 同じ元CABの固定した絶対path
+ * @param[in] expected INFが指定した展開先の相対path
+ * @param[in] policy 入力と展開に適用する有限枠
+ * @param[out] layout 元と対応する平坦な内包名と展開長。成功時だけ設定する
+ * @return 方式・単一構成・名前が一致した場合は0。それ以外は元HRESULT
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError readMsZipSourceLayout( const std::span<const BYTE>		   header,
+												const OfficialZipEntry			  &encoded,
+												const std::wstring				  &encodedPath,
+												const std::wstring_view			   expected,
+												const OfficialCabExtractionPolicy &policy,
+												CompressedSourceLayout			  &layout)
+{
+	// 連結や予約のないCFHEADERと一つのCFFOLDERが全て読めた場合だけ固定offsetを使います
+	if( header.size() < 44U) {
+		return nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;
+	}
+
+	// 検証済みの固定先頭だけを同期に借用し、非整列読取りを避けます
+	const auto word = [header]( const std::size_t offset) noexcept {
+		return static_cast<std::uint32_t>( header[offset]) |
+			   (static_cast<std::uint32_t>( header[offset + 1U]) << 8U) ;
+	} ;
+	const auto cabinetBytes = word( 8U) | (word( 10U) << 16U) ;	// 原CFHEADERが宣言する全長
+	// Windows APIの共通CAB識別だけでLZXなどをMSZipへ読み替えません
+	if( cabinetBytes != encoded.uncompressedSize || word( 26U) != 1U || word( 28U) != 1U ||
+	   word( 30U) != 0U || word( 34U) != 0U || word( 42U) != 1U) {
+		return nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;
+	}
+
+	auto bounded			  = policy ;	// 既存の列挙も全体を一件に制限します
+	bounded.maximumEntryCount = 1U ;
+	std::vector<OfficialZipEntry> members ;									// 一件の安全な元内包名と展開長
+	const auto error = inspectOfficialCab( encodedPath, bounded, members) ;	// 元CAB列挙の診断
+	// 列挙失敗、曖昧な名前、空fileは出力を予約する前に拒否します
+	if( error != 0 || members.size() != 1U || members.front().uncompressedSize == 0U ||
+	   members.front().relativePath.find( L'\\') != std::wstring::npos) {
+		return error != 0 ? error : nativeErrorFromWin32( ERROR_INVALID_DATA) ;
+	}
+
+	const auto	directory = expected.find_last_of( L'\\') ;	// INF相対名の最終区切り
+	// 内包名と照合するINF指定先の末端名
+	const auto	leaf   = directory == expected.npos ? expected : expected.substr( directory + 1U) ;
+	const auto &member = members.front() ;	// 元指定名と同じか最終文字だけを省略した名前を確認します
+	// 違う内包名を元のINFが指定した出力へ割り当てません
+	if( !stringsEqual( member.relativePath, leaf) &&
+	   !stringsEqual( member.relativePath, leaf.substr( 0U, leaf.size() - 1U))) {
+		return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
+	}
+
+	layout = {member.uncompressedSize, member.relativePath, FILE_COMPRESSION_MSZIP} ;
+	return 0 ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 固定された圧縮元を形式別に事前検査する
+ * @param[in] outerFormat 同じ元圧縮memberを取り出した外側形式
+ * @param[in] encodedHandle 展開完了まで元byteを固定する非所有handle
+ * @param[in] encodedPath 元圧縮ファイルの保護絶対path
+ * @param[in] encoded 元圧縮ファイルの検査済み実長とhash
+ * @param[in] expected INFが指定する安全な展開先相対path
+ * @param[in] policy ファイルの入力と展開前に照合する有限枠
+ * @param[out] layout 成功した形式と展開宣言。一致後だけ使用する
+ * @return 検査成功は0。それ以外は形式・Windows・容量の元HRESULT
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError readCompressedSourceLayout( const OfficialDriverArchiveFormat outerFormat,
+													 HANDLE					 encodedHandle,
+													 const std::wstring		&encodedPath,
+													 const OfficialZipEntry &encoded,
+													 const std::wstring_view expected,
+													 const OfficialCabExtractionPolicy &policy,
+													 CompressedSourceLayout			   &layout)
+{
+	std::array<BYTE, 44U> header{} ;	// SZDD先頭または単一MSZipの固定構造
+	DWORD				  read{} ;		// 原handleから実際に取得したbyte数
+	// OSの読取り失敗を未対応形式と混同しません
+	if( !ReadFile( encodedHandle, header.data(), static_cast<DWORD>( header.size()), &read, nullptr)) {
+		return nativeErrorFromWin32( GetLastError()) ;
+	}
+
+	constexpr std::array<BYTE, 4U> MSCF{'M', 'S', 'C', 'F'} ;	// CABの先頭識別値
+	// SFXとCABに含まれる単一MSZipだけを既存CAB列挙へ渡します
+	if( read >= MSCF.size() && std::equal( MSCF.begin(), MSCF.end(), header.begin())) {
+		return readMsZipSourceLayout( {header.data(), read}, encoded, encodedPath, expected, policy,
+									 layout) ;
+	}
+
+	// 標準SZDD方式Aの先頭識別値
+	constexpr std::array<BYTE, 9U> SZDD{'S', 'Z', 'D', 'D', 0x88U, 0xf0U, 0x27U, 0x33U, 'A'} ;
+	// CAB内の既存SZDDだけを同じLZ解凍へ渡し、別方式を順に試さない
+	if( outerFormat != OfficialDriverArchiveFormat::CABINET || read < 14U ||
+	   !std::equal( SZDD.begin(), SZDD.end(), header.begin()) ||
+	   (header[9] != 0U && header[9] != static_cast<BYTE>( expected.back()))) {
+		return nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;
+	}
+
+	std::array<wchar_t, 4096U> actualSource{} ;	// Windowsが報告する固定元fileの完全path
+	DWORD					   required{} ;		// 原APIが返す必要文字数
+	DWORD					   sourceBytes{} ;	// 原圧縮実長
+	DWORD					   targetBytes{} ;	// Windowsが報告する展開長
+	UINT					   compression{} ;	// Windowsが確認した方式
+	const auto				   declaredBytes = static_cast<DWORD>( header[10]) |
+							   (static_cast<DWORD>( header[11]) << 8U) |
+							   (static_cast<DWORD>( header[12]) << 16U) |
+							   (static_cast<DWORD>( header[13]) << 24U) ;	// SZDDの展開宣言長
+	// 元handleと同じ相対名だけについてWindowsの方式と長さを確認します
+	if( !SetupGetFileCompressionInfoExW( encodedPath.c_str(), actualSource.data(),
+									   static_cast<DWORD>( actualSource.size()), &required,
+									   &sourceBytes, &targetBytes, &compression)) {
+		return nativeErrorFromWin32( GetLastError()) ;
+	}
+
+	// Windowsから返った展開宣言を元headerと固定長へ結びます
+	if( compression != FILE_COMPRESSION_WINLZA || !stringsEqual( actualSource.data(), encodedPath) ||
+	   sourceBytes != encoded.uncompressedSize || targetBytes == 0U ||
+	   targetBytes != declaredBytes) {
+		return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
+	}
+
+	layout = {targetBytes, {}, compression} ;
+	return 0 ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 元INFの同位置標準圧縮sourceだけを有限に実体化します
  * @param[in] source 原archiveと同操作cacheです
  * @param[in] policy 原per-file/総量/深さ上限です
@@ -1164,7 +1521,8 @@ NativeError materializeCompressedDriverSources(
 
 		// 正規名と圧縮名の二候補を任意の先頭採用へ縮約しません
 		if( findEntry( inventory, expected) != nullptr ||
-		   source.format != OfficialDriverArchiveFormat::CABINET ||
+		   (source.format != OfficialDriverArchiveFormat::CABINET &&
+			source.format != OfficialDriverArchiveFormat::SEVEN_ZIP_SFX) ||
 		   policy.maximumNestedArchiveDepth == 0U || original->uncompressedSize < 14U ||
 		   original->uncompressedSize > policy.cabPolicy.maximumSingleFileBytes) {
 			return nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;
@@ -1186,42 +1544,26 @@ NativeError materializeCompressedDriverSources(
 			return nativeErrorFromWin32( GetLastError()) ;
 		}
 
-		std::array<BYTE, 14U>		   header{} ;	// SZDDの固定headerだけです
-		DWORD						   read{} ;		// 実取得したheader byte数です
-		constexpr std::array<BYTE, 9U> SIGNATURE{
-			'S', 'Z', 'D', 'D', 0x88U, 0xf0U, 0x27U, 0x33U, 'A'} ;	// Windows LZ方式Aの署名です
-		// 未知圧縮や不完全headerへ別decoderを試しません
-		if( !ReadFile( encodedHandle.get(), header.data(), static_cast<DWORD>( header.size()), &read,
-					 nullptr) ||
-		   read != header.size() ||
-		   !std::equal( SIGNATURE.begin(), SIGNATURE.end(), header.begin()) ||
-		   (header[9] != 0U && header[9] != static_cast<BYTE>( expected.back()))) {
-			return nativeErrorFromWin32( ERROR_NOT_SUPPORTED) ;
+		error =
+			verifyOfficialFileMetadata( encodedPath, {encoded->uncompressedSize, encoded->sha256}) ;
+		// 先に確かめた元byteだけを圧縮形式の検査に渡します
+		if( error != 0) {
+			return error ;
 		}
 
-		std::array<wchar_t, 4096U> actualSource{} ;	// Windowsが確認する同じ元fileです
-		DWORD					   required{} ;		// 原APIの必要文字数です
-		DWORD					   sourceBytes{} ;	// 原圧縮fileの実byte数です
-		DWORD					   targetBytes{} ;	// Windowsが報告する展開後byte数です
-		UINT					   compression{} ;	// 原APIが確認した形式です
-		const auto				   declaredBytes = static_cast<DWORD>( header[10]) |
-								   (static_cast<DWORD>( header[11]) << 8U) |
-								   (static_cast<DWORD>( header[12]) << 16U) |
-								   (static_cast<DWORD>( header[13]) << 24U) ;	// 元little endian長です
-		// 同元path/形式/sizeの完全一致と既存上限を解凍前に要求します
-		if( !SetupGetFileCompressionInfoExW( encodedPath.c_str(), actualSource.data(),
-										   static_cast<DWORD>( actualSource.size()), &required,
-										   &sourceBytes, &targetBytes, &compression)) {
-			return nativeErrorFromWin32( GetLastError()) ;
+		CompressedSourceLayout layout ;	// 元形式、内包名、展開長をまとめた有限の検査結果です
+		error = readCompressedSourceLayout( source.format, encodedHandle.get(), encodedPath,
+										   *encoded, expected, policy.cabPolicy, layout) ;
+		// 元宣言を方式別に解決できない場合は出力を予約しません
+		if( error != 0) {
+			return error ;
 		}
 
-		// 原API成功後だけ元形式・長さ・倍率を検査し、原失敗codeと分けます
-		if( compression != FILE_COMPRESSION_WINLZA ||
-		   !stringsEqual( actualSource.data(), encodedPath) ||
-		   sourceBytes != encoded->uncompressedSize || targetBytes == 0U ||
-		   targetBytes != declaredBytes || targetBytes > policy.cabPolicy.maximumSingleFileBytes ||
+		const auto targetBytes = layout.expandedBytes ;	// 元の文法と一覧で確認した実体化上限です
+		// 両方式の元入力は32bitの固定長と照合済みで、積も64bitの範囲内です
+		if( targetBytes > policy.cabPolicy.maximumSingleFileBytes ||
 		   targetBytes > policy.maximumClosureBytes ||
-		   targetBytes > static_cast<std::uint64_t>( sourceBytes) * policy.maximumExpansionRatio) {
+		   targetBytes > encoded->uncompressedSize * policy.maximumExpansionRatio) {
 			return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
 		}
 
@@ -1255,30 +1597,61 @@ NativeError materializeCompressedDriverSources(
 			return nativeErrorFromWin32( ERROR_FILE_TOO_LARGE) ;
 		}
 
-		std::wstring targetPath ;	// 同所有者が予約する非存在の原宣言名です
-		error = workspace.prepareExternalFile( expected, targetPath) ;
-		// 衝突や親位置の不成立を上書きで救済しません
-		if( error != 0) {
-			return error ;
+		// 取消し済みの選択に対して新しい展開先を作りません
+		if( source.cache && source.cache->cancellation && source.cache->cancellation()) {
+			return nativeErrorFromWin32( ERROR_CANCELLED) ;
 		}
 
-		const auto decompressionError = SetupDecompressOrCopyFileW(
-			// Windows同期解凍だけです
-			encodedPath.c_str(), targetPath.c_str(), &compression) ;
-		// 解凍失敗や形式変更を成功fileとしてadoptしません
-		if( decompressionError != ERROR_SUCCESS || compression != FILE_COMPRESSION_WINLZA) {
-			return nativeErrorFromWin32( decompressionError != ERROR_SUCCESS ? decompressionError
-																			: ERROR_INVALID_DATA) ;
-		}
-
-		error = workspace.adoptFile( expected, targetBytes) ;
 		OfficialCompressedDriverSource transform ;	// 全確認後だけ公開する原/展開tupleです
 		transform.compressedEntry = *encoded ;
 		transform.expandedEntry	  = {expected, targetBytes} ;
-		transform.compressionType = compression ;
-		// 解凍後の正確なsize/保護属性と完全SHA256を確認します
-		if( error == 0) {
-			error = computeFileSha256( targetPath, transform.expandedEntry.sha256) ;
+		transform.compressionType = layout.compression ;
+		// 単一CABの保護出力では既存の作成時所有・展開後IDと実長確認を使います
+		if( !layout.cabinetMember.empty()) {
+			const std::array				  selected{	// 内包名だけの選択です
+									   std::wstring_view( layout.cabinetMember)} ;
+			const OfficialCabExtractionPolicy bounded{encoded->uncompressedSize, targetBytes,
+													  targetBytes, 1U} ;	// 事前に確認した元の枠です
+			std::vector<OfficialZipEntry>	  memberOutput ;				// 実長とSHA-256を照合した出力一覧です
+			error = extractOfficialCabFiles( encodedPath, bounded, selected, workspace, memberOutput,
+											expected) ;
+			// 失敗時の出力はCAB共通処理が所有し回収します
+			if( error != 0) {
+				return error ;
+			}
+
+			// 事前に確認した実長と唯一の出力名を保持します
+			if( memberOutput.size() != 1U || memberOutput.front().uncompressedSize != targetBytes ||
+			   memberOutput.front().relativePath != expected) {
+				static_cast<void>( workspace.discardFile( expected)) ;
+				return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
+			}
+
+			transform.expandedEntry = std::move( memberOutput.front()) ;
+		} else {
+			std::wstring targetPath ;	// Windows LZ用に予約する非存在の原宣言名です
+			error = workspace.prepareExternalFile( expected, targetPath) ;
+			// 衝突や親位置の不成立を上書きで救済しません
+			if( error != 0) {
+				return error ;
+			}
+
+			// Windowsの同期LZ展開が返した元診断
+			const auto decompressionError = SetupDecompressOrCopyFileW(
+				encodedPath.c_str(), targetPath.c_str(), &layout.compression) ;
+			// 解凍失敗や形式変更を成功fileとしてadoptしません
+			if( decompressionError != ERROR_SUCCESS ||
+			   layout.compression != FILE_COMPRESSION_WINLZA) {
+				static_cast<void>( workspace.discardFile( expected)) ;
+				return nativeErrorFromWin32(
+					decompressionError != ERROR_SUCCESS ? decompressionError : ERROR_INVALID_DATA) ;
+			}
+
+			error = workspace.adoptFile( expected, targetBytes) ;
+			// 解凍後の正確なsize/保護属性と完全SHA256を確認します
+			if( error == 0) {
+				error = computeFileSha256( targetPath, transform.expandedEntry.sha256) ;
+			}
 		}
 
 		// 同じ原byteが解凍完了まで不変であることを再確認します
@@ -1288,8 +1661,15 @@ NativeError materializeCompressedDriverSources(
 														 transform.compressedEntry.sha256}) ;
 		}
 
+		// 解凍中に取消しされた出力も共有候補へ残しません
+		if( error == 0 && source.cache && source.cache->cancellation &&
+		   source.cache->cancellation()) {
+			error = nativeErrorFromWin32( ERROR_CANCELLED) ;
+		}
+
 		// 部分変換をinventoryやcacheへ公開しません
 		if( error != 0) {
+			static_cast<void>( workspace.discardFile( expected)) ;
 			return error ;
 		}
 
@@ -1297,6 +1677,7 @@ NativeError materializeCompressedDriverSources(
 		error = workspace.discardFile( alias) ;
 		// 元CABと型付き来歴を残し、所有中間fileの回収失敗を成功へ丸めません
 		if( error != 0) {
+			static_cast<void>( workspace.discardFile( expected)) ;
 			return error ;
 		}
 
@@ -1679,6 +2060,21 @@ static NativeError extractDriverClosureImpl(
 	}
 
 	const DriverArchiveInput &acquisition = *request.input ;	// 由来を表さない内容入力
+	const auto &placement = acquisition.copyInfPlacement ;		// 元SFXの収集用配置。通常は空
+	// 収集用配置を別用途・元入力・別の選択へ継承しない
+	if( placement &&
+	   (maintenanceOnly || collectorMembers || !request.cache ||
+		!request.nestedArchivePath.empty() ||
+		request.archiveFormat != OfficialDriverArchiveFormat::SEVEN_ZIP_SFX ||
+		request.selectedInfPaths.size() != 1U ||
+		policy.infPolicy.purpose != OfficialInfInspectionPurpose::COLLECTOR_CONTENT ||
+		!policy.infPolicy.allowWindowsManagedDriverDataForContent ||
+		placement->members.size() > policy.maximumClosureFiles ||
+		!isSha256( placement->archiveSha256) || placement->archiveSha256 != acquisition.sha256 ||
+		!stringsEqual( placement->rootInf, request.selectedInfPaths.front()))) {
+		return E_INVALIDARG ;
+	}
+
 	// Sessionのない入力を一時領域の生成へ渡さない
 	if( acquisition.scanSessionId == 0U ||
 	   ((request.archiveFormat == OfficialDriverArchiveFormat::PE_RESOURCE_CONTAINER) !=
@@ -1692,7 +2088,7 @@ static NativeError extractDriverClosureImpl(
 	}
 
 	NativeError error =
-		request.scopedModels || collectorMembers
+		request.scopedModels || collectorMembers || placement
 			? 0
 			: validateArchiveIdentity( acquisition.inspectionPath, acquisition.byteCount,
 									  acquisition.sha256) ;	// 通常の解析前再検証結果
@@ -1714,17 +2110,18 @@ static NativeError extractDriverClosureImpl(
 		if( request.cache && request.nestedArchivePath.empty() && !maintenanceOnly) {
 			// 初回だけ元identityを固定し、別入力でのcache再利用を拒否します
 			if( !request.cache->state) {
-				request.cache->state = std::make_unique<DriverArchiveExtractionCache::State>() ;
-				auto &cached		 = *request.cache->state ;	// 全検証前の操作所有状態です
-				cached.inputPath	 = acquisition.inspectionPath ;
-				cached.scan			 = acquisition.scanSessionId ;
-				cached.sha256		 = acquisition.sha256 ;
-				cached.bytes		 = acquisition.byteCount ;
-				cached.format		 = request.archiveFormat ;
-				cached.resourcePlan	 = acquisition.resourceContent ;
-				cached.workspace	 = &workspace ;
-				cached.workspaceMode = acquisition.workspaceMode ;
-				cached.cancellation	 = request.cache->cancellation ;
+				request.cache->state	= std::make_unique<DriverArchiveExtractionCache::State>() ;
+				auto &cached			= *request.cache->state ;	// 全検証前の操作所有状態です
+				cached.inputPath		= acquisition.inspectionPath ;
+				cached.scan				= acquisition.scanSessionId ;
+				cached.sha256			= acquisition.sha256 ;
+				cached.bytes			= acquisition.byteCount ;
+				cached.format			= request.archiveFormat ;
+				cached.resourcePlan		= acquisition.resourceContent ;
+				cached.copyInfPlacement = placement ;
+				cached.workspace		= &workspace ;
+				cached.workspaceMode	= acquisition.workspaceMode ;
+				cached.cancellation		= request.cache->cancellation ;
 			}
 
 			auto &cached = *request.cache->state ;	// 同じ入力へ結合済みの状態です
@@ -1734,6 +2131,7 @@ static NativeError extractDriverClosureImpl(
 			   cached.bytes != acquisition.byteCount || cached.format != request.archiveFormat ||
 			   cached.workspace != &workspace ||
 			   cached.workspaceMode != acquisition.workspaceMode ||
+			   cached.copyInfPlacement != placement ||
 			   static_cast<bool>( cached.resourcePlan) !=
 				   static_cast<bool>( acquisition.resourceContent) ||
 			   (cached.resourcePlan && *cached.resourcePlan != *acquisition.resourceContent)) {
@@ -1755,6 +2153,15 @@ static NativeError extractDriverClosureImpl(
 
 		OfficialMappedFile	  scopedOuter ;			// 共有cacheがない範囲付き操作の固定原入力
 		std::function<bool()> scopedCancellation ;	// 範囲付き操作の同期取消し照会
+		// 配置だけを指定したときも、解析と展開を通して原SFXを固定する
+		if( placement && !request.scopedModels) {
+			error = validateArchiveIdentity( source.path, acquisition.byteCount, acquisition.sha256) ;
+			// 取得した実byteが配置で指定した原SFXと異なる場合は停止する
+			if( error != 0) {
+				return error ;
+			}
+		}
+
 		// 選択INFとCATが同じ元byteに由来するよう、共有または単独の固定中に全hashを照合する
 		if( request.scopedModels) {
 			// どちらかの同期取消しが成立すれば同じ選択の後続処理を中止する
@@ -2046,6 +2453,16 @@ static NativeError extractDriverClosureImpl(
 				source.format == OfficialDriverArchiveFormat::CABINET && archiveDepth == 0U ;
 		}
 
+		// 原SFXと元CATを読み取った後だけ、子の検査用配置を同じ領域へ追加する
+		if( placement) {
+			error = materializeCopyInfPlacement( source, *placement, policy, workspace,
+												sourceEntries, extractedEntries) ;
+			// 衝突、元hash差、範囲外の配置を閉包へ持ち込まない
+			if( error != 0) {
+				return error ;
+			}
+		}
+
 		infPolicy.rejectUnreferencedPrograms = false ;
 		infPolicy.rejectInstallActions		 = !maintenanceOnly ;
 		infPolicy.allowReferencedExecutablesForContent =
@@ -2072,7 +2489,7 @@ static NativeError extractDriverClosureImpl(
 			const std::wstring_view infPath =
 				selectedInfPaths[infOrdinal] ;	// 再確保するview配列とは独立の借用です
 			// 新しいCopyINF参照先だけを先行抽出し、別workspaceへの検索を行いません
-			if( infOrdinal >= initialInfCount) {
+			if( infOrdinal >= initialInfCount && !findEntry( extractedEntries, infPath)) {
 				const std::array selectedChild{infPath} ;		// 同inventoryの実在相対pathです
 				std::vector<OfficialZipEntry> extractedChild ;	// 原byteのhash付き参照INFです
 				error =
@@ -2211,6 +2628,11 @@ static NativeError extractDriverClosureImpl(
 			}
 
 			packages.push_back( std::move( package)) ;
+		}
+
+		// 解析した基本INFから達しない配置や無関係な元fileを閉包へ渡さない
+		if( placement && !matchesCopyInfPlacement( *placement, packages)) {
+			return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
 		}
 
 		std::uint64_t expandedBytes{} ;	// 上限検証で確定した閉包合計byte数

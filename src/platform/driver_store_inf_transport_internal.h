@@ -2,7 +2,7 @@
 /**
  * @file driver_store_inf_transport_internal.h
  * @brief 実Driver Store guardの低位APIを同workerの固定表へ結合します
- * @version 01.08.00
+ * @version 01.10.00
  * @date 2026/10/12
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -30,6 +30,8 @@
  * Ver.01.06.00 Shunji Ogawa  2026/11/19  互換nodeの可変長Models ID読取契約を追加
  * Ver.01.07.00 Shunji Ogawa  2026/11/19  独自クラスの読取りと配置先照会を完全API表に追加
  * Ver.01.08.00 Shunji Ogawa  2026/11/22  現在ストレージ配布の登録先照会を追加
+ * Ver.01.09.00 Shunji Ogawa  2026/12/03  音声親子と現用順位の完全模擬表での確認入口を追加
+ * Ver.01.10.00 Shunji Ogawa  2026/12/04  Store関連付け更新の試験用の読取り境界を追加
  * </pre>
  *
  * @note Worker内だけで直列使用し、公開設定から取得権限を生成しません
@@ -37,15 +39,21 @@
  */
 //------------------------------------------------------------------------------
 #pragma once
+#include "core/update_types.h"
 #include "platform/driver_store_inventory_transport.h"
 #include "platform/mtd_handler_internal.h"
 #include <AclAPI.h>
 #include <newdev.h>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
+namespace drivercrate {
+struct CollectorInfContentInspection ;
+}
 namespace drivercrate::driver_store_inf_detail {
 //------------------------------------------------------------------------------
 /**
@@ -236,11 +244,47 @@ private:
 /** @brief 同workerの生存期間へ低位APIだけを固定する内部factoryです */
 struct Access {
 	/**
+	 * @brief 照合した二件のINFが版行だけの差であるか試験します
+	 * @param[in] previous 現用側の試験バイトです
+	 * @param[in] next 候補側の試験バイトです
+	 * @return 既知の元形式で版行だけが変わった場合trueです
+	 */
+	[[nodiscard]] static bool		 onlyDriverVerChanged( std::string_view previous,
+														  std::string_view next) ;
+
+	/**
+	 * @brief 同じ現用署名、親子と候補順位を読取り専用で照合します
+	 * @param[in] instance 検証環境の現在の子インスタンスです
+	 * @param[in] inf 検査済みの候補INFとCATを持つ保護領域です
+	 * @param[in] modelsSection 元公式のModels節です
+	 * @param[in] hardwareId 公式対象と端末に共通する完全Hardware IDです
+	 * @return 同じ関連付けを維持する更新を確認した場合0、その他はHRESULTです
+	 * @note 導入資格を発行せず、Driver Storeの登録及び適用は行いません
+	 */
+	[[nodiscard]] static NativeError verifyStoreComponentDevice(
+		const std::wstring &instance, const CollectorInfContentInspection &inf,
+		std::wstring_view modelsSection, std::wstring_view hardwareId) ;
+
+	/**
 	 * @brief 欠損・native混在・scope上書きを拒否します
 	 * @param[in] calls 完全なfake WinAPI表。成功DTOを受けません
 	 * @return 完全表だけを所有するscope。不足時はnullptrです
 	 */
 	[[nodiscard]] static std::unique_ptr<ScopedFixture> create( Transport calls) ;
+
+	/**
+	 * @brief 完全模擬表から音声親子を読み、旧登録と一致した現用順位と再読取りを確認します
+	 * @param[in] instance 人工の音声子インスタンスです
+	 * @param[in] hardwareId 子に一致が必要な人工Hardware IDです
+	 * @param[out] stage 最後に確認した段階です
+	 * @param[out] rank 同じ親子と現用登録が前後一致した場合だけ得た順位です
+	 * @param[in] beforeRecheck 再読取りの直前に模擬状態を変更する任意の同期処理です
+	 * @return 模擬表で全ての確認が成立した場合0、その他はHRESULTです
+	 * @note 署名やサービスの検証結果と導入資格を発行しません
+	 */
+	[[nodiscard]] static NativeError					observeAudioRead(
+						   const std::wstring &instance, std::wstring_view hardwareId, AudioComponentAuditStage &stage,
+						   std::optional<std::uint32_t> &rank, const std::function<void()> &beforeRecheck = {}) ;
 } ;
 #endif
 } // namespace drivercrate::driver_store_inf_detail

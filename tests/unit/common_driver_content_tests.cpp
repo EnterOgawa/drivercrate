@@ -1,8 +1,8 @@
 //------------------------------------------------------------------------------
 /**
  * @file common_driver_content_tests.cpp
- * @brief 同INF付属内容の必要参照と未評価作用を局所検証します
- * @version 01.32.00
+ * @brief 共通driver内容検査の元書庫選択とINFの必要参照・未評価作用を局所検証します
+ * @version 01.33.00
  * @date 2026/11/05
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -55,6 +55,7 @@
  * Ver.01.30.00 Shunji Ogawa  2026/11/27  変更前の元境界と事後の読取り拒否を照合
  * Ver.01.31.00 Shunji Ogawa  2026/11/27  現用元INFと両方の保持ファイルに結合する条件を確認
  * Ver.01.32.00 Shunji Ogawa  2026/11/27  共有コピーの反映待ちと読取変化を回帰検証
+ * Ver.01.33.00 Shunji Ogawa  2026/12/03  収集用CABの一意なINF名と元同一性を回帰検証
  * </pre>
  *
  * @note 共通実装を専用compileし、製品へ診断入口を追加しません。署名や導入成功を偽装しません
@@ -63,10 +64,12 @@
 //------------------------------------------------------------------------------
 
 #include "platform/official_driver_package.cpp"
+#include "platform/common_driver_package.h"
 #include "platform/display_inf_scope_internal.h"
 #include "platform/display_type1_event_log_internal.h"
 #include "platform/driver_store_inf_transport_internal.h"
 #include "platform/mtd_handler_internal.h"
+#include "platform/official_cab.h"
 #include "platform/official_file_verifier.h"
 #include "platform/registered_driver_store_package_internal.h"
 #include "platform/storage_inf_effects_internal.h"
@@ -93,6 +96,196 @@
 
 namespace drivercrate::test {
 namespace {
+//------------------------------------------------------------------------------
+/**
+ * @brief 架空の通常file二件を一つの非圧縮CABへ格納する
+ * @param[in] names 元相対名。短いASCIIファイル名二件を呼出し中だけ借用する
+ * @return WindowsのCAB readerへ渡す全byte
+ * @throws std::bad_alloc 書庫データを保持できない場合
+ * @note 各fileは一文字のdummy内容。INFの構文や署名の成功証拠には使用しない
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::string makeCollectorNameCabinet( const std::array<std::string_view, 2U> &names)
+{
+	constexpr std::uint32_t FILE_TABLE_OFFSET = 44U ;	// CFHEADER 36 byteとCFFOLDER 8 byteの後
+	// 借用outputへ同期的にlittle-endianの固定幅を追記するcaptureなしの関数
+	const auto append = []( std::string &output, std::uint32_t value, const unsigned width) {
+		// 試験が指定する二または四byteを下位から順に保存する
+		for( unsigned index = 0U; index < width; ++index) {
+			output.push_back( static_cast<char>( value & 0xFFU)) ;
+			value >>= 8U ;
+		}
+	} ;
+	std::string	  files ;		// 各元相対名を保持するCFFILE table
+	std::uint32_t offset{} ;	// 展開後のfolder内における各一文字の開始位置
+	// 二件の相対名を個別のCFFILEとして、対応する内容の順番で書く
+	for( const auto name : names) {
+		// 一件の展開size
+		append( files, 1U, 4U) ;
+		// 同じfolder内の展開後offset
+		append( files, offset, 4U) ;
+		// Folder番号、日付、時刻、属性は0
+		files.append( 8U, '\0') ;
+		files.append( name) ;
+		files.push_back( '\0') ;
+		++offset ;
+	}
+
+	// 固定の短い二元名を持つCFFILE表の直後がCFDATAの開始位置
+	const auto	dataOffset = FILE_TABLE_OFFSET + static_cast<std::uint32_t>( files.size()) ;
+	// CFHEADERとCFFOLDERから全書庫長、file tableと一非圧縮blockへ位置を結ぶ
+	std::string cabinet{"MSCF"} ;	// 通常CABの識別子
+	append( cabinet, 0U, 4U) ;
+	append( cabinet, dataOffset + 8U + 2U, 4U) ;
+	append( cabinet, 0U, 4U) ;
+	append( cabinet, FILE_TABLE_OFFSET, 4U) ;
+	append( cabinet, 0U, 4U) ;
+	// Minor version
+	cabinet.push_back( '\x03') ;
+	// Major version
+	cabinet.push_back( '\x01') ;
+	// 一folder
+	append( cabinet, 1U, 2U) ;
+	// 二file
+	append( cabinet, 2U, 2U) ;
+	// 分割なしでsetと書庫番号は0
+	cabinet.append( 6U, '\0') ;
+	append( cabinet, dataOffset, 4U) ;
+	// 一data block
+	append( cabinet, 1U, 2U) ;
+	// 無圧縮
+	append( cabinet, 0U, 2U) ;
+	cabinet += files ;
+	// CFDATA checksumの省略値
+	append( cabinet, 0U, 4U) ;
+	// CFDATA内の格納size
+	append( cabinet, 2U, 2U) ;
+	// 展開size
+	append( cabinet, 2U, 2U) ;
+	cabinet += "ab" ;
+	return cabinet ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 収集用INF名の元位置、選択の一意性と固定CABの検証を確認する
+ * @param[in,out] context 項目別assertionの集計先
+ * @note 本人用一時領域に作る架空CABでWindowsの一覧化を行う。通信・署名検証・導入は行わない
+ */
+//------------------------------------------------------------------------------
+void collectorCabinetInfNameMatrix( TestContext &context)
+{
+	/** @brief 一つの架空CABの元名と期待結果 */
+	struct Case {
+		/// 一時領域に格納する書庫名
+		std::wstring_view				 archiveName ;
+		/// CAB内の通常file二件の元名
+		std::array<std::string_view, 2U> members ;
+		/// 成功時の元相対名。拒否時は空
+		std::wstring_view				 resolved ;
+		/// HRESULTへ変換する元Win32診断。成功は0
+		DWORD							 error ;
+	} ;
+	constexpr std::wstring_view SELECTOR = L"fixture.inf" ;	// 全ケースで使う同じ名前
+	const std::array			cases{
+		   Case{L"old.cab",
+						{"OldFolder\\Fixture.INF", "OldFolder\\Fixture.cat"},
+				L"OldFolder\\Fixture.INF",
+				ERROR_SUCCESS},
+		   Case{L"new.cab",
+						{"NewFolder\\x64\\FIXTURE.inf", "NewFolder\\Other.inf"},
+				L"NewFolder\\x64\\FIXTURE.inf",
+				ERROR_SUCCESS},
+		   Case{L"ambiguous.cab", {"One\\Fixture.INF", "Two\\fixture.inf"}, L"", ERROR_DUP_NAME},
+		   Case{L"missing.cab",
+						{"NewFolder\\Other.inf", "NewFolder\\Fixture.in_"},
+				L"",
+				ERROR_NOT_FOUND},
+		   Case{L"unsafe-entry.cab",
+						{"Good\\Fixture.inf", "Other\\..\\escape.bin"},
+				L"",
+				ERROR_INVALID_NAME},
+	   } ; // 元フォルダー移動と一意性の正負を分ける各書庫
+	constexpr ScanSessionId	  SESSION = 865U ;	// この試験だけの検査操作
+	OfficialDownloadWorkspace workspace ;		// Scope終了時に全CABを破棄する本人用領域
+	// 本人用一時領域の作成結果
+	const auto				  initialized = workspace.initialize( L"cabinet-inf-name-test", SESSION,
+																 OfficialWorkspaceMode::CURRENT_USER_INSPECTION) ;
+	DRIVERCRATE_EXPECT( context, initialized == 0) ;
+	// 一時領域の確保に失敗した場合は元書庫を書き出さない
+	if( initialized != 0) {
+		return ;
+	}
+
+	// 各書庫を原sizeと計算したhashに結び、同じ名前で独立に一覧化する
+	for( const auto &testCase : cases) {
+		const auto		   bytes = makeCollectorNameCabinet( testCase.members) ;	// 元CABの全byte
+		DriverArchiveInput input ;													// 一覧化に渡す固定元identity
+		input.scanSessionId	 = SESSION ;
+		input.inspectionPath = workspace.path( testCase.archiveName) ;
+		input.byteCount		 = bytes.size() ;
+		input.workspaceMode	 = OfficialWorkspaceMode::CURRENT_USER_INSPECTION ;
+		DRIVERCRATE_EXPECT( context, writeWorkspaceFile( workspace, testCase.archiveName, bytes)) ;
+		DRIVERCRATE_EXPECT( context, computeFileSha256( input.inspectionPath, input.sha256) == 0) ;
+		std::wstring resolved{L"prior\\value.inf"} ;										// 拒否時に元出力を残さないことも確認する
+		const auto	 error = resolveCollectorCabinetInfName( input, SELECTOR, resolved) ;	// 元診断
+		context.expect(
+			error == nativeErrorFromWin32( testCase.error) && resolved == testCase.resolved,
+			"CAB name resolves only one match with its original path and case", __FILE__, __LINE__) ;
+
+		// 正常書庫で検証前の取消しと元size・hashの各拒否を個別に観測する
+		if( testCase.error == ERROR_SUCCESS) {
+			resolved = L"prior\\value.inf" ;
+			// Captureなしの同期停止照会は初回から取消しを返す
+			DRIVERCRATE_EXPECT( context, resolveCollectorCabinetInfName( input, SELECTOR, resolved,
+																	   [] { return true ; }) ==
+												nativeErrorFromWin32( ERROR_CANCELLED) &&
+											resolved.empty()) ;
+			++input.byteCount ;
+			resolved = L"prior\\value.inf" ;
+			DRIVERCRATE_EXPECT( context, resolveCollectorCabinetInfName( input, SELECTOR, resolved) ==
+												nativeErrorFromWin32( ERROR_FILE_INVALID) &&
+											resolved.empty()) ;
+			--input.byteCount ;
+			input.sha256.assign( 64U, L'0') ;
+			resolved = L"prior\\value.inf" ;
+			DRIVERCRATE_EXPECT( context, resolveCollectorCabinetInfName( input, SELECTOR, resolved) ==
+												nativeErrorFromWin32( ERROR_CRC) &&
+											resolved.empty()) ;
+		}
+	}
+
+	constexpr std::wstring_view INVALID_CAB	  = L"invalid.cab" ;	// 形式エラーを確認する元書庫名
+	constexpr std::string_view	INVALID_BYTES = "invalid CAB" ;		// 元hashに一致する破損書庫
+	DriverArchiveInput			invalid ;							// 形式以外は固定元に一致する入力
+	invalid.scanSessionId  = SESSION ;
+	invalid.inspectionPath = workspace.path( INVALID_CAB) ;
+	invalid.byteCount	   = INVALID_BYTES.size() ;
+	invalid.workspaceMode  = OfficialWorkspaceMode::CURRENT_USER_INSPECTION ;
+	DRIVERCRATE_EXPECT( context, writeWorkspaceFile( workspace, INVALID_CAB, INVALID_BYTES)) ;
+	DRIVERCRATE_EXPECT( context, computeFileSha256( invalid.inspectionPath, invalid.sha256) == 0) ;
+	// 架空CABの構造エラーを上限超過と混同しないための有限上限
+	constexpr OfficialCabExtractionPolicy FIXTURE_LIMITS{1024U, 16U, 32U, 4U} ;
+	std::vector<OfficialZipEntry>		  entries ;	// CAB readerが返す一覧。破損時は空
+	// OSの形式エラーを固定値へ置き換えず、CAB readerの原診断を照合する
+	const auto originalError = inspectOfficialCab( invalid.inspectionPath, FIXTURE_LIMITS, entries) ;
+	DRIVERCRATE_EXPECT( context, originalError != 0 && entries.empty()) ;
+	std::wstring resolved{L"prior\\value.inf"} ;	// 以前の出力から初期化する比較先
+	DRIVERCRATE_EXPECT( context, resolveCollectorCabinetInfName( invalid, SELECTOR, resolved) ==
+										originalError &&
+									resolved.empty()) ;
+	// パス・ワイルドカード・非INF・空の各不正selector
+	constexpr std::array<std::wstring_view, 6U> REJECTED{
+		L"Folder\\fixture.inf", L"Folder/fixture.inf", L"f*.inf", L"f?.inf", L"fixture.cat", L""} ;
+	// 不正指定を元書庫を読んだ後の診断に置換せず、指定自体を拒否する
+	for( const auto name : REJECTED) {
+		resolved = L"prior\\value.inf" ;
+		DRIVERCRATE_EXPECT( context, resolveCollectorCabinetInfName( invalid, name, resolved) ==
+											static_cast<NativeError>( E_INVALIDARG) &&
+										resolved.empty()) ;
+	}
+}
+
 /** @brief 合成Windowsルートで二つの照会APIが返す値を保持する */
 struct RegisteredStoreLookupFixture {
 	/// この試験が作成したWindows相当のルート
@@ -4206,6 +4399,7 @@ int wmain( const int count, wchar_t *arguments[])
 		}
 
 		drivercrate::test::TestContext context ;	// 実行した局所assertionだけの集計です
+		drivercrate::test::collectorCabinetInfNameMatrix( context) ;
 		drivercrate::test::testEmptyCoInstallerReferences( context) ;
 		drivercrate::test::testStandardComponentActions( context) ;
 		drivercrate::test::attachedMatrix( context) ;

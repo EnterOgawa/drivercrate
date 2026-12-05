@@ -2,7 +2,7 @@
 /**
  * @file signed_index_candidate_binding_tests.h
  * @brief 通常本体の真署名索引候補とfake指定導入試験を宣言します
- * @version 01.31.00
+ * @version 01.32.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -60,6 +60,7 @@
  * Ver.01.29.00 Shunji Ogawa  2026/11/17  必要子と祖先ACLの完全fake条件を宣言
  * Ver.01.30.00 Shunji Ogawa  2026/11/19  独自クラスの元行・登録状態・配置後の確認を通常workerで検証
  * Ver.01.31.00 Shunji Ogawa  2026/11/21  起動グループの欠落と登録後の変化を試験条件に追加
+ * Ver.01.32.00 Shunji Ogawa  2026/12/02  独立SoftwareComponentの通常取得準備を検証する入口を追加
  * </pre>
  *
  * @note Worker内だけで直列使用し、公開設定から取得権限を生成しません
@@ -715,6 +716,20 @@ struct SignedIndexBindingWorker {
 void						 runSignedIndexCandidateBindingTests( TestContext						   &context,
 																 provider_worker_index_detail::Services services,
 																 std::string_view zip, bool network = false) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 現存する独立SoftwareComponentの通常更新準備と同版保留を確認します
+ * @param[in,out] context 候補発行と低位呼出しを検証する集計先です
+ * @param[in] store 同じ人工配布物に結合した署名済み索引です
+ * @param[in] nowUtc 署名と取得許可の有効期間内に固定した時刻です
+ * @param[in] zip 一つのSoftwareComponent INFに閉じた人工配布物です
+ * @note 実際のWindows変更を行わず、取得準備完了までを完全fakeで確認します
+ */
+//------------------------------------------------------------------------------
+void						 runIndependentComponentConsumerBinding( TestContext								&context,
+																	const std::shared_ptr<SignedIndexStore> &store,
+																	std::chrono::sys_seconds nowUtc, std::string_view zip) ;
 
 // 同じ署名済み配布物を一度ずつ取得する独自クラス試験の分母です
 inline constexpr std::size_t DECLARATIVE_BINDING_CASE_COUNT = 9U ;

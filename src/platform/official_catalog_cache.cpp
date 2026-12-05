@@ -2,7 +2,7 @@
 /**
  * @file official_catalog_cache.cpp
  * @brief 公式catalog cache実装
- * @version 01.00.03
+ * @version 01.00.04
  * @date 2026/09/02
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -31,6 +31,7 @@
  * Ver.01.00.01  Shunji Ogawa  2026/10/16  特殊メンバーの所有権・既定動作の契約を明記
  * Ver.01.00.02 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.00.03 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.00.04 Shunji Ogawa  2026/11/29  共有親の公開用権限を保持
  * </pre>
  *
  * @note Production rootへ保護DACLを設定し、reparse pointを拒否します。本文とmetadataは別一時fileから置換し、途中終了時の不整合を次回破棄します
@@ -38,6 +39,7 @@
 //------------------------------------------------------------------------------
 
 #include "platform/official_catalog_cache.h"
+#include "platform/program_data_root.h"
 
 #include <Windows.h>
 #include <aclapi.h>
@@ -409,7 +411,7 @@ struct CacheMetadata {
 /**
  * @brief Cache rootを初期化する
  *
- * ProductionではProgramData直下から二段を検証して保護する
+ * Productionでは共有製品親の既存ACLを保持し、専用子を検証して保護する
  *
  * @param[in] overridePath 空または試験用絶対path
  * @param[out] root 成功時の通常directory絶対path
@@ -436,7 +438,7 @@ struct CacheMetadata {
 	std::wstring productRoot( programDataRaw) ;	// DriverCrate directoryの親path
 	CoTaskMemFree( programDataRaw) ;
 	productRoot.append( L"\\").append( PRODUCT_DIRECTORY_NAME) ;
-	NativeError error = ensureDirectory( productRoot, true) ;	// Product root初期化結果
+	NativeError error = ensureProgramDataRoot( productRoot.c_str()) ;	// 共有親の保護確認結果
 	// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す
 	if( error != 0) {
 		return error ;

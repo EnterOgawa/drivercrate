@@ -2,7 +2,7 @@
 /**
  * @file install_diagnostic_tests.cpp
  * @brief WUA取得段階と復元最終guardの匿名投影をfakeで確認します
- * @version 01.00.11
+ * @version 01.00.12
  * @date 2026/11/12
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -31,6 +31,7 @@
  * Ver.01.00.09 Shunji Ogawa  2026/11/13  847p9の型付きSYSTEM全作用と全選択資格を接続
  * Ver.01.00.10 Shunji Ogawa  2026/11/14  導入後の推奨表示から処理済み対象だけを除外
  * Ver.01.00.11 Shunji Ogawa  2026/11/15  既存temp親の所有一意leafへfixtureを限定しcwd依存を除去
+ * Ver.01.00.12 Shunji Ogawa  2026/12/05  匿名診断の改訂値を現行仕様と照合
  * </pre>
  * @note 新規fixtureと完全fakeだけを使い、実WUA/driver/復元/設定へ作用しません
  * @see docs/adr/0427-local-anonymous-scan-diagnostics.md
@@ -351,7 +352,8 @@ void projections( const fs::path &base)
 
 		check( raw.find( "event=restore_final") != std::string::npos &&
 			  raw.find( "event=install_feedback") != std::string::npos) ;
-		check( raw.find( "diagnosticRevision=12") != std::string::npos &&
+		check( raw.find( "diagnosticRevision=" + std::to_string( LOCAL_DIAGNOSTIC_REVISION)) !=
+				  std::string::npos &&
 			  raw.find( "run=" + std::to_string( localDiagnosticRunId())) != std::string::npos) ;
 		check( raw.find( "status=" + std::to_string( resource) + " error=") != std::string::npos) ;
 		// Provider前の欠測はWUAを開始した診断を作りません

@@ -2,7 +2,7 @@
 /**
  * @file signed_index_wix_content.cpp
  * @brief 署名索引のWiX内容証拠を同じ元配布の実ファイルへ照合する
- * @version 01.01.00
+ * @version 01.01.01
  * @date 2026/11/23
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -21,6 +21,7 @@
  * VerNo.       author        update      comment
  * Ver.01.00.00 Shunji Ogawa  2026/11/23  新規作成
  * Ver.01.01.00 Shunji Ogawa  2026/11/23  保護された元規約の再照合と本文取得を追加
+ * Ver.01.01.01 Shunji Ogawa  2026/12/02  専用配布共通のWindows照合と名称を整合
  * </pre>
  *
  * @note 所有workerの通常署名検査が成功した同じ保護領域だけを移し、途中失敗時は一時領域を回収する
@@ -356,8 +357,8 @@ NativeError inspectSignedIndexWixContent( const IndexDistributionRecord &origina
 				  ? 0
 				  : BAD_DIGEST) ;
 		const auto host =
-			matchWixIndexHost( original, {WindowsHostObservationState::OBSERVED,
-										 platform}) ;	// 同scanの観測で対象範囲を確認する
+			matchIndexInspectionHost( original, {WindowsHostObservationState::OBSERVED,
+												platform}) ;	// 同scanの観測で対象範囲を確認する
 		// 不明又は対象外のWindows観測から実ファイルの検査へ進まない
 		if( host.state != IndexHostGateState::ALLOW_UNVERIFIED) {
 			return host.error != 0 ? host.error : INVALID_CONTENT ;

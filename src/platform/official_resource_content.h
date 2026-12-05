@@ -2,7 +2,7 @@
 /**
  * @file official_resource_content.h
  * @brief 署名された親byte範囲と非実行resource内容選択を定義する
- * @version 01.01.00
+ * @version 01.02.00
  * @date 2026/11/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -22,6 +22,7 @@
  * Ver.01.00.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.00.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.01.00 Shunji Ogawa  2026/11/23  イベントメッセージDLLの非実行検査を追加
+ * Ver.01.02.00 Shunji Ogawa  2026/11/29  元SYSのETW発行元とメッセージ資源の検査を追加
  * </pre>
  * @note 構造・原byte結合だけを扱い、由来・適合・導入権限を発行しない
  * @see docs/adr/0430-signed-resource-ranges-for-driver-content.md
@@ -30,6 +31,7 @@
 #pragma once
 #include "core/update_types.h"
 #include "platform/official_zip.h"
+#include <guiddef.h>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -176,6 +178,17 @@ struct OfficialResourceContentPlan {
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] NativeError verifyOfficialEventMessageResourceDll( std::span<const std::byte> image) ;
+//------------------------------------------------------------------------------
+/**
+ * @brief 固定AMD64ドライバーにETWの指定発行元とメッセージ資源があるか調べる
+ * @param[in] image 呼出し中に固定する元PE全バイト
+ * @param[in] provider 同じ元INFのETW宣言で確認した発行元GUID
+ * @return 単一の該当発行元とメッセージ資源の確認成功0、その他は元HRESULT
+ * @note 元CATと全ハッシュは呼出側の責務。ロード、実行、発行元登録は行わない
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError verifyOfficialEtwProviderResources( std::span<const std::byte> image,
+															 const GUID				   &provider) ;
 //------------------------------------------------------------------------------
 /**
  * @brief collector専用に親identityと既知leaf hashから正式範囲を解決する

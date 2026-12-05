@@ -2,7 +2,7 @@
 /**
  * @file driver_store_provider.h
  * @brief Driver Store provider定義
- * @version 01.39.00
+ * @version 01.46.00
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -81,6 +81,13 @@
  * Ver.01.37.00 Shunji Ogawa  2026/11/23  WiXの署名付きModels対象を単一起動の選択に結合
  * Ver.01.38.00 Shunji Ogawa  2026/11/27  指定適用に基本パッケージの登録先照合を接続
  * Ver.01.39.00 Shunji Ogawa  2026/11/27  Displayの登録と指定適用直前の再照合を追加
+ * Ver.01.40.00 Shunji Ogawa  2026/11/29  Catalog互換属性を凍結端末の再観測と指定導入に接続
+ * Ver.01.41.00 Shunji Ogawa  2026/11/29  Windows同梱の現用ノードの導入時再照合を保持
+ * Ver.01.42.00 Shunji Ogawa  2026/11/29  選択元のクラスを現在の端末で再確認する条件を追加
+ * Ver.01.43.00 Shunji Ogawa  2026/11/29  PCI機器の同梱置換に使う端末属性と元選択を保持
+ * Ver.01.44.00 Shunji Ogawa  2026/11/29  PCIフィルター追記の元認可と同じ端末の現在値を保持
+ * Ver.01.45.00 Shunji Ogawa  2026/12/03  公式音声子の機器・順位・現用所有を読取り照合
+ * Ver.01.46.00 Shunji Ogawa  2026/12/04  Store関連付けと親子を照合する選択検査を追加
  * </pre>
  *
  * @note 現在のPnP deviceとlocal Driver Storeの互換driver providerを定義します。Hardware IDとdevice instance IDは
@@ -94,6 +101,7 @@
 #include "core/official_release_observation.h"
 #include "core/scan_measurement_types.h"
 #include "core/update_provider.h"
+#include "core/update_types.h"
 #include "platform/official_catalog_device.h"
 #include "platform/official_file_verifier.h"
 #include "platform/official_inf_install_binding.h"
@@ -116,6 +124,16 @@
 
 namespace drivercrate {
 
+/** @brief 凍結した同梱ドライバーの端末と元Models主IDを結ぶ属性です */
+enum class IndexInboxIdMatch {
+	/// 同じ現用端末への照合が成立していません
+	NONE,
+	/// 端末のHardwareIdsに完全一致します
+	HARDWARE,
+	/// 端末のCompatibleIdsにだけ完全一致します
+	COMPATIBLE
+} ;
+
 class OfficialDownloadWorkspace ;
 struct OfficialDriverClosure ;
 struct OfficialInfPackage ;
@@ -123,8 +141,10 @@ struct OfficialInfScopedModelMatch ;
 enum class OfficialInfSelectedModelRole ;
 struct CommonInfInspection ;
 struct CollectorDriverPackageContent ;
+struct CollectorInfContentInspection ;
 struct IndexDistributionRecord ;
 struct IndexedDriverArchiveHint ;
+struct IndexedAudioComponentInspection ;
 struct RequiredInfBindingDiagnostic ;
 class RequiredDriverComponentPlan ;
 struct DeclarativeInfInstallQualification ;
@@ -133,6 +153,9 @@ class StorageInfQualification ;
 class MtdSharedFileOperation ;
 struct MtdQueueResult ;
 class SignedIndexCandidateBindingSession ;
+namespace driver_store_inf_detail {
+struct Access ;
+}
 
 /**
  * @brief 署名付きWiXレコードと同じ機器の照合で許可された元Models範囲です
@@ -284,22 +307,52 @@ public:
 	 * @return 同じ群が一意なら0、変化・競合なら再確認を表すHRESULT、観測失敗なら元のエラーです
 	 * @note 所有workerから同期で読み取ります。生ID、承認、取得や導入の権限は返しません
 	 */
-	[[nodiscard]] NativeError reobserveIndexFirmwareGroup( IndexLookupContext  origin,
-														  const std::wstring &deviceIdentity,
-														  const IndexDistributionRecord &record,
-														  std::size_t expectedGroup) const ;
+	[[nodiscard]] NativeError		reobserveIndexFirmwareGroup( IndexLookupContext	origin,
+																const std::wstring &deviceIdentity,
+																const IndexDistributionRecord &record,
+																std::size_t expectedGroup) const ;
 
 	/**
-	 * @brief 選んだ元端末が現在も存在し、同じ完全Hardware IDを持つかを調べる
+	 * @brief 選んだ元端末の現在の存在、完全Hardware IDと指定された場合のクラスを確認します
 	 * @param[in] origin 凍結済みの元照合と操作・スキャン・インベントリの文脈です
 	 * @param[in] deviceIdentity 元スキャンの端末一台を指す匿名識別子です
 	 * @param[in] requiredHardwareId 元署名の選択行にある完全Hardware IDです
+	 * @param[in] requiredClass 元署名の対象クラスです。nullptrならクラスを確認しません
 	 * @return 現在の同一端末に完全一致した場合は0、元観測の失敗又は不一致はHRESULTです
 	 * @note 所有workerで同期して読み取り、比較値を外部に返しません
 	 */
-	[[nodiscard]] NativeError reobserveIndexHardwareId( IndexLookupContext  origin,
-													   const std::wstring &deviceIdentity,
-													   std::wstring_view requiredHardwareId) const ;
+	[[nodiscard]] NativeError		reobserveIndexHardwareId( IndexLookupContext	 origin,
+															 const std::wstring &deviceIdentity,
+															 std::wstring_view	 requiredHardwareId,
+															 const GUID *requiredClass = nullptr) const ;
+
+	/**
+	 * @brief 凍結したCatalog対象一台の現在の互換属性を確認します
+	 * @param[in] origin 元の凍結済み照合の文脈です
+	 * @param[in] deviceIdentity 元対象一台の匿名識別子です
+	 * @param[in] requiredId 元署名Models行の主IDです
+	 * @param[in] classGuid 元署名行と現在端末に必要なクラスGUIDです
+	 * @return 同じ現在登録と互換属性が成立する場合0、失敗や変化はHRESULTです
+	 * @note 所有workerの同期読取りです。署名行とホストの検査は呼出し元で行います
+	 */
+	[[nodiscard]] NativeError		reobserveIndexCatalogCompatibleId( IndexLookupContext  origin,
+																	  const std::wstring &deviceIdentity,
+																	  std::wstring_view	  requiredId,
+																	  std::wstring_view classGuid) const ;
+
+	/**
+	 * @brief 同scanの現用同梱PCI機器を元Models主IDの属性に結びます
+	 * @param[in] origin 保持した照合の文脈です
+	 * @param[in] deviceIdentity 元の一台を指す匿名識別子です
+	 * @param[in] requiredId 公式INFの元Models主IDです
+	 * @param[in] verifyCurrent 確定後の再読取りならtrue、検索公開前の元観測ならfalseです
+	 * @return 同scanの同梱ノードと元属性に一致した場合だけ照合属性を返します
+	 * @note 所有workerが端末を同期で読み取ります。配布物の認証や導入許可は発行しません
+	 */
+	[[nodiscard]] IndexInboxIdMatch observeIndexInboxPciId( IndexLookupContext  origin,
+														   const std::wstring &deviceIdentity,
+														   std::wstring_view   requiredId,
+														   bool				   verifyCurrent) const ;
 
 	/**
 	 * @brief 直前のscanで実際に観測したlocal inventory計測を取得する
@@ -469,8 +522,11 @@ public:
 	 * @param[in] expectedRankAudit 発行前に合格したPnP具体性とrank監査結果。 直前に合格したrank監査結果
 	 * @param[out] binding 成功時の一scan限定opaque binding。失敗時は空値。 成功時の非機密opaque binding
 	 * @param[out] diagnostic 任意の元拒否位置です。実行判定に使用しません
-	 * @param[in] requiredHardwareId 再観測した端末のHardwareIdsに必要な元公開ID。空は追加条件なし
+	 * @param[in] requiredHardwareId 端末の元属性へ照合する公開Models主IDです。空は追加条件なし
 	 * @param[in] requiresFirmwareAuthorization 公式群への元承認をWindows変更直前に再確認する場合trueです
+	 * @param[in] indexCompatible 元署名のModels主IDを端末のCompatibleIdsに照合する場合trueです
+	 * @param[in] publishedModelsSection 元署名のModels節です。元Modelsの選択を指定しない場合は空です
+	 * @param[in] requireInboxReplacement 同じ現用同梱ノードと厳密な順位改善が必須の場合trueです
 	 * @return 発行成功時は0、入力、状態変更、一意性またはSetupAPI失敗時はHRESULT。 Binding発行時は0、状態変更、曖昧性またはSetupAPI失敗時は
 	 *         HRESULT
 	 * @note 生のinstance ID、PnP ID、INF path、sectionはDriver Store内だけに保持する
@@ -481,7 +537,9 @@ public:
 		std::wstring_view expectedCurrentProvider, std::wstring_view expectedCurrentVersion,
 		std::wstring_view expectedCurrentDate, const OfficialDriverRankAudit &expectedRankAudit,
 		OfficialInfInstallBinding &binding, RequiredInfBindingDiagnostic *diagnostic = nullptr,
-		std::wstring_view requiredHardwareId = {}, bool requiresFirmwareAuthorization = false) ;
+		std::wstring_view requiredHardwareId = {}, bool requiresFirmwareAuthorization = false,
+		bool indexCompatible = false, std::wstring_view publishedModelsSection = {},
+		bool requireInboxReplacement = false) ;
 
 	/**
 	 * @brief 公式INF導入bindingと現在のdeviceおよびWindows nodeを再照合する
@@ -615,7 +673,51 @@ private:
 	friend class DriverStoreBindingProbe ;
 	friend class RequiredChildBindingProbe ;
 	friend class ScopedInfQualificationProbe ;
+	/** @brief 通常候補の監査へ渡す非機密の音声子観測です */
+	struct AudioComponentObservation {
+		/// 最後に実施した読取り段階です
+		AudioComponentAuditStage			   stage{AudioComponentAuditStage::NONE} ;
+		/// 同じ署名行の現用と候補で照合したWindows順位です。観測成功時だけ設定します
+		std::optional<OfficialDriverRankAudit> rank ;
+		/// 旧サービスに依存設定がある場合trueです。候補の保持は未確認です
+		bool								   hasDependencies{} ;
+		/// 旧サービスに回復設定がある場合trueです。候補の保持は未確認です
+		bool								   hasRecovery{} ;
+	} ;
+
+	/**
+	 * @brief 元候補の音声子と親、Windowsの実選択・順位と旧登録を読み取ります
+	 * @param[in] origin 凍結した同じ索引照合の文脈です
+	 * @param[in] device 同じ凍結済み端末に結ぶ不透明IDです
+	 * @param[in] inspection 同じ元CABから保持した一件の署名閉包です
+	 * @param[in] proof 同じ公式v3が指す元ファイルと検査済み選択作用です
+	 * @param[in] hardwareId 元の同じCatalog対象と機器に結ぶ公開Hardware IDです
+	 * @param[in] modelsSection 元署名行が指す現OSのModels節です
+	 * @param[out] observation 読取り段階と、成功時のみ、順位と現用の追加設定です
+	 * @return 読取りが成立した場合0、失敗時は元HRESULTです
+	 * @pre 呼出し側で元取得権限・元バイトと公式Catalog対象を確認します
+	 * @note 所有worker内の読取り専用です。トークン発行、SCM変更、導入は行いません
+	 */
+	[[nodiscard]] NativeError observeIndexedAudioComponent(
+		IndexLookupContext origin, const std::wstring &device,
+		const CommonInfInspection &inspection, const IndexedAudioComponentInspection &proof,
+		std::wstring_view hardwareId, std::wstring_view modelsSection,
+		AudioComponentObservation &observation) const ;
+
 	struct ScopedInfObservation ;
+	/**
+	 * @brief 現用の署名済みStore関連付けと同一である候補を子機器に照合します
+	 * @param[in] instance 同じスキャンの子インスタンスです
+	 * @param[in] inf 元公式CABに結び付く保護閉包です
+	 * @param[in] modelsSection 元公式レコードのModels節です
+	 * @param[in] hardwareId 元公式対象と子に共通の完全Hardware IDです
+	 * @param[out] observed 読取りが成立した元役割とWindows順位です
+	 * @return 同じ関連付けと指定機器の更新を確認した場合0、その他はHRESULTです
+	 */
+	[[nodiscard]] NativeError observeStoreComponentModelState(
+		const std::wstring &instance, const CollectorInfContentInspection &inf,
+		std::wstring_view modelsSection, std::wstring_view hardwareId,
+		ScopedInfObservation &observed) const ;
 	/**
 	 * @brief 公式Modelsで実選択を確認した端末状態を内部結果として保持します
 	 * @param[in] session 現在のworkerのスキャンです
@@ -699,6 +801,7 @@ private:
 	[[nodiscard]] bool ownsActiveScopedInfInstall(
 		const ScopedInfInstallQualification &qualification) const noexcept ;
 	friend struct ScopedInfInstallQualification ;
+	friend struct driver_store_inf_detail::Access ;
 	/** @brief 一つの選択subsetだけを借用し、終了時も未処理ownerを保持します
 	 * @note Snapshotを強所有せず、新scan/明示失効を妨げません。同workerのstack上だけで使用します
 	 */
@@ -762,7 +865,15 @@ private:
 	 * @param[in] origin 元完全contextです
 	 * @return 同じ原ownerへ適用した場合trueです
 	 */
-	[[nodiscard]] bool		  sealIndexLookup( IndexLookupContext origin) noexcept ;
+	[[nodiscard]] bool				  sealIndexLookup( IndexLookupContext origin) noexcept ;
+	/**
+	 * @brief 凍結済み元スキャンの未処理または実行中の端末を解決します
+	 * @param[in] origin 元の凍結済み照合の文脈です
+	 * @param[in] deviceIdentity 元対象一台の匿名識別子です
+	 * @return 同じ所有workerで同期使用する元instanceです。所有不成立ならnullです
+	 */
+	[[nodiscard]] const std::wstring *retainedIndexInstance(
+		IndexLookupContext origin, const std::wstring &deviceIdentity) const noexcept ;
 	/**
 	 * @brief 元スキャンの未処理又は実行中の端末一台から現在のHardwareIdsを読み取る
 	 * @param[in] origin 凍結済みの元照合の文脈です
@@ -807,8 +918,11 @@ private:
 	 * @param[in] audit 元baseのWindows rank監査です
 	 * @param[out] binding 全照合成功時だけ発行する元親bindingです
 	 * @param[out] diagnosticStage 任意の非所有数値診断先です。nullなら採取せず権限判定へ使いません
-	 * @param[in] requiredHardwareId 元親の再観測HardwareIdsに必要な公開ID。空は追加条件なし
+	 * @param[in] requiredHardwareId 元親の属性へ照合する公開Models主IDです。空は追加条件なし
 	 * @param[in] requiresFirmwareAuthorization 親端末の公式群を各登録と適用の直前に再確認する場合trueです
+	 * @param[in] indexCompatible 元署名のModels主IDを親端末のCompatibleIdsに照合する場合trueです
+	 * @param[in] publishedModelsSection 元署名のModels節です。元Modelsの選択を指定しない場合は空です
+	 * @param[in] requireInboxReplacement 同じ現用同梱ノードと厳密な順位改善が必須の場合trueです
 	 * @return 成功0、関係/適用性/元状態の拒否はHRESULTです
 	 */
 	[[nodiscard]] NativeError createRequiredInfInstallBinding(
@@ -816,7 +930,9 @@ private:
 		std::shared_ptr<const RequiredDriverComponentPlan> &plan, std::wstring_view provider,
 		std::wstring_view version, std::wstring_view date, const OfficialDriverRankAudit &audit,
 		OfficialInfInstallBinding &binding, RequiredInfBindingDiagnostic *diagnosticStage = nullptr,
-		std::wstring_view requiredHardwareId = {}, bool requiresFirmwareAuthorization = false) ;
+		std::wstring_view requiredHardwareId = {}, bool requiresFirmwareAuthorization = false,
+		bool indexCompatible = false, std::wstring_view publishedModelsSection = {},
+		bool requireInboxReplacement = false) ;
 	/**
 	 * @brief app独立検査と私有native選択の全storage作用を同issuerへ資格化します
 	 * @param[in] session 元scanです
@@ -910,10 +1026,13 @@ private:
 	 * @param[out] diagnostic 任意の元拒否位置です。実行判定に使用しません
 	 * @param[in] storageQualification 同issuerの全原作用資格です。通常入口はnullで、用途だけでは発行しません
 	 * @param[in] declarativeQualification 独自クラスの実選択とクラス状態を固定した私有観測
-	 * @param[in] requiredHardwareId 発行時の端末HardwareIdsに必要な元公開ID。空は追加条件なし
+	 * @param[in] requiredHardwareId 発行時の端末の元属性に必要な公開Models主IDです。空は追加条件なし
 	 * @param[in] requiresFirmwareAuthorization 同端末と元承認の現在群を直前に再確認する場合trueです
 	 * @param[in] scopedQualification 公式Modelsの同じ元選択・端末・作用を保持する私有計画です
 	 * @param[in] storageModel WiX用に同じ元Modelsで確認した候補節と全ID。通常のストレージはnullです
+	 * @param[in] indexCompatible 元署名のModels主IDを端末のCompatibleIdsに照合する場合trueです
+	 * @param[in] publishedModelsSection 元署名のModels節です。元Modelsの選択を指定しない場合は空です
+	 * @param[in] requireInboxReplacement 同じ現用同梱ノードと厳密な順位改善が必須の場合trueです
 	 * @return 一意性/全状態一致0、それ以外はHRESULTです
 	 */
 	[[nodiscard]] NativeError createOfficialInfInstallBindingImpl(
@@ -926,7 +1045,8 @@ private:
 		std::shared_ptr<const DeclarativeInfInstallQualification> declarativeQualification = {},
 		std::wstring_view requiredHardwareId = {}, bool requiresFirmwareAuthorization = false,
 		std::shared_ptr<const ScopedInfInstallQualification> scopedQualification = {},
-		const OfficialCandidateNodeState					*storageModel		 = nullptr) ;
+		const OfficialCandidateNodeState *storageModel = nullptr, bool indexCompatible = false,
+		std::wstring_view publishedModelsSection = {}, bool requireInboxReplacement = false) ;
 	/**
 	 * @brief 同保護INFのbyteを再確認して一度だけstoreへimportします
 	 * @param[in] workspace 元保護領域です
@@ -958,7 +1078,7 @@ private:
 	 * @param[out] mtdResult MTDのcopy部分作用です。旧経路はnullです
 	 * @param[in] authorizationCheck 同原署名recordと実UTCの同期再検証です。MTD・Catalog対象・独自クラスで必須です
 	 * @param[in] declarativeSource 独自クラスの署名確認済み元閉包です。従来経路はnullです
-	 * @param[in] wifiSource 同じ選択端末へフィルター置換を要求した元内容です。この経路以外はnullです
+	 * @param[in] filterSource 同じ選択端末へフィルター置換又は追記を行う元内容です。他経路はnullです
 	 * @param[out] storageReflection 自動起動補助または単一起動の事後観測。指定適用成功時に記録し、他の経路はnull
 	 * @param[in] copyInfSource 付随INFの不在を照合したDisplay基本INFの元閉包。他の経路はnull
 	 * @param[in] displaySource 現用所有を照合する同じDisplay基本INFの元閉包。他の経路ではnull
@@ -973,7 +1093,7 @@ private:
 		MtdSharedFileOperation *mtdFiles = nullptr, MtdQueueResult *mtdResult = nullptr,
 		const std::function<NativeError()> *authorizationCheck = nullptr,
 		const CommonInfInspection		   *declarativeSource  = nullptr,
-		const CommonInfInspection		   *wifiSource		   = nullptr,
+		const CommonInfInspection		   *filterSource	   = nullptr,
 		DriverStorageReflectionResult	   *storageReflection  = nullptr,
 		const CommonInfInspection		   *copyInfSource	   = nullptr,
 		const CommonInfInspection		   *displaySource	   = nullptr) const ;
@@ -1049,6 +1169,10 @@ private:
 		std::wstring					   currentDate ;
 		/// 現在driverのpacked version。Native NO_DRIVERでは比較へ使用しません
 		std::uint64_t					   currentPackedVersion{} ;
+		/// Windows同梱の現用ノードを結ぶ元日付のFILETIME値です
+		std::uint64_t					   currentInboxDateTicks{} ;
+		/// Windows同梱の現用ノードの導入節です。空は置換確認の対象外です
+		std::wstring					   currentInboxSection ;
 		/// Nativeの全未導入根拠へ結合する初回modeです。空版から設定しません
 		bool							   noDriver{} ;
 		/// 元Class propertyの正式不存在/値を保持します
@@ -1120,8 +1244,8 @@ private:
 		std::optional<WindowsSystemFileTrust>					  serialPropertyPage ;
 		/// 同byte関係を同issuer tokenへ固定します。公開metadataは導入権限になりません
 		std::shared_ptr<const RequiredDriverComponentPlan>		  requiredPlan ;
-		/// 仮想Wi-Fiバスへ置換する元選択でだけ保持する同端末の型・状態・全バイトです
-		std::optional<MtdHandlerProperty>						  wifiBusUpperFilters ;
+		/// 上位フィルターを変更する元選択で保持する同じ端末の型・状態・全バイトです
+		std::optional<MtdHandlerProperty>						  deviceUpperFilters ;
 		/// 同issuerが同原archive/全作用/元deviceへ結んだprivate storage資格です
 		std::shared_ptr<const StorageInfQualification>			  storageQualification ;
 		/// 元署名Modelsの実選択と端末・クラスの原観測
@@ -1130,11 +1254,26 @@ private:
 		std::shared_ptr<const ScopedInfInstallQualification>	  scopedQualification ;
 		/// 必要SWCだけの元選択親instanceです。指定子の直前にread-onlyで再照合します
 		std::wstring											  requiredParentInstance ;
-		/// 公式対象がある場合に現在端末のHardwareIdsへ要求する元IDです
+		/// 選んだ元端末属性へ再照合する公式Models主IDです
 		std::wstring											  requiredHardwareId ;
+		/// 公式Models主IDを端末のCompatibleIdsだけに照合する元選択です
+		bool													  indexCompatible{} ;
+		/// Windowsの実選択に結ぶ元署名のModels節です。指定しない場合は空です
+		std::wstring											  publishedModelsSection ;
+		/// 元索引が同梱ノードの厳密な順位改善を条件とした場合trueです
+		bool													  requiresInboxReplacement{} ;
 		/// 元承認のファームウェア群を登録・適用に入る直前にも再確認します
 		bool													  requiresFirmwareAuthorization{} ;
 	} ;
+	/**
+	 * @brief Windows変更前に元承認と端末の元属性を検査します
+	 * @param[in] record 元選択を保持する私有bindingです
+	 * @param[in] authorizationCheck 元署名と期限を確認する有効な同期処理です
+	 * @return 元承認と端末の完全一致で0、失効又は変化はHRESULTです
+	 */
+	[[nodiscard]] NativeError authorizeBoundIndexDevice(
+		const OfficialInfInstallBindingRecord &record,
+		const std::function<NativeError()>	  &authorizationCheck) const ;
 	/** @brief base後に実取得した子自身の同期観測です */
 	struct RequiredChildObservation ;
 	/** @brief 同じ元計画から実列挙した一子だけの同期中proofです */

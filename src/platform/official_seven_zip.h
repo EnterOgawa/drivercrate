@@ -2,7 +2,7 @@
 /**
  * @file official_seven_zip.h
  * @brief 公式7z package有限展開定義
- * @version 01.02.02
+ * @version 01.02.04
  * @date 2026/09/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -34,6 +34,8 @@
  * Ver.01.02.00 Shunji Ogawa  2026/11/03  署名原範囲の非実行resource内容を接続
  * Ver.01.02.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.02.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.02.03 Shunji Ogawa  2026/11/29  共有solidの保持と展開回数の契約を更新
+ * Ver.01.02.04 Shunji Ogawa  2026/12/01  共有solidへ元workspaceの保護用途を継承
  * </pre>
  *
  * @note 未信頼7zの全entryとcoderを事前検証し、選択fileが要求するsolid展開量をfile作成前に判定します。真正性とdriver適用性は後段で検証します
@@ -43,6 +45,7 @@
 #pragma once
 
 #include "core/update_types.h"
+#include "platform/official_download_workspace.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -53,8 +56,6 @@
 #include <vector>
 
 namespace drivercrate {
-
-class OfficialDownloadWorkspace ;
 
 /**
  * @brief 公式7zを解析およびmemory展開するときの有限上限を表す
@@ -120,20 +121,22 @@ public:
 	 * @param[in] archive readerより長く固定される原7z view
 	 * @param[in] policy heapとfile-backed出力の有限枠
 	 * @param[in] cancellation 同期期間中生存する任意の非blocking取消し照会
+	 * @param[in] mappedWorkspaceMode 信頼済みcallerが選ぶsolid一時領域の保護用途。既定は管理者用
 	 * @return 全metadata受理0、失敗は元HRESULT
 	 */
-	[[nodiscard]] NativeError initialize( std::span<const std::byte>				 archive,
-										 const OfficialSevenZipExtractionPolicy &policy,
-										 const std::function<bool()>			&cancellation = {}) ;
+	[[nodiscard]] NativeError initialize(
+		std::span<const std::byte> archive, const OfficialSevenZipExtractionPolicy &policy,
+		const std::function<bool()> &cancellation		 = {},
+		OfficialWorkspaceMode		 mappedWorkspaceMode = OfficialWorkspaceMode::ADMINISTRATOR) ;
 	/**
 	 * @brief 全検査済み通常entryを借用する
 	 * @return readerの寿命内だけ有効な元一覧
 	 */
 	[[nodiscard]] std::span<const OfficialSevenZipEntry> entries() const noexcept ;
 	/**
-	 * @brief 同一solidを一度decodeし、選択memberだけを新規保存する
+	 * @brief 保持枠内でsolidを再利用し、選択memberだけを新規保存する
 	 * @param[in] selected 同じreaderの検査済み通常index集合
-	 * @param[in,out] workspace 自身が作成する選択fileだけを所有する領域
+	 * @param[in,out] workspace 選択fileだけを所有する領域。file-backed時はsolidと同じ保護用途が必要
 	 * @param[out] result 全成功時だけSHA付き選択一覧。失敗時は空
 	 * @return CRC・保存・hash成功0、失敗時は今回分だけを回収する
 	 */
@@ -146,8 +149,8 @@ public:
 	 */
 	[[nodiscard]] std::uint64_t mappedPeakBytes() const noexcept ;
 	/**
-	 * @brief 実decodeした一意solid block数を返す
-	 * @return 同操作のdecode成功回数
+	 * @brief 共有readerで完了したsolid展開の回数を返す
+	 * @return 解放後の再展開も含む同操作の成功回数
 	 */
 	[[nodiscard]] std::size_t	decodedBlockCount() const noexcept ;
 

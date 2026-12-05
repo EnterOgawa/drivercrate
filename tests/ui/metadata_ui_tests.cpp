@@ -2,7 +2,7 @@
 /**
  * @file metadata_ui_tests.cpp
  * @brief 製品と同じWin32画面の情報検索専用内部試験
- * @version 01.68.02
+ * @version 01.71.00
  * @date 2026/11/11
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -129,6 +129,12 @@
  * Ver.01.68.00 Shunji Ogawa  2026/11/23  WiX規約の最終確認取消しと失効時の不実行を検証
  * Ver.01.68.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
  * Ver.01.68.02 Shunji Ogawa  2026/11/27  取得結果でリンク切れだけに再検索の案内が出ることを確認
+ * Ver.01.69.00 Shunji Ogawa  2026/11/29  機種別ZIPの新版表示と検査証拠のない順位通知の拒否を検証
+ * Ver.01.69.01 Shunji Ogawa  2026/12/02  通常取得した配置付きSFXの有効な結果だけを元候補の詳細に表示するか検証
+ * Ver.01.69.02 Shunji Ogawa  2026/12/02  集約した関係の元診断件数と画面通知の合算上限を検証
+ * Ver.01.69.03 Shunji Ogawa  2026/12/03  一部導入失敗時も完了画面で再起動を案内することを確認
+ * Ver.01.70.00 Shunji Ogawa  2026/12/03  音声コンポーネントの保留理由を元候補の実区分欄で確認
+ * Ver.01.71.00 Shunji Ogawa  2026/12/03  選択なしで格納済み新版を表示する回帰を確認
  * </pre>
  *
  * @note 明示optionでのみ起動し、実device・network・取得・復旧・導入へ接続しない
@@ -146,7 +152,9 @@
 #include "core/candidate_audit.h"
 #include "core/local_coverage.h"
 #include "core/device_observation.h"
+#include "core/index_capacity_limits.h"
 #include "core/metadata_search.h"
+#include "core/official_driver_rank.h"
 #include "core/official_preparation.h"
 #include "core/provider_registry.h"
 #include "platform/indexed_driver_package_inspection.h"
@@ -4480,6 +4488,85 @@ struct MainWindowMetadataTestAccess {
 		window.populateCandidates( window.candidates_) ;
 	}
 	/**
+	 * @brief 同じ機器の表示専用索引候補を通常の検索完了処理へ渡します
+	 * @param[in,out] window 隔離した画面とコントローラーです
+	 * @param[in,out] context 元スキャンと導入不可を検査する集計先です
+	 * @return 実機の読取りと導入を行わず、有効な表示を確定した場合trueです
+	 */
+	static bool showAudioDetailFixture( MainWindow &window, test::TestContext &context)
+	{
+		const auto scan = window.controller_.beginScan() ;	// 通常の検索開始遷移です
+		DRIVERCRATE_EXPECT( context, scan.accepted) ;
+		// 無効な操作番号から完了結果を発行しません
+		if( !scan.accepted) {
+			return false ;
+		}
+
+		constexpr ScanSessionId SESSION = 7743U ;	// 今回だけの架空セッションです
+		UpdateCandidate			current ;			// 生IDを使わない現在行です
+		current.identity	   = L"audio-fixture-current" ;
+		current.deviceIdentity = L"audio-fixture-device" ;
+		current.model		   = L"Fixture audio component" ;
+		current.current		   = true ;
+		current.version		   = L"1.0.0.0" ;
+		current.providerId	   = DRIVER_STORE_PROVIDER_ID ;
+		current.discoveryBasis = CandidateDiscoveryBasis::LOCAL_INVENTORY ;
+		current.audit		   = makeWindowsManagedCandidateAudit( true) ;
+		WorkerEvent event{.kind		   = WorkerEventKind::SCAN_COMPLETED,
+						  .operationId = scan.operationId,
+						  .scanResult  = {.succeeded	 = true,
+										  .scanSessionId = SESSION,
+										  .outcome		 = OutcomeCode::SUCCESS,
+										  .candidates = {current}}} ;	// 表示するDTOだけを所有します
+		using Stage = AudioComponentAuditStage ;						// 離れた版の同種候補を同じ画面に並べます
+		constexpr std::array STATES{
+			AudioComponentAuditStatus{Stage::OBSERVED, 0, true, false},
+			AudioComponentAuditStatus{Stage::OBSERVED, 0, false, true},
+			AudioComponentAuditStatus{Stage::OBSERVED, 0, true, true},
+			AudioComponentAuditStatus{
+				Stage::PARENT, static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_NOT_READY))},
+			AudioComponentAuditStatus{
+				Stage::CONTENT, static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_INVALID_DATA))},
+			AudioComponentAuditStatus{}} ;	// 親停止では設定を補わず、一般候補に音声状態を付けません
+		// 異なる元候補と版を対応づけるため、元順を保って索引候補を作ります
+		for( std::size_t index{}; index < STATES.size(); ++index) {
+			UpdateCandidate candidate ;	// 導入や取得に使う計画を持たない候補です
+			candidate.identity		 = L"audio-fixture-reference-" + std::to_wstring( index) ;
+			candidate.deviceIdentity = current.deviceIdentity ;
+			candidate.title			 = L"Fixture audio distribution" ;
+			candidate.version		 = std::to_wstring( index + 2U) + L".0.0.0" ;
+			candidate.providerId	 = SIGNED_INDEX_PROVIDER_ID ;
+			candidate.discoveryBasis = CandidateDiscoveryBasis::SIGNED_INDEX_COLLECTOR_ATTESTATION ;
+			candidate.audit			 = makeOfficialDiscoveryCandidateAudit() ;
+			candidate.audit.audioComponent = STATES[index] ;
+			// 音声の表示は内容合格から端末側の適合または親停止を区別します
+			if( STATES[index].stage != Stage::NONE) {
+				candidate.audit.inspectionDownload	= CandidateAuditGateState::PASSED ;
+				candidate.audit.contentIntegrity	= STATES[index].stage == Stage::CONTENT
+														  ? CandidateAuditGateState::REJECTED
+														  : CandidateAuditGateState::PASSED ;
+				candidate.audit.systemApplicability = STATES[index].stage == Stage::OBSERVED
+														  ? CandidateAuditGateState::PASSED
+														  : CandidateAuditGateState::PENDING ;
+			}
+
+			event.scanResult.candidates.push_back( std::move( candidate)) ;
+		}
+
+		window.showRecommendedOnly_ = false ;
+		SendMessageW( window.recommendedOnlyCheckbox_, BM_SETCHECK, BST_UNCHECKED, 0) ;
+		window.processWorkerEvent( event) ;
+		// 元機器が通常の詳細入口から開ける表示状態です
+		const bool visible = window.controller_.state() == ApplicationState::SCAN_READY &&
+							 window.candidates_.size() == STATES.size() + 1U &&
+							 !window.candidateItems_.empty() &&
+							 window.candidateItems_.front() != nullptr ;
+		// 有効な元機器の詳細を開く前に導入不可と未選択を確認します
+		DRIVERCRATE_EXPECT( context, visible && window.checkedCandidateIndexes().empty() &&
+										!IsWindowEnabled( window.installButton_)) ;
+		return visible ;
+	}
+	/**
 	 * @brief 元同scanの二参照へ表示同一性と一field差だけを置きます
 	 * @param[in,out] window 元planと候補を保持するWindowです
 	 * @param[in,out] context 元候補/選択の集計先です
@@ -6635,10 +6722,12 @@ struct MainWindowMetadataTestAccess {
 	 * @param[in,out] window 隠した本物Window。内部factoryだけを使用します
 	 * @param[in,out] context 前提の成否を記録する集計先
 	 * @param[in] sessionId 一試験ごとに異なる正の人工session
+	 * @param[in] copyInfReference 第1対象へ通常取得用の配置付きSFX参照を結ぶ場合true
 	 * @return 同じ承認のtransferと有限索引summaryを所有する通知
 	 */
 	static WorkerEvent prepareIndexFixture( MainWindow &window, test::TestContext &context,
-										   const ScanSessionId sessionId)
+										   const ScanSessionId sessionId,
+										   const bool		   copyInfReference = false)
 	{
 		const auto scan = window.controller_.beginScan() ;	// 本物の単調operation発行
 		DRIVERCRATE_EXPECT( context, scan.accepted) ;
@@ -6678,6 +6767,20 @@ struct MainWindowMetadataTestAccess {
 		current.current		   = true ;
 		current.version		   = L"1.0" ;
 		scanEvent.scanResult.candidates.push_back( std::move( current)) ;
+		// 専用の詳細操作を使わず、第1対象を標準の取得参照へ結びます
+		if( copyInfReference) {
+			UpdateCandidate reference ;	// 同じデバイスの未検査署名索引候補です
+			reference.identity		 = L"ui-copyinf-reference" ;
+			reference.deviceIdentity = scanEvent.scanResult.candidates.front().deviceIdentity ;
+			reference.title			 = L"Synthetic CopyINF candidate" ;
+			reference.version		 = L"2.0" ;
+			reference.providerId	 = SIGNED_INDEX_PROVIDER_ID ;
+			reference.discoveryBasis = CandidateDiscoveryBasis::SIGNED_INDEX_COLLECTOR_ATTESTATION ;
+			reference.audit			 = makeOfficialDiscoveryCandidateAudit() ;
+			reference.preparationTargetIdentity = plan.targets.front().identity ;
+			scanEvent.scanResult.candidates.push_back( std::move( reference)) ;
+		}
+
 		scanEvent.preparationPlan							 = plan ;
 		scanEvent.indexSummary.status						 = IndexScanStatus::PARTIAL ;
 		scanEvent.indexSummary.totalRecords					 = 12U ;
@@ -6763,6 +6866,51 @@ struct MainWindowMetadataTestAccess {
 	}
 
 	/**
+	 * @brief 通常取得の配置付きSFXの検査結果を、同じ未導入候補の詳細へ戻せることを確認します
+	 * @param[in,out] window 隔離した本物の画面とコントローラーです
+	 * @param[in,out] context 検証結果の集計先です
+	 */
+	static void verifyCopyInfPreparationDetails( MainWindow &window, test::TestContext &context)
+	{
+		// 実ファイル数と矛盾する通知を先に拒否し、別の検索の整合する通知だけで詳細を更新します
+		for( const bool valid : {false, true}) {
+			auto event = prepareIndexFixture( window, context, valid ? 139U : 138U,
+											 true) ;	// 独立した同意と完了通知です
+			// 取得計画や表示元が無効な場合は報告済みの前提失敗で打ち切ります
+			if( event.indexPreparation.items.empty() || window.candidates_.size() != 2U) {
+				DRIVERCRATE_EXPECT( context, false) ;
+				return ;
+			}
+
+			auto &item =
+				// 元SFXからの取得・内容・順位を模す対象です
+				event.indexPreparation.items.front() ;
+			item.copyInfInspection		   = true ;
+			item.copyInfRank			   = OfficialDriverRankDecision::APPLICABLE ;
+			item.inventoryFileCount		   = valid ? 3U : 0U ;
+			item.firstInfRejection		   = 0 ;
+			item.signatureRejectedInfCount = 0U ;
+			item.acceptedInfCount		   = 1U ;
+			window.processWorkerEvent( event) ;
+			DRIVERCRATE_EXPECT( context, window.indexPreparationSummary_.items.empty() != valid) ;
+			// 結果が欠けた場合も試験を異常終了させず、欠落を報告します
+			if( window.candidateResultTexts_.size() != 2U) {
+				DRIVERCRATE_EXPECT( context, false) ;
+				return ;
+			}
+
+			DRIVERCRATE_EXPECT( context, window.candidateResultTexts_[0].empty()) ;
+			DRIVERCRATE_EXPECT(
+				context,
+				window.candidateResultTexts_[1] ==
+					(valid ? window.loadString( IDS_DETAIL_COPY_INF_RANK_APPLICABLE) : L"")) ;
+			DRIVERCRATE_EXPECT( context,
+							   !window.candidates_[1].installable &&
+								   window.candidates_[1].preparationTargetIdentity.empty()) ;
+		}
+	}
+
+	/**
 	 * @brief 正常非空結果と個別改変を、同じ本物画面の承認・終端処理へ渡します
 	 * @param[in,out] window 非通信factoryと隠した標準controlを所有するWindow
 	 * @param[in,out] context Assertionの集計先
@@ -6770,7 +6918,7 @@ struct MainWindowMetadataTestAccess {
 	static void verifyIndexSummaryCases( MainWindow &window, test::TestContext &context)
 	{
 		// 各番号はdesign.jsonの有限正常／改変群に対応し、判定値をrawへ保存します
-		for( unsigned mode = 0U; mode < 37U; ++mode) {
+		for( unsigned mode = 0U; mode < 38U; ++mode) {
 			auto event = prepareIndexFixture( window, context, 100U + mode) ;	// 別sessionの原承認
 			// 前提失敗を範囲外参照へ広げず、このfixture群を中止します
 			if( event.preparationResult.items.size() != 5U ||
@@ -6975,9 +7123,16 @@ struct MainWindowMetadataTestAccess {
 					first.signatureRejectedInfCount = 128U ;
 					break ;
 
-				// 全lookupの保持枠を越える未知関係件数を拒否します
+				// 計画対象と診断件数を足すと表示集計の上限を越える通知を拒否します
 				case 36U:
-					event.indexPreparation.unavailableRelations = 32769U ;
+					event.indexPreparation.unavailableRelations =
+						index_capacity::RETAINED_RELATIONS + index_capacity::WHOLE_PUBLIC_IDS +
+						index_capacity::RECORDS ;
+					break ;
+
+				// 保持枠に集約された元公開IDの実機診断件数を欠落させません
+				case 37U:
+					event.indexPreparation.unavailableRelations = 34279U ;
 					break ;
 
 				// 有限case集合外の入力を実行しません
@@ -6986,7 +7141,7 @@ struct MainWindowMetadataTestAccess {
 					return ;
 			}
 
-			const bool expected = mode <= 4U || mode == 35U ;	// 非空正例と実上限正例だけ受理します
+			const bool expected = mode <= 4U || mode == 35U || mode == 37U ;	// 正例だけ受理します
 			window.processWorkerEvent( event) ;
 			const bool accepted =
 				!window.indexPreparationSummary_.items.empty() ;	// 実画面の所有状態
@@ -7009,7 +7164,8 @@ struct MainWindowMetadataTestAccess {
 			if( expected) {
 				DRIVERCRATE_EXPECT( context, window.indexPreparationSummary_.items.size() == 3U) ;
 				DRIVERCRATE_EXPECT(
-					context, window.indexPreparationSummary_.unavailableRelations == 7U &&
+					context, window.indexPreparationSummary_.unavailableRelations ==
+									 (mode == 37U ? 34279U : 7U) &&
 								 window.indexPreparationSummary_.capacityRejectedRelations == 2U) ;
 				DRIVERCRATE_EXPECT( context,
 								   window.indexPreparationSummary_.items[0].acceptedInfCount == 0U) ;
@@ -7044,7 +7200,225 @@ struct MainWindowMetadataTestAccess {
 					  << (window.preparationResultText_.find(
 							  mode == 35U ? L"4096 / 128 / 128 / 128 / 0" : L"3 / 1 / 1 / 1 / 0") !=
 						  std::wstring::npos)
-					  << '\n' ;
+					  << '\n'
+					  << std::flush ;
+		}
+	}
+
+	/**
+	 * @brief 機種別ZIPと格納済み新版の閲覧表示、証拠のない順位通知の拒否を確認します
+	 * @param[in,out] window 標準Treeと非通信workerを所有する試験Windowです
+	 * @param[in,out] context 各表示・状態・導入拒否の集計先です
+	 */
+	static void verifyAsusZipInspectionPresentation( MainWindow &window, test::TestContext &context)
+	{
+		// 正当に拒否された検査と、証拠票のない検査成功を別の検索・操作へ結びます
+		for( const bool claimedSuccess : {false, true}) {
+			const auto begin = window.controller_.beginScan() ;	// 本物の検索開始です
+			DRIVERCRATE_EXPECT( context, begin.accepted) ;
+			// 操作IDが発行されない場合は結果を適用しません
+			if( !begin.accepted) {
+				return ;
+			}
+
+			const ScanSessionId		session = claimedSuccess ? 182U : 180U ;	// 異なる元検索です
+			OfficialPreparationPlan plan{
+				session, session, {4096U, 12288U, 12288U, 3U, 3U}, {}} ;	// 三対象を比較します
+			WorkerEvent scan{
+				.kind		 = WorkerEventKind::SCAN_COMPLETED,
+				.operationId = begin.operationId,
+				.scanResult	 = {.succeeded	   = true,
+								.scanSessionId = session,
+								.outcome	   = OutcomeCode::SUCCESS}} ;	// 配布情報の人工DTOです
+			// 新版ZIP、同版ZIP、他形式の新版と格納済み新版を別々の登録済み機器へ結びます
+			for( unsigned index{}; index < 3U; ++index) {
+				const auto suffix = std::to_wstring( index) ;	// 架空の端末と配布対象の連番です
+				OfficialPreparationTarget target ;				// 検査専用の現計画に属する対象です
+				target.identity	  = L"ui-zip-target-" + suffix ;
+				target.providerId = SIGNED_INDEX_PROVIDER_ID ;
+				target.resourceId =
+					index == 2U ? L"ui-other-inspection" : ASUS_MODEL_ZIP_INSPECTION_RESOURCE ;
+				target.releaseIdentity = L"ui-zip-release-" + suffix ;
+				target.parserRevision  = 1U ;
+				target.maximumBytes	   = 4096U ;
+				target.deviceCount	   = 1U ;
+				target.terms		   = OfficialPreparationTerms::INSPECTION_ONLY ;
+
+				UpdateCandidate current ;	// 生の端末情報を含まない登録済み現在行です
+				current.identity		= L"ui-zip-current-" + suffix ;
+				current.deviceIdentity	= L"ui-zip-device-" + suffix ;
+				current.model			= L"Synthetic adapter " + suffix ;
+				current.deviceClassGuid = L"{4d36e972-e325-11ce-bfc1-08002be10318}" ;
+				current.current			= true ;
+				current.version			= L"1.0.0.0" ;
+				current.providerId		= DRIVER_STORE_PROVIDER_ID ;
+				current.discoveryBasis	= CandidateDiscoveryBasis::LOCAL_INVENTORY ;
+				current.audit			= makeWindowsManagedCandidateAudit( true) ;
+				// 他形式の未選択参照ではなく、同じ機器の格納済み新版で行を表示します
+				if( index == 2U) {
+					current.localDriverStoreUpdateVersion = L"3.0.0.0" ;
+				}
+
+				DeviceObservation observed ;	// 登録済みの版を確認できた同検索の観測です
+				observed.scanSessionId	  = session ;
+				observed.deviceIdentity	  = current.deviceIdentity ;
+				observed.driverPresence	  = DeviceDriverPresence::REGISTERED ;
+				observed.node.read.state  = DevicePropertyReadState::VALUE ;
+				observed.node.statusFlags = 0U ;
+				observed.driverKey.state  = DevicePropertyReadState::VALUE ;
+				observed.version.state	  = DevicePropertyReadState::VALUE ;
+				DRIVERCRATE_EXPECT( context, isDeviceObservationValid( observed)) ;
+				current.deviceObservation = std::move( observed) ;
+
+				UpdateCandidate reference ;	// 版のみ判明している未検査参照です
+				reference.identity		  = L"ui-zip-reference-" + suffix ;
+				reference.deviceIdentity  = current.deviceIdentity ;
+				reference.model			  = current.model ;
+				reference.deviceClassGuid = current.deviceClassGuid ;
+				reference.version		  = index == 1U ? current.version : L"2.0.0.0" ;
+				reference.providerId	  = SIGNED_INDEX_PROVIDER_ID ;
+				reference.discoveryBasis =
+					CandidateDiscoveryBasis::SIGNED_INDEX_COLLECTOR_ATTESTATION ;
+				reference.audit					   = makeOfficialDiscoveryCandidateAudit() ;
+				reference.inspectionTargetIdentity = target.identity ;
+				scan.scanResult.candidates.push_back( std::move( current)) ;
+				scan.scanResult.candidates.push_back( std::move( reference)) ;
+				plan.targets.push_back( std::move( target)) ;
+			}
+
+			scan.preparationPlan				 = plan ;
+			scan.indexPreparation.scanSessionId	 = session ;
+			scan.indexPreparation.planId		 = plan.planId ;
+			scan.indexPreparation.plannedTargets = plan.targets.size() ;
+			window.showRecommendedOnly_			 = true ;
+			SendMessageW( window.recommendedOnlyCheckbox_, BM_SETCHECK, BST_CHECKED, 0) ;
+			window.processWorkerEvent( scan) ;
+			const bool ready =	// 有効な元計画と六行の表示データがそろった状態です
+				window.controller_.state() == ApplicationState::SCAN_READY &&
+				window.controller_.preparationPlan() && window.candidates_.size() == 6U &&
+				window.candidateItems_.size() == 6U && window.candidateRowIndexes_.size() == 6U ;
+			DRIVERCRATE_EXPECT( context, ready) ;
+			// 通常検索で受理した一覧がなければ、索引で行を参照しません
+			if( !ready) {
+				return ;
+			}
+
+			const auto &reference = window.candidates_[1] ;				// 登録版より新しい元ZIP参照です
+			const auto	item	  = window.candidateItems_[1] ;			// 同端末の実Tree行です
+			const auto	rowIndex  = window.candidateRowIndexes_[1] ;	// 表示列の元行位置です
+			DRIVERCRATE_EXPECT( context, window.visibleInRecommendedFilter( reference) && item &&
+											rowIndex < window.treeRows_.size()) ;
+			// 表示された場合だけ三列の値とWin32のstate imageを調べます
+			if( item && rowIndex < window.treeRows_.size()) {
+				const auto &row = window.treeRows_[rowIndex] ;	// 現在版と候補版を表示する一行です
+				DRIVERCRATE_EXPECT( context, row.currentVersion == L"1.0.0.0" &&
+												row.candidateVersion == L"2.0.0.0（ZIP検査前）" &&
+												!row.hasCandidateChoice &&
+												TreeView_GetItemState( window.updateTree_, item,
+																	  TVIS_STATEIMAGEMASK) == 0U) ;
+			}
+
+			const auto localItem	 = window.candidateItems_[4] ;		// 同機器の格納版表示
+			const auto localRowIndex = window.candidateRowIndexes_[4] ;	// 格納版を示す一行
+			DRIVERCRATE_EXPECT( context, localItem && localRowIndex < window.treeRows_.size()) ;
+			// 格納版の表示はチェックや候補指定に結合しません
+			if( localItem && localRowIndex < window.treeRows_.size()) {
+				const auto &localRow = window.treeRows_[localRowIndex] ;	// 格納版を表示した現在行
+				DRIVERCRATE_EXPECT( context, localRow.candidateVersion == L"3.0.0.0（格納済み）" &&
+												localRow.showsLocalDriverStoreUpdate &&
+												!localRow.hasCandidateChoice &&
+												TreeView_GetItemState( window.updateTree_, localItem,
+																	  TVIS_STATEIMAGEMASK) == 0U &&
+												!window.selectDeviceCandidate( 4U)) ;
+			}
+
+			DRIVERCRATE_EXPECT(
+				context, !window.candidateItems_[3] && window.inspectionTargetFor( reference) &&
+							 !window.selectDeviceCandidate( 1U) &&
+							 !window.controller_.isInstallCandidateAllowed( reference.identity) &&
+							 window.checkedCandidateIndexes().empty() &&
+							 !IsWindowEnabled( window.installButton_)) ;
+			auto unbound					 = reference ;	// 元計画にない対象へ差し替えた候補です
+			unbound.inspectionTargetIdentity = L"ui-zip-absent-target" ;
+			DRIVERCRATE_EXPECT( context, !window.inspectionTargetFor( unbound) &&
+											!window.visibleInRecommendedFilter( unbound)) ;
+
+			OfficialPreparationApproval approval{
+				0U,
+				session,
+				plan.planId,
+				plan.limits,
+				{{.target = plan.targets[0], .acquire = true},
+				 {.target = plan.targets[1]},
+				 {.target = plan.targets[2]}}} ;	// 元の検査対象だけを選ぶ人工承認です
+			const auto prepare =
+				// 実状態機械を通します
+				window.controller_.beginPreparation( approval) ;
+			DRIVERCRATE_EXPECT( context, prepare.accepted) ;
+			// 承認できなければ、別操作や実ファイルで補いません
+			if( !prepare.accepted) {
+				return ;
+			}
+
+			window.preparationApproval_ = std::move( approval) ;
+			WorkerEvent completed{.kind		   = WorkerEventKind::PREPARATION_COMPLETED,
+								  .operationId = prepare.operationId} ;	// 人工の同操作終端です
+			completed.preparationResult.operationId	  = prepare.operationId ;
+			completed.preparationResult.scanSessionId = session ;
+			completed.preparationResult.planId		  = plan.planId ;
+			completed.preparationResult.approvalError = OfficialPreparationError::NONE ;
+			completed.preparationPlan				  = OfficialPreparationPlan{
+				session, plan.planId + 1U, plan.limits, {plan.targets[1], plan.targets[2]}} ;
+			completed.preparationResult.items = {
+				{plan.targets[0].identity,
+				 claimedSuccess
+					 ? OfficialPreparationTransferResult{OfficialPreparationItemState::
+															 LOCAL_INSPECTION_COMPLETED}
+					 : OfficialPreparationTransferResult{OfficialPreparationItemState::REJECTED,
+														 static_cast<NativeError>( E_ACCESSDENIED)}},
+				{plan.targets[1].identity, {OfficialPreparationItemState::NOT_SELECTED}},
+				{plan.targets[2].identity, {OfficialPreparationItemState::NOT_SELECTED}}} ;
+			completed.indexPreparation.operationId	  = prepare.operationId ;
+			completed.indexPreparation.scanSessionId  = session ;
+			completed.indexPreparation.planId		  = plan.planId ;
+			completed.indexPreparation.plannedTargets = plan.targets.size() ;
+			completed.indexPreparation.asusRank		  = AsusModelZipRankSummary{
+				  plan.targets[0].identity, OfficialDriverRankDecision::APPLICABLE, 0U} ;
+
+			auto stale = completed ;	// 元操作番号だけを差し替えた通知です
+			++stale.preparationResult.operationId ;
+			window.processWorkerEvent( stale) ;
+			DRIVERCRATE_EXPECT( context, window.controller_.state() == ApplicationState::PREPARING &&
+											!window.indexPreparationSummary_.asusRank) ;
+
+			window.processWorkerEvent( completed) ;
+			DRIVERCRATE_EXPECT( context, window.controller_.state() ==
+												(claimedSuccess ? ApplicationState::FAILURE
+																: ApplicationState::SCAN_READY) &&
+											!window.indexPreparationSummary_.asusRank &&
+											window.candidates_.size() == 6U &&
+											window.checkedCandidateIndexes().empty() &&
+											!IsWindowEnabled( window.installButton_)) ;
+			DRIVERCRATE_EXPECT( context, indexStatusText( window) ==
+											window.loadString( claimedSuccess
+																  ? IDS_PREPARATION_FAILED
+																  : IDS_DETAIL_INSPECTION_FAILED)) ;
+			DRIVERCRATE_EXPECT( context, window.preparationResultText_.find( window.loadString(
+											IDS_ASUS_ZIP_RANK_APPLICABLE)) == std::wstring::npos) ;
+
+			// 通常の検査拒否は元の数値と同機器へ結び、未選択の検査対象は残します
+			if( !claimedSuccess && window.candidates_.size() == 6U) {
+				DRIVERCRATE_EXPECT(
+					context, window.indexPreparationSummary_.operationId == prepare.operationId &&
+								 !window.inspectionTargetFor( window.candidates_[1]) &&
+								 window.inspectionTargetFor( window.candidates_[3]) &&
+								 window.inspectionTargetFor( window.candidates_[5])) ;
+				DRIVERCRATE_EXPECT( context, window.candidateResultTexts_.size() == 6U &&
+												window.candidateResultTexts_[1].find( L"80070005") !=
+													std::wstring::npos &&
+												window.candidateResultTexts_[3].empty() &&
+												window.candidateResultTexts_[5].empty()) ;
+			}
 		}
 	}
 
@@ -8263,6 +8637,8 @@ struct DialogState {
 	std::wstring_view	  detailActionText{} ;
 	/// 空でなければ選択行の区分列を照合する同期中の借用値
 	std::wstring_view	  detailStateText{} ;
+	/// 音声候補をキーボードで移動して区分欄を照合する場合trueです
+	bool				  inspectAudioDetail{} ;
 	/// 実ボタンを押す直前にのみ渡すスナップショット差替えの試験処理
 	std::function<void()> detailBeforeChoice ;
 } ;
@@ -8383,6 +8759,78 @@ std::wstring hoverDeviceCell( const HWND dialog, const int row, const int column
 	SendMessageW( table, WM_MOUSEMOVE, 0, MAKELPARAM( x, y)) ;
 	SendMessageW( table, WM_MOUSEHOVER, 0, MAKELPARAM( x, y)) ;
 	return deviceTipText( dialog) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief キーボードで元候補を順に選択し、区分列と同じ行の補足を確認します
+ * @param[in] dialog Fixtureが所有するデバイス詳細画面です
+ * @param[in] table 当該ダイアログが所有する実ListViewです
+ * @param[in,out] context 同じ行の実表示と操作の検査先です
+ */
+//------------------------------------------------------------------------------
+void inspectAudioDetailRows( const HWND dialog, const HWND table, TestContext &context)
+{
+	constexpr std::array<std::wstring_view, 6U> STATUSES{
+		L"導入保留（依存設定の保持は未確認）",
+		L"導入保留（障害回復設定の保持は未確認）",
+		L"導入保留（依存・障害回復の保持は未確認）",
+		L"音声コンポーネントの親機器が動作中か確認できませんでした。",
+		L"配布物の音声コンポーネントを確認できませんでした。",
+		L"配布情報のみ・未取得・導入不可"} ;	// 元候補の順で独立に固定した表示期待です
+	constexpr std::wstring_view DEPENDENCIES =
+		L"依存設定を更新後も保持できるか未確認" ;	// 依存設定の補足です
+	constexpr std::wstring_view RECOVERY =
+		L"障害回復設定を更新後も保持できるか未確認" ;								// 障害回復の補足です
+	constexpr int STATUS_COLUMN = 4 ;							// 候補詳細の区分列です
+	const HWND	  select		= GetDlgItem( dialog, IDYES) ;	// 同じ行の候補指定ボタンです
+	const HWND	  close			= GetDlgItem( dialog, IDOK) ;	// 閲覧だけで利用できるボタンです
+	DRIVERCRATE_EXPECT( context,
+					   ListView_GetItemCount( table) == static_cast<int>( STATUSES.size()) + 2) ;
+	ListView_SetItemState( table, -1, 0, LVIS_SELECTED | LVIS_FOCUSED) ;
+	ListView_SetItemState( table, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED) ;
+	SetFocus( table) ;
+	DRIVERCRATE_EXPECT( context, GetFocus() == table) ;
+	// 現在行から末尾の集計報告の手前まで、実キー操作だけで一候補ずつ進みます
+	for( int row = 1; row <= static_cast<int>( STATUSES.size()); ++row) {
+		const auto expected = STATUSES[static_cast<std::size_t>( row - 1)] ;	// 元候補の区分です
+		SendMessageW( table, WM_KEYDOWN, VK_DOWN, 0) ;
+		DRIVERCRATE_EXPECT( context, ListView_GetNextItem( table, -1, LVNI_SELECTED) == row) ;
+		wchar_t version[32]{} ;	// 行の対応を確認する実版です
+		wchar_t status[256]{} ;	// Hoverと独立した実区分セルです
+		ListView_GetItemText( table, row, 1, version, 32) ;
+		ListView_GetItemText( table, row, STATUS_COLUMN, status, 256) ;
+		DRIVERCRATE_EXPECT( context,
+						   std::wstring_view{version} == std::to_wstring( row + 1) + L".0.0.0" &&
+							   std::wstring_view{status} == expected) ;
+		DRIVERCRATE_EXPECT( context, !IsWindowEnabled( select) &&
+										GetNextDlgTabItem( dialog, table, FALSE) == close) ;
+		const auto tip = hoverDeviceCell( dialog, row, STATUS_COLUMN) ;	// 同じセルの補足です
+		DRIVERCRATE_EXPECT( context,
+						   (tip.find( DEPENDENCIES) != tip.npos) == (row == 1 || row == 3) &&
+							   (tip.find( RECOVERY) != tip.npos) == (row == 2 || row == 3)) ;
+		// 短い保持理由はhoverなしで読める幅があり、補足で適合と導入保留を確認できます
+		if( row <= 3) {
+			const auto padding =
+				// 左右の文字余白です
+				MulDiv( 12, static_cast<int>( GetDpiForWindow( table)), 96) ;
+			DRIVERCRATE_EXPECT(
+				context,
+				ListView_GetColumnWidth( table, STATUS_COLUMN) >=
+						ListView_GetStringWidth( table, status) + padding &&
+					tip.starts_with( L"この機器への適合を確認しました。インストールは保留中です。")) ;
+		}
+		// 親停止と配布物内容不成立では、同じ行にだけ元診断を表示します
+		else if( row <= 5) {
+			DRIVERCRATE_EXPECT( context, tip == std::wstring{expected} +
+												   (row == 4 ? L" 0x80070015" : L" 0x8007000D")) ;
+		}
+		// 同じ機器の別候補へ音声の診断を転用しません
+		else {
+			DRIVERCRATE_EXPECT(
+				context, tip == L"現時点ではインストールできません。更新を再検索してください。") ;
+		}
+	}
 }
 
 //------------------------------------------------------------------------------
@@ -9031,6 +9479,11 @@ void CALLBACK dialogTimer( HWND window, UINT message, UINT_PTR timer, DWORD tick
 													   !IsWindowEnabled( GetDlgItem( popup, IDYES))) ;
 				SendMessageW( popup, WM_COMMAND, IDYES, 0) ;
 				DRIVERCRATE_EXPECT( *state.context, IsWindow( popup)) ;
+			}
+
+			// 元候補の区分は実tableに対するキー操作で読みます
+			if( candidates != nullptr && state.inspectAudioDetail) {
+				inspectAudioDetailRows( popup, candidates, *state.context) ;
 			}
 
 			// Device詳細だけを実ListViewで操作し、旧comboの成功を継承しません
@@ -13329,6 +13782,8 @@ void runIndexUiScenarios( TestContext &context)
 	ShowWindow( handle, SW_HIDE) ;
 	try {
 		Access::verifyIndexSummaryCases( window, context) ;
+		Access::verifyCopyInfPreparationDetails( window, context) ;
+		Access::verifyAsusZipInspectionPresentation( window, context) ;
 		Access::verifyRefreshTimeReason( window, context) ;
 		Access::verifyIndexDelays( window, context) ;
 	} catch( ...) {
@@ -14333,6 +14788,54 @@ void runSignedIndexBindingUiScenarios( TestContext &context)
 	std::cout << "Binding UI assertions: " << context.assertionCount() - before
 			  << ", failures: " << context.failureCount() - beforeFailures
 			  << ", native CAT positive UNCONFIRMED, driver coverage increase0\n" ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 表示専用の音声候補を通常のデバイス詳細で閲覧します
+ * @param[in,out] context キーボードでの閲覧と導入不可を確認する集計先です
+ */
+//------------------------------------------------------------------------------
+void runAudioDetailUiScenario( TestContext &context)
+{
+	MSG previousQuit{} ;	// 前の試験の終了通知だけを受ける領域です
+	// 前のWindowのWM_QUITを次のダイアログへ持ち越しません
+	while( PeekMessageW( &previousQuit, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {
+	}
+
+	auto	   state = std::make_shared<MetadataUiState>() ;	// 通信・導入を拒む既存の内部fixtureです
+	MainWindow window ;											// 隔離デスクトップに作る本物の画面です
+	Access::configure( window, state) ;
+	const bool created = window.create( GetModuleHandleW( nullptr)) ;	// 標準controlを作ります
+	DRIVERCRATE_EXPECT( context, created) ;
+	// Window作成失敗から閲覧を開始しません
+	if( !created) {
+		return ;
+	}
+
+	const HWND handle = Access::handle( window) ;	// この試験の所有Windowです
+	ShowWindow( handle, SW_SHOWNOACTIVATE) ;
+	// 同期ダイアログの操作と結果を所有します
+	DialogState detail{.context = &context, .owner = handle, .mode = DialogMode::DETAILS} ;
+	detail.captureDetails	  = false ;
+	detail.inspectAudioDetail = true ;
+	{
+		DialogDriver driver( detail) ;	// この画面の詳細だけを操作します
+		// 有効な元候補を公開してから通常のEnter通知で詳細を開きます
+		if( !detail.failed && Access::showAudioDetailFixture( window, context)) {
+			const auto before = Access::simpleSelection( window) ;	// 閲覧前の指定とチェックです
+			Access::openCandidateDetails( window, 0U, NM_RETURN) ;
+			DRIVERCRATE_EXPECT( context, Access::simpleSelection( window) == before &&
+											!IsWindowEnabled( GetDlgItem( handle, IDC_INSTALL))) ;
+		}
+	}
+
+	Access::stopWorker( window) ;
+	DRIVERCRATE_EXPECT( context, detail.handled && !detail.failed && detail.errors == 0U &&
+									state->normalCalls == 0U && state->metadataCalls == 0U &&
+									state->officialCalls == 0U && state->planCalls == 0U &&
+									state->forbiddenCalls == 0U && state->restoreCalls == 0U) ;
+	DestroyWindow( handle) ;
 }
 
 //------------------------------------------------------------------------------
@@ -16404,6 +16907,8 @@ void runSignedIndexConsentFormatUiScenarios( TestContext			  &context,
 					display.handled && !display.failed && plan.scanSessionId != 0U &&
 						Access::controller( window).scanSessionId() == plan.scanSessionId &&
 						Access::controller( window).state() == ApplicationState::SCAN_READY) ;
+				DRIVERCRATE_EXPECT( context, (display.details.find( L"Windowsの再起動が必要です") !=
+											 std::wstring::npos) == result.rebootRequired) ;
 				// 固定R01の復旧前停止では元選択を保持し、続行を明示的に中止します
 				if( testCase.restoreFailure) {
 					DRIVERCRATE_EXPECT( context,
@@ -16415,10 +16920,12 @@ void runSignedIndexConsentFormatUiScenarios( TestContext			  &context,
 					Access::verifyIndexResultRows( window, context, result, true) ;
 				}
 
-				// 混合R03の元順序・元HRESULT・個別再起動を実worker結果と実rowへ結びます
+				// 混合R03は完了画面に失敗を残し、元順序・元HRESULT・個別再起動を行に保持します
 				if( std::string_view{testCase.id} == "R03") {
 					DRIVERCRATE_EXPECT( context,
-									   result.updates.size() == 2U && selection.size() == 2U) ;
+									   result.updates.size() == 2U && selection.size() == 2U &&
+										   display.details.find( L"インストールできませんでした") !=
+											   std::wstring::npos) ;
 					// 元二対象が欠けた場合は別の全成功結果で補完しません
 					if( result.updates.size() == 2U && selection.size() == 2U) {
 						const auto &first  = result.updates[0] ;	// 第一低位callの実結果です
@@ -19033,10 +19540,11 @@ int main( const int argc, char **argv)
 					drivercrate::test::runSignedIndexConsentFormatUiScenarios( context, order) ;
 				}
 			}
-			// 原HTMLと通常取得の条件、機器別ファームウェア確認を同じ明示optionで検証します
+			// 原HTMLと通常取得、機器別ファームウェア確認と音声候補の詳細を検証します
 			else if( std::string_view( argv[2]) == "preparation") {
 				drivercrate::test::runFirmwareConfirmationUiScenario( context) ;
 				drivercrate::test::runPreparationCommandUiScenarios( context) ;
+				drivercrate::test::runAudioDetailUiScenario( context) ;
 			} else {
 				drivercrate::test::runCloseAndQueue( context, std::string_view( argv[2]) == "queue") ;
 			}

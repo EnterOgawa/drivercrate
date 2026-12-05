@@ -2,7 +2,7 @@
 /**
  * @file signed_index_store.cpp
  * @brief 署名索引の原入力と最大世代を一つのDPAPI headへ原子保存します
- * @version 01.05.00
+ * @version 01.11.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -30,6 +30,13 @@
  * Ver.01.03.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.04.00 Shunji Ogawa  2026/11/20  端末用レコード位置と元領域の証拠を接続
  * Ver.01.05.00 Shunji Ogawa  2026/11/28  元領域の証拠と同じ行の確認期限を端末照合へ返す
+ * Ver.01.06.00 Shunji Ogawa  2026/11/28  v2の公式Catalog専用欄を署名と個別行の期限で判定
+ * Ver.01.07.00 Shunji Ogawa  2026/11/29  公式Catalog互換ID照合の元署名領域を判定
+ * Ver.01.07.01 Shunji Ogawa  2026/11/29  共有親の公開用権限を受理
+ * Ver.01.08.00 Shunji Ogawa  2026/11/29  二段規約の取得元と元ハッシュ・期限を別領域へ結合
+ * Ver.01.09.00 Shunji Ogawa  2026/11/29  公式Catalog別配布を既存候補の後ろに保持して元期限を検査
+ * Ver.01.10.00 Shunji Ogawa  2026/12/02  配置付きSFXを独立したハッシュと最短期限で参照
+ * Ver.01.11.00 Shunji Ogawa  2026/12/02  公式Displayの出典とPCIベンダー・デバイスの元形式を確認
  * </pre>
  *
  * @note 製品rootは固定です。実lockと保持directory handleを用い、mutexを保持しません
@@ -56,6 +63,7 @@
 #include <shlobj.h>
 
 #include "platform/official_file_verifier.h"
+#include "platform/program_data_root.h"
 #include "platform/signed_index_store_internal.h"
 #include "platform/index_distribution_trust.h"
 #include "local_index_acceptance.h"
@@ -683,6 +691,17 @@ void requireCurrentTime( const IndexManifestData						 &data,
 
 /** @brief Rootの保護・entropy・原入力再認証と有限I/Oを所有します */
 struct SignedIndexStore::State {
+	/**
+	 * @brief 祖先と索引専用領域に適用する保護要件
+	 */
+	enum class DirectoryProtection {
+		/// OS管理の祖先ではオブジェクトとパスだけを検査
+		ANCESTOR,
+		/// 共有製品親に限り既存の非継承公開用ACEを受理
+		PRODUCT_ROOT,
+		/// 索引専用rootの既存ACL契約を適用
+		PRIVATE_ROOT,
+	} ;
 	/// 自作isolated fixtureだけの診断能力区分
 	bool					isolated{} ;
 	/// 成功作成したisolated rootだけを終了時に後始末する区分
@@ -798,21 +817,27 @@ struct SignedIndexStore::State {
 	/**
 	 * @brief Directoryを削除共有せず開き、path・reparseとprivate ACLを検査します
 	 * @param[in] path Pinする絶対path
-	 * @param[in] privateDirectory 専用階層だけで保護ACLを要求する区分
+	 * @param[in] protection 祖先・共有製品親・索引専用rootの保護区分
 	 */
-	void pin( const std::filesystem::path &path, const bool privateDirectory)
+	void pin( const std::filesystem::path &path, const DirectoryProtection protection)
 	{
-		auto handle = own( CreateFileW( apiPath( path).c_str(),
-									  FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES |
-										  (privateDirectory ? READ_CONTROL : 0U),
-									  FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-									  FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-									  nullptr)) ;	// 祖先差替えを防ぐ実ownerです
+		auto handle =
+			own( CreateFileW( apiPath( path).c_str(),
+							FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES |
+								(protection != DirectoryProtection::ANCESTOR ? READ_CONTROL : 0U),
+							FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+							FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+							nullptr)) ;	// 祖先差替えを防ぐ実ownerです
 		require( static_cast<bool>( handle), IndexStoreStatus::PROTECTION_FAILURE,
 				static_cast<NativeError>( GetLastError())) ;
 		checkObject( handle.get(), path, true) ;
-		// 専用rootと製品の親だけで選択した厳格profileを要求します
-		if( privateDirectory) {
+		// 共有親でセットアップの限定ACEを検査し、専用ストアの条件と分けます
+		if( protection == DirectoryProtection::PRODUCT_ROOT) {
+			const auto error = validateProgramDataRoot( handle.get()) ;	// 実親のDACL検査値
+			require( error == 0, IndexStoreStatus::PROTECTION_FAILURE, error) ;
+		}
+		// 署名索引専用の保護条件を維持します
+		else if( protection == DirectoryProtection::PRIVATE_ROOT) {
 			checkSecurity( handle.get(), true) ;
 		}
 
@@ -1137,7 +1162,7 @@ struct SignedIndexStore::State {
 				IndexStoreStatus::PROTECTION_FAILURE, ERROR_NOT_SUPPORTED) ;
 		makeSecurity() ;
 		auto current = root.root_path() ;	// Driveから順番にpinするpathです
-		pin( current, false) ;
+		pin( current, DirectoryProtection::ANCESTOR) ;
 		std::size_t depth{} ;	// 祖先数も有限に制限します
 		// 専用root前までの祖先を順に保持し、reparse経路を拒否します
 		for( const auto &component : root.relative_path()) {
@@ -1161,7 +1186,9 @@ struct SignedIndexStore::State {
 				}
 			}
 
-			pin( current, production && current == root.parent_path()) ;
+			pin( current, production && current == root.parent_path()
+							 ? DirectoryProtection::PRODUCT_ROOT
+							 : DirectoryProtection::ANCESTOR) ;
 		}
 
 		SECURITY_ATTRIBUTES attrs{sizeof( SECURITY_ATTRIBUTES), directoryDescriptor.get(),
@@ -1178,7 +1205,7 @@ struct SignedIndexStore::State {
 		require( created || allowExisting, IndexStoreStatus::PROTECTION_FAILURE,
 				ERROR_ALREADY_EXISTS) ;
 		ownsIsolatedRoot = created && isolated ;
-		pin( root, true) ;
+		pin( root, DirectoryProtection::PRIVATE_ROOT) ;
 		BY_HANDLE_FILE_INFORMATION identity{} ;	// 実保持rootのvolume／file identityです
 		requireApi( GetFileInformationByHandle( directories.back().get(), &identity),
 				   IndexStoreStatus::PROTECTION_FAILURE) ;
@@ -1239,18 +1266,19 @@ const IndexRecordsSchemaReceipt &AuthenticatedIndexSnapshot::schemaReceipt() con
 }
 //------------------------------------------------------------------------------
 /**
- * @brief 端末用レコードの両領域を同時に参照できる件数を返します
- * @return 同じ認証済み索引の本文と追加欄にある行数の合計です
+ * @brief 同じ親に結ぶ全領域の端末用レコードの合計件数を返します
+ * @return 本文、同じassetの追加欄、二段リンク規約、Catalog別配布、配置付きSFXの合計
  */
 //------------------------------------------------------------------------------
 std::size_t IndexConsumerRecordView::size() const noexcept
 {
-	return base.size() + supplement.size() ;
+	return base.size() + supplement.size() + linkedTerms.size() + catalogOverflow.size() +
+		   copyInf.size() ;
 }
 //------------------------------------------------------------------------------
 /**
- * @brief 連続した端末用位置から片方の元領域の不変レコードを借用します
- * @param[in] index 本文から始まる0起点の位置です
+ * @brief 本文、同じassetの追加欄、二段リンク規約、Catalog別配布、配置付きSFXの順に元行を借用する
+ * @param[in] index 全領域に連続する0起点の位置です
  * @pre indexはsize()未満です
  * @return 元領域が所有するレコードの参照です
  */
@@ -1258,31 +1286,159 @@ std::size_t IndexConsumerRecordView::size() const noexcept
 const IndexDistributionRecord &IndexConsumerRecordView::operator[](
 	const std::size_t index) const noexcept
 {
-	return index < base.size() ? base[index] : supplement[index - base.size()] ;
+	// 本文の位置は追加領域の有無によらず変わりません
+	if( index < base.size()) {
+		return base[index] ;
+	}
+
+	const auto additional = index - base.size() ;	// 追加領域の開始からの相対位置です
+	// 従来DCの元位置を別配布の有無によらず保ちます
+	if( additional < supplement.size()) {
+		return supplement[additional] ;
+	}
+
+	const auto separate = additional - supplement.size() ;	// 別配布の開始からの相対位置です
+	// 二段規約の元位置を別配布の有無によらず保つ
+	if( separate < linkedTerms.size()) {
+		return linkedTerms[separate] ;
+	}
+
+	const auto overflowOffset = separate - linkedTerms.size() ;	// Catalog別配布の開始からの相対位置
+	return overflowOffset < catalogOverflow.size()
+			   ? catalogOverflow[overflowOffset]
+			   : copyInf[overflowOffset - catalogOverflow.size()] ;
 }
 //------------------------------------------------------------------------------
 /**
- * @brief 同じ署名済み索引の本文と端末用追加欄を一緒に借用します
- * @return 本文と追加欄を変更できない参照で保持する値です
+ * @brief 同じ署名済み索引の端末用レコードを借用します
+ * @return 本文とスキャンが検査した各追加領域を固定順で参照する値です
  */
 //------------------------------------------------------------------------------
 IndexConsumerRecordView AuthenticatedIndexSnapshot::consumerRecords() const noexcept
 {
-	return {receipt_.records(), consumerSupplement_.contents.records} ;
+	return {receipt_.records(), consumerSupplement_.contents.records,
+			linkedTermsSupplement_.contents.records, catalogOverflowSupplement_.contents.records,
+			copyInfSupplement_.contents.records} ;
+}
+//------------------------------------------------------------------------------
+/**
+ * @brief 端末用の元位置が二段リンク規約の専用索引に属するかを調べます
+ * @param[in] recordIndex 全領域に連続する0起点の元位置です
+ * @return 同じ親に結んだ二段リンク規約の領域内だけtrueです
+ */
+//------------------------------------------------------------------------------
+bool AuthenticatedIndexSnapshot::isLinkedTermsRecord( const std::size_t recordIndex) const noexcept
+{
+	const auto first = receipt_.records().size() +
+					   // 専用の原位置の開始です
+					   consumerSupplement_.contents.records.size() ;
+	return recordIndex >= first &&
+		   recordIndex - first < linkedTermsSupplement_.contents.records.size() ;
+}
+//------------------------------------------------------------------------------
+/**
+ * @brief 元位置が公式Catalog別配布に属することを確認します
+ * @param[in] recordIndex 全領域に連続する0起点の元位置です
+ * @return 同じ親に認証した公式Catalog別配布内だけtrueです
+ */
+//------------------------------------------------------------------------------
+bool AuthenticatedIndexSnapshot::isCatalogOverflowRecord(
+	const std::size_t recordIndex) const noexcept
+{
+	const auto first = receipt_.records().size() + consumerSupplement_.contents.records.size() +
+					   // 元の各領域の後ろに続きます
+					   linkedTermsSupplement_.contents.records.size() ;
+	return recordIndex >= first &&
+		   recordIndex - first < catalogOverflowSupplement_.contents.records.size() ;
+}
+//------------------------------------------------------------------------------
+/**
+ * @brief 元発行時点で公開用途に合格した公式Catalog追加欄にレコードが属するか調べます
+ * @param[in] recordIndex 端末用レコード参照の0起点位置です
+ * @return 公開用途に合格した公式Catalog v3のDC又は別配布の元行だけtrueです
+ * @note 署名領域の条件だけを返し、行の現在期限、Windows、端末の条件は呼出側で確認します
+ */
+//------------------------------------------------------------------------------
+bool AuthenticatedIndexSnapshot::allowsCatalogCompatibleIds(
+	const std::size_t recordIndex) const noexcept
+{
+	const auto baseCount = receipt_.records().size() ;	// 元本文の端末用位置の終端です
+	const bool trustedDc =
+		consumerSupplement_.publicationCatalogVerified && recordIndex >= baseCount &&
+		recordIndex - baseCount < consumerSupplement_.contents.records.size() ;	// 従来DCです
+	const bool trustedOverflow = catalogOverflowSupplement_.publicationCatalogVerified &&
+								 // 同じ親に結合した別配布です
+								 isCatalogOverflowRecord( recordIndex) ;
+	// 公開用途が不成立の領域、本文、二段規約から互換ID照合の根拠を作りません
+	if( !trustedDc && !trustedOverflow) {
+		return false ;
+	}
+
+	const auto &record = consumerRecords()[recordIndex] ;	// 所属を確認した元配布行です
+	return record.recordSchemaVersion == 3U && record.catalogHardwareScope.has_value() ;
+}
+//------------------------------------------------------------------------------
+/**
+ * @brief 配置付きSFXの表示クラスに限り、署名行のPCIベンダー・デバイスIDを調べる
+ * @param[in] recordIndex 端末用レコード参照の0起点位置
+ * @param[in] idIndex 同じ元Models内でのID位置
+ * @return 元DisplayクラスのPCIベンダーとデバイスだけを指定した完全IDの場合true
+ * @note 専用領域の署名を通過した条件だけを判定し、端末の属性や導入可否は証明しない
+ */
+//------------------------------------------------------------------------------
+bool AuthenticatedIndexSnapshot::allowsCopyInfCompatibleId( const std::size_t recordIndex,
+														   const std::size_t idIndex) const noexcept
+{
+	const auto records = consumerRecords() ;	// 同じ検索で認証・容量確認した全領域
+	const auto first =
+		// 専用領域の先頭
+		records.size() - copyInfSupplement_.contents.records.size() ;
+	// 通常本文や他の専用領域から互換属性を許可しない
+	if( recordIndex < first || recordIndex >= records.size()) {
+		return false ;
+	}
+
+	const auto				  &record	= records[recordIndex] ;				// 専用署名から復元した元行
+	const auto				  &identity = record.publishedIdentityEvidence ;	// 元INFのクラスとModels
+	constexpr std::string_view DISPLAY_CLASS =
+		"{4d36e968-e325-11ce-bfc1-08002be10318}" ;	// 表示のSetupクラス
+	const auto equalAscii = []( char left, char right) {
+		// 各照合で固定した小文字の規定値と、署名行のASCII表記を比較する
+		if( left >= 'A' && left <= 'Z') {
+			left = static_cast<char>( left + ('a' - 'A')) ;
+		}
+
+		return left == right ;
+	} ; // 大文字小文字以外の補完を行わない局所比較
+	// 同じ表示クラスの実Models位置だけを端末のPCI互換属性へ照合する
+	if( !record.copyInfEvidence ||
+	   !std::ranges::equal( identity.classGuid, DISPLAY_CLASS, equalAscii) ||
+	   idIndex >= identity.pnpIds.size()) {
+		return false ;
+	}
+
+	const auto				  &id	 = identity.pnpIds[idIndex] ;	// 元Modelsの文字列と種別
+	const std::string_view	   value = id.value ;					// 元IDに区切りや文字を足さない
+	constexpr std::string_view HEX	 = "0123456789ABCDEFabcdef" ;	// 版によるASCII表記の差だけを許す
+	return id.kind == IndexPnpIdKind::HARDWARE && value.size() == 21U &&
+		   std::ranges::equal( value.substr( 0U, 8U), std::string_view{"pci\\ven_"}, equalAscii) &&
+		   std::ranges::equal( value.substr( 12U, 5U), std::string_view{"&dev_"}, equalAscii) &&
+		   value.substr( 8U, 4U).find_first_not_of( HEX) == value.npos &&
+		   value.substr( 17U, 4U).find_first_not_of( HEX) == value.npos ;
 }
 //------------------------------------------------------------------------------
 /**
  * @brief 端末用レコードを所属領域の取得元・元hash・期限に戻します
  * @param[in] index 端末用レコード参照の元位置です
  * @pre indexはconsumerRecords().size()未満です
- * @return 所属領域の原証拠と、manifest・領域・同じレコードの元確認に基づく最短期限です
+ * @return 所属領域の原証拠と、manifest・同じ行の元確認・適用される欄期限の最短値です
  */
 //------------------------------------------------------------------------------
 IndexConsumerRecordRegion AuthenticatedIndexSnapshot::consumerRecordRegion(
 	const std::size_t index) const noexcept
 {
 	auto expiry =
-		// 両領域の署名期限です
+		// 全追加領域に適用する親の署名期限です
 		receipt_.assetBytes().manifest().data().expiresAtUtc ;
 	const auto &acquisition = consumerRecords()[index].acquisitionDescriptor ;	// 同じ行の元取得条件
 	// 実証済み取得経路は、署名付き索引の有効期間中でも元確認の期限を越えて許可しません
@@ -1295,8 +1451,37 @@ IndexConsumerRecordRegion AuthenticatedIndexSnapshot::consumerRecordRegion(
 		return {receipt_.sources(), receipt_.indexSha256(), expiry} ;
 	}
 
-	return {consumerSupplement_.contents.sources, consumerSupplement_.expandedSha256,
-			std::min( expiry, consumerSupplement_.expiresAtUtc)} ;
+	// 二段規約は専用の元取得元・元展開ハッシュと、親・子・同じ行の最短期限へ結びます
+	if( isLinkedTermsRecord( index)) {
+		expiry = std::min( expiry, linkedTermsSupplement_.expiresAtUtc) ;
+		return {linkedTermsSupplement_.contents.sources, linkedTermsSupplement_.expandedSha256,
+				expiry} ;
+	}
+
+	// 公式Catalog別配布は親・子・個別行の期限と元領域のハッシュを保持します
+	if( isCatalogOverflowRecord( index)) {
+		expiry = std::min( expiry, catalogOverflowSupplement_.expiresAtUtc) ;
+		return {catalogOverflowSupplement_.contents.sources,
+				catalogOverflowSupplement_.expandedSha256, expiry} ;
+	}
+
+	const auto firstCopyInf = receipt_.records().size() +
+							  consumerSupplement_.contents.records.size() +
+							  linkedTermsSupplement_.contents.records.size() +
+							  // 専用本文の元先頭
+							  catalogOverflowSupplement_.contents.records.size() ;
+	// 配置付きSFXにだけ専用本文の元ハッシュと元期限を組み合わせる
+	if( index >= firstCopyInf) {
+		expiry = std::min( expiry, copyInfSupplement_.expiresAtUtc) ;
+		return {copyInfSupplement_.contents.sources, copyInfSupplement_.expandedSha256, expiry} ;
+	}
+
+	// 従来DCだけを欄全体の最短期限へ制限します
+	if( !consumerSupplement_.individualRecordExpiry) {
+		expiry = std::min( expiry, consumerSupplement_.expiresAtUtc) ;
+	}
+
+	return {consumerSupplement_.contents.sources, consumerSupplement_.expandedSha256, expiry} ;
 }
 //------------------------------------------------------------------------------
 /**

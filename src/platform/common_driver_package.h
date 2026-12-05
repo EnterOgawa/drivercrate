@@ -2,7 +2,7 @@
 /**
  * @file common_driver_package.h
  * @brief 由来と独立したdriver packageの共通検査定義
- * @version 01.26.00
+ * @version 01.31.00
  * @date 2026/09/15
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -53,6 +53,12 @@
  * Ver.01.24.00 Shunji Ogawa  2026/11/27  基本INFに結合した付随参照の判定を定義
  * Ver.01.25.00 Shunji Ogawa  2026/11/27  登録元での付随INF不在の再確認契約を追加
  * Ver.01.26.00 Shunji Ogawa  2026/11/27  選択Displayの補助サービス所有を内容計画へ結合
+ * Ver.01.27.00 Shunji Ogawa  2026/11/29  元実長と協調取消しをローカルZIPの保護copyに適用
+ * Ver.01.27.01 Shunji Ogawa  2026/11/29  solid展開回数の説明を実測値に整合
+ * Ver.01.28.00 Shunji Ogawa  2026/11/29  選択されたPCIフィルター追記を私有計画へ保持
+ * Ver.01.29.00 Shunji Ogawa  2026/11/30  機種別ZIPの収集と端末の選択検査を追加
+ * Ver.01.30.00 Shunji Ogawa  2026/12/03  収集CABの一意なINF名の検証と元位置の解決を追加
+ * Ver.01.31.00 Shunji Ogawa  2026/12/04  Store関連付け専用の署名閉包結果を追加
  * </pre>
  *
  * @note Path、hash、INF内IDはworker専用です。署名と静的内容の合格を実device適合と混同しません
@@ -158,6 +164,8 @@ enum class CommonInfInspectionState {
 	SIGNATURE_REJECTED,
 	/// 静的閉包、Windows署名、全CAT memberを検査済み
 	VERIFIED,
+	/// 無媒体のStore関連付けで元INFとCATを検査済みです。通常の候補生成には使いません
+	STORE_ASSOCIATION_VERIFIED,
 } ;
 
 /** @brief 一つのINFの検査結果と成功閉包を単独所有する */
@@ -384,6 +392,8 @@ private:
 	std::vector<SystemServiceEvidence>					  systemServices_ ;
 	/// 元基本ドライバーが上位フィルターを仮想Wi-Fiバスへ置換する場合trueです
 	bool												  replacesWifiBusUpperFilters_{} ;
+	/// 元の基本INFが一台の上位フィルターへ追記する検査済みサービス名です
+	std::wstring										  pciBridgeFilterService_ ;
 	/// storage PACKAGEの元全作用と必要な現serviceです。単独では導入許可ではありません
 	std::optional<StorageInfEffects>					  storageEffects_ ;
 	/// 元Display補助サービスの現在所有と共用の読取り。通常の候補にはない
@@ -410,7 +420,7 @@ struct CommonDriverPackageInspection {
 	std::uint64_t					 retainedBytes{} ;
 	/// 同操作の私有solid fileの実同時保持最大byte数
 	std::uint64_t					 mappedSolidPeakBytes{} ;
-	/// 同操作でdecodeした一意solid block数
+	/// 再展開を含む共有readerの成功回数
 	std::size_t						 decodedSolidBlockCount{} ;
 	/// 成功と失敗を含む最大128 INF。PathとIDをUIへ渡さない
 	std::vector<CommonInfInspection> infs ;
@@ -458,11 +468,36 @@ struct CollectorDriverPackageContent {
 	std::uint64_t							   retainedBytes{} ;
 	/// 同操作の私有solid fileの実mapped peakです
 	std::uint64_t							   mappedSolidPeakBytes{} ;
-	/// 同操作でdecodeした一意solid block数です
+	/// 再展開を含む共有readerの成功回数
 	std::size_t								   decodedSolidBlockCount{} ;
 	/// 明示rootだけの個別結果です。必須importをrootへ数えません
 	std::vector<CollectorInfContentInspection> infs ;
 } ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 収集CABで指定できる一つのINFファイル名を検査する
+ * @param[in] infName 呼出し中だけ借用する名前
+ * @return 有限長でパス区切り、予約記号、制御文字を含まないINF名ならtrue
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool		  validCollectorCabinetInfName( std::wstring_view infName) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 収集CABの元一覧から一意なINFファイル名の完全相対位置を解決する
+ * @param[in] input 呼出し中に借用する、原実長とSHA-256を持つ外側CAB
+ * @param[in] infName 同期中だけ借用するINFファイル名
+ * @param[out] resolvedPath 成功時だけ元の大小文字と区切りを保った完全相対位置。失敗時は空
+ * @param[in] cancellation 一覧の読取り前後に確認する協調停止。空なら停止なし
+ * @return 成功0。不在・重複・不正入力・元一覧の失敗は対応するHRESULT
+ * @pre infNameとinputはresolvedPathの記憶域を参照していない
+ * @note 同期ファイルI/O。一覧だけを読む。署名・内容・適合性は後続の検査で確認する
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError resolveCollectorCabinetInfName(
+	const DriverArchiveInput &input, std::wstring_view infName, std::wstring &resolvedPath,
+	const std::function<bool()> &cancellation = {}) ;
 
 //------------------------------------------------------------------------------
 /**
@@ -474,7 +509,7 @@ struct CollectorDriverPackageContent {
  * @param[in] cancellation 同workerの非blocking取消し照会です
  * @param[in] scopedModels 同じ公式明細から得た一件の選択INFだけの対象です。通常はnullです
  * @return 全体検査完了0、原byte/容量/取消し等の全体失敗はHRESULTです
- * @note TapeDriveは通常共通Classに従います。追加のSCSIAdapter/MTDと必須System null importは導入資格を発行しません
+ * @note 無媒体のStore関連付けは専用の内容結果を返します。SCSIAdapter/MTDと必須System null importも導入資格を発行しません
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] NativeError inspectCollectorDriverPackageContent(
@@ -482,6 +517,38 @@ struct CollectorDriverPackageContent {
 	std::span<const std::pair<std::wstring_view, std::wstring_view>> selectors,
 	CollectorDriverPackageContent &content, const std::function<bool()> &cancellation = {},
 	const OfficialInfScopedModelsRequest *scopedModels = nullptr) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 収集が照合した機種別ZIPの指定INFを共通の非実行内容検査へ渡します
+ * @param[in] input 元配布の実長と原hashを持ち、呼出し中に保持する保護済みZIPです
+ * @param[in] selectors 同じ元配布の内包位置とINF相対位置です
+ * @param[out] content 完了時の元ZIPと各内容結果です。全体失敗では診断だけです
+ * @param[in] cancellation 同じ収集操作の非blocking停止確認です。空は停止なしです
+ * @return 全体検査が完了した場合0、入力・署名・展開・停止の失敗は原HRESULTです
+ * @note 収集用の検査条件だけを使用します。取得や導入の許可は返しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError inspectAsusModelZipDriverPackages(
+	const DriverArchiveInput										&input,
+	std::span<const std::pair<std::wstring_view, std::wstring_view>> selectors,
+	CollectorDriverPackageContent &content, const std::function<bool()> &cancellation = {}) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 端末が照合した機種別ZIPの指定INFを共通の署名・内容検査へ渡します
+ * @param[in] input 認証済み元行の実長と原hashへ照合した、呼出し中に保持する保護ZIPです
+ * @param[in] selectors 同じ認証済み元行にある内包位置とINF相対位置です
+ * @param[out] inspection 完了時の元ZIPと各内容結果です。全体失敗では診断だけです
+ * @param[in] cancellation 同じ端末操作の非blocking停止確認です。空は停止なしです
+ * @return 全体検査が完了した場合0、入力・署名・展開・停止の失敗は原HRESULTです
+ * @note 端末の既存検査条件だけを使用します。適用性や導入の許可は返しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError inspectAsusModelZipDriverPackages(
+	const DriverArchiveInput										&input,
+	std::span<const std::pair<std::wstring_view, std::wstring_view>> selectors,
+	CommonDriverPackageInspection &inspection, const std::function<bool()> &cancellation = {}) ;
 
 //------------------------------------------------------------------------------
 /**
@@ -600,6 +667,8 @@ struct CollectorPeZipRequiredImport {
  * @param[in,out] workspace 未初期化領域。複製fileをscope終了まで所有する
  * @param[out] input 成功時の固定内容identity。失敗時は空
  * @param[out] format 成功時の形式。失敗時は使用しない
+ * @param[in] expectedBytes 元索引に結ぶときの完全な実長です。0なら従来上限を使用します
+ * @param[in] cancellation 空またはcopy中に同期で呼ぶ協調取消しです
  * @return 通常file、有限copy、実size／hash固定に成功した場合0、それ以外はHRESULT
  * @note 2 GiB上限、1 MiB以下のchunkでcopyする。Networkも入力fileの実行も行わない
  */
@@ -608,7 +677,9 @@ struct CollectorPeZipRequiredImport {
 												 ScanSessionId				  scanSessionId,
 												 OfficialDownloadWorkspace	 &workspace,
 												 DriverArchiveInput			 &input,
-												 OfficialDriverArchiveFormat &format) ;
+												 OfficialDriverArchiveFormat &format,
+												 std::uint64_t				  expectedBytes = 0U,
+												 const std::function<bool()> &cancellation	= {}) ;
 
 //------------------------------------------------------------------------------
 /**

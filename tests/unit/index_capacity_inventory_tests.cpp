@@ -2,7 +2,7 @@
 /**
  * @file index_capacity_inventory_tests.cpp
  * @brief 大規模索引を既低位fakeの本native matcherと同scan凍結へ結びます
- * @version 01.00.02
+ * @version 01.00.03
  * @date 2026/11/07
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -21,6 +21,7 @@
  * Ver.01.00.00 Shunji Ogawa  2026/11/07  新規作成
  * Ver.01.00.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.00.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.00.03 Shunji Ogawa  2026/12/02  一回の端末照合から容量試験の端末数を測定
  * </pre>
  * @note metadata_inventory_tests.cpp末尾へincludeし、同TUの既低位fixtureを共有します
  * 実inventory/通信/導入を行わず、RAM署名の隔離storeだけを使用します
@@ -100,13 +101,6 @@ IndexScanSummary runIndexCapacityNativeScan( TestContext						 &context,
 		// 実端末を列挙しません
 		provider.scan( 83U, {}, []( const ProviderProgress &) {}) ;
 	DRIVERCRATE_EXPECT( context, captured.succeeded && captured.error == 0U) ;
-	IndexLookupContext		  measuredContext ;	// 実factoryが返したcontextだけです
-	std::vector<std::wstring> measuredPresent ;	// 匿名件数以外を出力しません
-	const auto				  measuredResolver = provider.indexScanInventory(
-		   11U, measuredContext, measuredPresent) ;		// 追加I/Oなしの同snapshotです
-	const auto capturedNodes = measuredPresent.size() ;	// 設定値と区別した実present分母です
-	DRIVERCRATE_EXPECT( context, measuredResolver && capturedNodes == state->capacityNodes &&
-									measuredContext.scanSessionId == 83U) ;
 	provider_worker_index_detail::Services services ;	// 実保護reload以外の製品依存を呼びません
 	services.load = [store]( std::optional<std::chrono::sys_seconds> at) {
 		return store->reload( at) ;
@@ -142,7 +136,12 @@ IndexScanSummary runIndexCapacityNativeScan( TestContext						 &context,
 				cancelledAt = std::chrono::steady_clock::now() ;
 			}
 		}) ;
-	const auto ended   = std::chrono::steady_clock::now() ;	// 本scanの終端です
+	const auto ended = std::chrono::steady_clock::now() ;	// 本scanの終端です
+	const auto capturedNodes =
+		// 通常照合が受け取った実present分母です
+		state->indexPresentCount.load() ;
+	DRIVERCRATE_EXPECT( context,
+					   capturedNodes == state->capacityNodes && captured.scanSessionId == 83U) ;
 	const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>( ended - began)
 							 .count() ;											// capture/reload/照合全体です
 	const auto				   cpu = capacityCpuMilliseconds() - cpuBefore ;	// 実CPU差分です

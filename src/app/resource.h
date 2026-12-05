@@ -2,7 +2,7 @@
 /**
  * @file resource.h
  * @brief DriverCrateリソースID定義
- * @version 01.48.00
+ * @version 01.54.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -125,6 +125,13 @@
  * Ver.01.46.00 Shunji Ogawa  2026/11/23  選択したストレージの元規約への確認案内を追加
  * Ver.01.47.00 Shunji Ogawa  2026/11/27  配布物取得の通信失敗と回復案内の識別子を追加
  * Ver.01.48.00 Shunji Ogawa  2026/11/27  基本更新と付随INFを区別する候補詳細の識別子を追加
+ * Ver.01.49.00 Shunji Ogawa  2026/11/29  Windows同梱版からの切替確認の表示識別子を追加
+ * Ver.01.50.00 Shunji Ogawa  2026/11/29  ASUS公式ZIPの選択と内容検査の表示識別子を追加
+ * Ver.01.51.00 Shunji Ogawa  2026/11/29  機種別ZIPの確認候補とWindows順位結果を追加
+ * Ver.01.52.00 Shunji Ogawa  2026/12/02  配置付きSFXの適合性と導入保留の表示IDを定義
+ * Ver.01.52.01 Shunji Ogawa  2026/12/03  導入結果に付記する再起動案内の表示IDを定義
+ * Ver.01.53.00 Shunji Ogawa  2026/12/03  音声子の候補詳細に保留理由と共有設定の案内を追加
+ * Ver.01.54.00 Shunji Ogawa  2026/12/03  格納済み更新の候補版と件数の文字列IDを追加
  * </pre>
  *
  * @note Win32 control、icon、および日本語文字列のresource IDを定義します
@@ -590,6 +597,10 @@
 #define IDS_PREPARATION_TRANSFER_MISSING 1564			// 配布先にファイルがない場合の案内
 #define IDS_PREPARATION_TRANSFER_WAIT 1565				// 配布元の混雑や利用制限がある場合の案内
 #define IDS_INDEX_COPYINF_UNRESOLVED 1566				// 基本更新と付随INFの個別所見
+#define IDS_REFERENCE_INBOX_RANK_REVIEW 1567			// 順位未確認の同梱版切替候補
+#define IDS_REFERENCE_INBOX_RANK_VERSION_FORMAT 1568	// 取得前版と順位未確認の候補列
+#define IDS_DETAIL_TIP_INBOX_RANK_REVIEW 1569			// 手動で選ぶ同梱版切替候補の案内
+#define IDS_REFERENCE_INBOX_REPLACEMENT 1570			// 順位を比較した同梱版からの更新
 #define IDS_PREPARATION_ERROR 1190						// 承認と制御異常の診断
 #define IDS_PREPARATION_ACTUAL 1191						// 実取得容量
 #define IDS_PREPARATION_PLAN_ERROR 1192					// 正常scanと独立した計画異常
@@ -1025,3 +1036,65 @@
 #define IDS_WIX_INSTALL_TERMS_CONSENT 9090
 // 元の表示規約が失われた場合の操作案内です
 #define IDS_WIX_INSTALL_TERMS_EXPIRED 9091
+// ASUS機種別の詳細で利用者が取得したZIPを選ぶボタンです
+#define IDS_ASUS_ZIP_INSPECTION_BUTTON 9092
+// 元候補へ結ぶZIPの内容検査が可能な行の状態です
+#define IDS_ASUS_ZIP_INSPECTION_AVAILABLE 9093
+// ASUS公式ZIPを選んで内容を検査する詳細の案内です
+#define IDS_ASUS_ZIP_INSPECTION_TIP 9094
+// ZIP選択前に元配布からの取得と検査の目的を伝える案内です
+#define IDS_ASUS_ZIP_SELECTION_NOTICE 9095
+// 検査対象の一ZIPを指定するファイル選択画面の見出しです
+#define IDS_ASUS_ZIP_DIALOG_TITLE 9096
+// ファイル選択画面に表示するZIPの種類名です
+#define IDS_ASUS_ZIP_FILTER_NAME 9097
+// 選択したZIPの検査で終端が確定した件数の表示です
+#define IDS_ASUS_ZIP_INSPECTION_PROGRESS 9099
+// 機種別ZIPを検査する前の候補バージョンです
+#define IDS_ASUS_ZIP_PENDING_VERSION 9100
+// 署名内容と端末適合性が確認できた場合の結果です
+#define IDS_ASUS_ZIP_RANK_APPLICABLE 9101
+// 元端末と署名済みINFが一致しない場合の結果です
+#define IDS_ASUS_ZIP_RANK_MISMATCH 9102
+// 現用ドライバーより順位が低い場合の結果です
+#define IDS_ASUS_ZIP_RANK_REGRESSION 9103
+// 内容は確認済みでWindowsの適合性が未確認の場合の結果です
+#define IDS_ASUS_ZIP_RANK_UNDETERMINED 9104
+// 配置付きSFXの内容とWindows順位が確認済みで、導入の作用確認が残る結果
+#define IDS_DETAIL_COPY_INF_RANK_APPLICABLE 9105
+// 配置付きSFXの内容は確認済みで、同じ端末で使用できる順位が未成立の結果
+#define IDS_DETAIL_COPY_INF_RANK_UNCONFIRMED 9106
+// 導入結果の本文に含まれない再起動要求を補う案内
+#define IDS_RESULT_REBOOT_REQUIRED 9107
+// 音声子の参照、現用と適合を確認した候補に表示する保留理由
+#define IDS_DETAIL_AUDIO_CONTENT 9108
+// 元の音声子機器と登録属性の確認が成立しない状態
+#define IDS_DETAIL_AUDIO_CHILD 9109
+// 元の親機器の現在起動を確認できない状態
+#define IDS_DETAIL_AUDIO_PARENT 9110
+// 現用子の署名付き登録の確認が成立しない状態
+#define IDS_DETAIL_AUDIO_REGISTERED 9111
+// Windowsが選ぶ元行または順位を確認できない状態
+#define IDS_DETAIL_AUDIO_SELECTION 9112
+// 現用のサービスや共有COMの照合が成立しない状態
+#define IDS_DETAIL_AUDIO_OWNERSHIP 9113
+// 元機器・取得の再照合が成立しない状態
+#define IDS_DETAIL_AUDIO_RECHECK 9114
+// 端末での順位・現用所有は確認し、導入は保留する状態
+#define IDS_DETAIL_AUDIO_OBSERVED 9115
+// 現在の依存設定を更新後に保持できるか未確認の案内
+#define IDS_DETAIL_AUDIO_DEPENDENCIES 9116
+// 現在の障害回復設定を更新後に保持できるか未確認の案内
+#define IDS_DETAIL_AUDIO_RECOVERY 9117
+// 現用の同版または旧版を更新候補にしない案内
+#define IDS_DETAIL_AUDIO_NOT_NEWER 9118
+// 区分欄に短く表示する、依存設定を保持できるか未確認の状態
+#define IDS_DETAIL_AUDIO_PENDING_DEPENDENCIES 9119
+// 区分欄に短く表示する、障害回復設定を保持できるか未確認の状態
+#define IDS_DETAIL_AUDIO_PENDING_RECOVERY 9120
+// 区分欄に短く表示する、依存と障害回復の両設定を保持できるか未確認の状態
+#define IDS_DETAIL_AUDIO_PENDING_BOTH 9121
+// Windowsの互換一覧で確認した格納済み新版の表示形式
+#define IDS_DRIVER_STORE_UPDATE_VERSION 9122
+// 格納版を案内した機器数の検索結果
+#define IDS_STATUS_DRIVER_STORE_UPDATE_COUNT 9123

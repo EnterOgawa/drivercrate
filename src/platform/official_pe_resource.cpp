@@ -2,7 +2,7 @@
 /**
  * @file official_pe_resource.cpp
  * @brief 有界PE資源の原範囲解決とイベント用DLLの非実行検査を実装する
- * @version 01.01.01
+ * @version 01.02.00
  * @date 2026/11/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -23,6 +23,7 @@
  * Ver.01.00.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.01.00 Shunji Ogawa  2026/11/23  イベントメッセージ用AMD64資源DLLの形式を検査
  * Ver.01.01.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
+ * Ver.01.02.00 Shunji Ogawa  2026/11/29  AMD64ドライバーのETW発行元を固定PE資源から照合
  * </pre>
  * @note 署名索引の資源slice処理はtreeを使わず、イベントDLLの形式検査は固定元byteを読む
  */
@@ -445,6 +446,85 @@ NativeError verifyOfficialEventMessageResourceDll( const std::span<const std::by
 		}
 
 		need( checked) ;
+		return 0U ;
+	} catch( const ResourceFailure &failure) {
+		return failure.error ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 固定AMD64ドライバーにETWの指定発行元とメッセージ資源があるか調べる
+ * @param[in] image 呼出し中に固定する元PE全バイト
+ * @param[in] provider 同じ元INFのETW宣言で確認した発行元GUID
+ * @return 単一の該当発行元とメッセージ資源の確認成功0、その他は元HRESULT
+ * @note 元CATと全ハッシュは呼出側の責務。ロード、実行、発行元登録は行わない
+ */
+//------------------------------------------------------------------------------
+NativeError verifyOfficialEtwProviderResources( std::span<const std::byte> image,
+											   const GUID				 &provider)
+{
+	try {
+		constexpr GUID NO_PROVIDER{} ;	// 未指定を表す元GUID値
+		need( image.size() <= PE_BYTES && !IsEqualGUID( provider, NO_PROVIDER)) ;
+		const auto pe	= integer( image, 0x3cU, 4U) ;	// 元PEヘッダーの位置
+		const auto coff = part( image, static_cast<std::uint64_t>( pe) + sizeof( DWORD),
+							   // 範囲を確認した元COFFヘッダー
+							   sizeof( IMAGE_FILE_HEADER)) ;
+		need( integer( coff, offsetof( IMAGE_FILE_HEADER, Machine), 2U) == IMAGE_FILE_MACHINE_AMD64) ;
+		std::vector<OfficialResourceSlice> resources ;	// 元PEの全有界資源範囲
+		const auto						   error =
+			// 共通PE構造検査の元診断
+			collectOfficialPeResourceRanges( image, resources) ;
+		// 元PE内の場所を一意に解決できない資源を使わない
+		if( error != 0U) {
+			return error ;
+		}
+
+		constexpr std::uint32_t CRIM		= 0x4d495243U ;	// コンパイル済みイベント資源の原マーカー
+		constexpr std::uint32_t WEVT		= 0x54564557U ;	// 発行元ブロックの原マーカー
+		constexpr std::size_t	PROVIDER_AT = 16U ;			// CRIMの先頭発行元のGUID位置
+		constexpr std::size_t	PROVIDER_TABLE_END = 36U ;	// 一つの発行元GUIDとオフセットの直後
+		constexpr std::uint32_t MESSAGE_TABLE_TYPE = 11U ;	// RT_MESSAGETABLEの数値型
+		static_assert( sizeof( GUID) == 16U) ;
+		const auto	  expected = std::as_bytes( std::span{&provider, 1U}) ;	// x64 Windowsの元GUID表現
+		std::uint64_t remaining = image.size() / sizeof( DWORD) ;			// 全メッセージ資源の読取り件数枠
+		bool		  templateChecked{} ;									// 一意のETW発行元を元範囲で確認したこと
+		bool		  messagesChecked{} ;									// メッセージ資源の形式を確認したこと
+		// 資源の型ごとに公式の元範囲を検証し、任意位置のGUIDを探索しない
+		for( const auto &item : resources) {
+			const auto &type = item.resource.type ;	// 元PEの資源型
+			// ETWのメタデータは一つの数値ID 1の資源だけに限定する
+			if( type.named && CompareStringOrdinal( type.text.c_str(), -1, L"WEVT_TEMPLATE", -1,
+												  TRUE) == CSTR_EQUAL) {
+				need( type.text == L"WEVT_TEMPLATE" && !templateChecked &&
+					 !item.resource.name.named && item.resource.name.id == 1U) ;
+				const auto leaf		= part( image, item.offset, item.length) ;	// CRIMの元資源範囲
+				const auto length	= integer( leaf, 4U, 4U) ;					// CRIMヘッダーが宣言した長さ
+				const auto manifest = part( leaf, 0U, length) ;					// 宣言範囲外のpaddingを除いた借用部
+				need( integer( manifest, 0U, 4U) == CRIM && integer( manifest, 8U, 2U) == 5U &&
+					 integer( manifest, 10U, 2U) == 1U && integer( manifest, 12U, 4U) == 1U &&
+					 leaf.size() - length <= 3U &&
+					 std::ranges::all_of(
+						 leaf.subspan( length),
+						 []( const std::byte value) { return value == std::byte{} ; }) &&
+					 std::ranges::equal( part( manifest, PROVIDER_AT, expected.size()), expected)) ;
+				const auto offset =
+					// 発行元の元オフセット
+					integer( manifest, PROVIDER_AT + expected.size(), 4U) ;
+				need( offset == PROVIDER_TABLE_END && integer( manifest, offset, 4U) == WEVT &&
+					 length - offset >= 16U &&
+					 integer( manifest, offset + 4U, 4U) == length - offset) ;
+				templateChecked = true ;
+			}
+			// 同じPEの数値種別にあるメッセージテーブルだけを読み取る
+			else if( !type.named && type.id == MESSAGE_TABLE_TYPE) {
+				verifyMessageTable( part( image, item.offset, item.length), remaining) ;
+				messagesChecked = true ;
+			}
+		}
+
+		need( templateChecked && messagesChecked) ;
 		return 0U ;
 	} catch( const ResourceFailure &failure) {
 		return failure.error ;

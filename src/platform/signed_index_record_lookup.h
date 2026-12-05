@@ -2,7 +2,7 @@
 /**
  * @file signed_index_record_lookup.h
  * @brief 保存済み署名索引と同worker公開ID照合の読取り境界を定義します
- * @version 01.10.00
+ * @version 01.15.00
  * @date 2026/10/11
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -34,6 +34,11 @@
  * Ver.01.08.00 Shunji Ogawa  2026/11/20  同スキャンの機種確認と対象Hardware IDの判定を追加
  * Ver.01.09.00 Shunji Ogawa  2026/11/20  完全なHardwareIds観測を同一端末の必須群判定へ接続
  * Ver.01.10.00 Shunji Ogawa  2026/11/23  WiX配布のWindows観測不足と対象外を照合理由に追加
+ * Ver.01.11.00 Shunji Ogawa  2026/11/29  Catalogの端末属性観測を区別する専用照合を宣言
+ * Ver.01.12.00 Shunji Ogawa  2026/11/29  同端末の公式Catalog取得に使う元ID位置を固定
+ * Ver.01.13.00 Shunji Ogawa  2026/11/29  二段規約索引からの完全Hardware ID制約を共有
+ * Ver.01.14.00 Shunji Ogawa  2026/12/02  連続する端末属性欠損を表す照合範囲を追加
+ * Ver.01.15.00 Shunji Ogawa  2026/12/02  専用検査のWindows不一致を記録
  * </pre>
  *
  * @note Worker内だけの読取りです。索引一致はWindows適合・導入許可ではありません
@@ -182,6 +187,8 @@ struct IndexLookupBudget {
 	bool				  compactNoRelations{} ;
 	/// 同期lookup期間だけ呼ぶ取消し/期限確認です。参照を保持しません
 	std::function<bool()> stopRequested ;
+	/// 端末も証拠も返らない連続した属性欠損を同record内で集約します
+	bool				  compactMissingProperties{} ;
 } ;
 
 /** @brief 同scanの既知Class positiveだけをDriverStoreが発行する不変証拠です
@@ -300,13 +307,15 @@ public:
 	 * @param[in] deviceIdentity 完全個別観測が成立したopaque一件をcopyします
 	 * @param[in] hardwareOnly 端末HardwareIdsの完全一致で照合した場合true
 	 * @param[in] hardwareIds 同じ端末で完全読取りしたHardwareIdsの弱参照です
+	 * @param[in] catalogCompatible 同じ既登録端末のCompatibleIdsを公式Catalog用途で完全照合した場合true
 	 */
 	NativeIndexDeviceProof( MintKey key, IndexLookupContext context, IndexPnpIdKind kind,
 						   std::string_view publishedId, std::string_view classGuid,
 						   std::uint32_t ownerThread, std::weak_ptr<const void> lease,
 						   std::vector<std::wstring> devices, NativeError error, bool completed,
 						   std::wstring deviceIdentity, bool hardwareOnly,
-						   std::weak_ptr<const std::vector<std::wstring>> hardwareIds) ;
+						   std::weak_ptr<const std::vector<std::wstring>> hardwareIds,
+						   bool catalogCompatible = false) ;
 	/**
 	 * @brief 元tuple/診断/全cohortと対象一件、同ownerの生存を完全照合します
 	 * @param[in] context 使用時の全contextです
@@ -319,13 +328,21 @@ public:
 	 * @param[in] completed 元callbackの完了区分です
 	 * @param[in] deviceIdentity 使用対象のopaque一件です。同cohortの他deviceも拒否します
 	 * @param[in] hardwareOnly 使用時に要求する端末HardwareIds限定の照合区分
+	 * @param[in] allowCatalogCompatible 同じ公開用途と端末条件で互換属性の証拠を許可する場合true
 	 * @return 全一致と元leaseの生存が成立した場合だけtrueです
 	 */
 	[[nodiscard]] bool matches( IndexLookupContext context, IndexPnpIdKind kind,
 							   std::string_view publishedId, std::string_view classGuid,
 							   std::uint32_t ownerThread, std::span<const std::wstring> devices,
 							   NativeError error, bool completed, std::wstring_view deviceIdentity,
-							   bool hardwareOnly = false) const noexcept ;
+							   bool hardwareOnly		   = false,
+							   bool allowCatalogCompatible = false) const noexcept ;
+	/**
+	 * @brief 一致に使った端末属性がCatalog用途のCompatibleIdsかを返します
+	 * @return 発行元が既登録・既知Classと同じCompatibleIdsを完全照合した場合trueです
+	 * @note 取得や導入の前には、同じ公開位置と端末についてmatchesと現在の属性を検証します
+	 */
+	[[nodiscard]] bool catalogCompatible() const noexcept ;
 	/**
 	 * @brief 同じ端末で完全読取りしたHardwareIdsから公式の必須群を判定します
 	 * @param[in] record 元の照合関係と一致する署名済みレコードです
@@ -362,6 +379,8 @@ private:
 	std::wstring								   deviceIdentity_ ;
 	/// 端末HardwareIds限定の完全一致を発行したか
 	bool										   hardwareOnly_{} ;
+	/// 公式Catalog用途で、既登録端末のCompatibleIdsに直接一致した発行区分です
+	bool										   catalogCompatible_{} ;
 	/// 同一端末の全HardwareIdsを同じ所有stateから参照します
 	std::weak_ptr<const std::vector<std::wstring>> hardwareIds_ ;
 } ;
@@ -427,6 +446,18 @@ public:
 	[[nodiscard]] virtual IndexPublicIdResolution resolveHardwareId(
 		std::string_view publishedId, std::string_view classGuid, IndexLookupContext context,
 		std::span<const std::wstring> present) const ;
+	/**
+	 * @brief 公式Catalogの公表IDをHardwareIds、次に既登録端末のCompatibleIdsへ照合します
+	 * @param[in] publishedId 同じ公開対象表とModels行に載る公表Hardware IDです
+	 * @param[in] classGuid 元Catalog配布のClassGUIDです
+	 * @param[in] context 元scanとinventoryの照合contextです
+	 * @param[in] present 同期中に借用する同scanの全present opaqueです
+	 * @return 元照合状態と候補です。既定実装はHardwareIds限定の照合を使います
+	 * @pre 呼出側が同じレコードの公開用途とWindows条件を確認済みです
+	 */
+	[[nodiscard]] virtual IndexPublicIdResolution resolveCatalogId(
+		std::string_view publishedId, std::string_view classGuid, IndexLookupContext context,
+		std::span<const std::wstring> present) const ;
 } ;
 
 /** @brief 元公開IDとopaque集合とのread-only関係を区別します */
@@ -478,9 +509,9 @@ enum class IndexRecordMatchReason {
 	/// 端末は別の製造元又は型番です
 	PLATFORM_MACHINE_MISMATCH,
 	/// 同じスキャンのWindows観測又は元のOS条件が確認できません
-	WIX_HOST_UNAVAILABLE,
+	INSPECTION_HOST_UNAVAILABLE,
 	/// 観測したWindows製品又はアーキテクチャが元配布の対象外です
-	WIX_HOST_MISMATCH
+	INSPECTION_HOST_MISMATCH
 } ;
 
 /** @brief 公開文字列を持たないrecordとopaque deviceの結果tupleです */
@@ -513,6 +544,8 @@ struct IndexRecordRelation {
 	std::shared_ptr<const NativeIndexDeviceProof>	deviceProof ;
 	/// 個別投影の元callback完了区分です。全体不足を成功へ変更しません
 	bool											resolutionCompleted{} ;
+	/// publicIdIndex直後に同じ端末属性欠損を確認した連続ID数です。通常の関係では0です
+	std::size_t										additionalMissingPropertyIds{} ;
 } ;
 
 struct IndexRecordLookupResult ;
@@ -533,11 +566,13 @@ struct IndexRecordLookupResult ;
  * @brief 元ModelsのID位置が索引レコードの配布条件に含まれるか確かめる
  * @param[in] record 元Modelsを保持する型付き索引レコード
  * @param[in] publicIdIndex 元ModelsでのID位置
- * @return 位置が存在し、対象条件を満たす場合trueです。WiXでは完全Hardware IDに限ります
+ * @param[in] requireExactHardware 真の場合は完全なHardware IDだけを認めます
+ * @return 位置と元対象条件が成立した場合trueです。WiXでも完全Hardware IDに限ります
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] bool			  isIndexLookupIdEligible( const IndexDistributionRecord &record,
-													  std::size_t					 publicIdIndex) noexcept ;
+													  std::size_t					 publicIdIndex,
+													  bool requireExactHardware = false) noexcept ;
 
 /** @brief 保存snapshotと有限関係を所有するworker専用の不変読取り結果です
  * @note 各借用参照は本objectの寿命まで有効で、move・破棄後は使えません。通常UIへ渡しません
@@ -569,6 +604,12 @@ private:
 	[[nodiscard]] bool hasLiveNativeOwner( IndexLookupContext context) const noexcept ;
 	friend class SignedIndexAcquisitionAdapter ;
 	friend class RecordScopedDownloadGrant ;
+	/**
+	 * @brief 同じ署名行と端末で取得に使う互換属性の証拠かを調べます
+	 * @param[in] relationIndex 同lookupの元関係位置です
+	 * @return 完全Hardware IDの一致がなく最初の互換属性証拠に結んだ位置だけtrueです
+	 */
+	[[nodiscard]] bool preferredCatalogCompatibleRelation( std::size_t relationIndex) const noexcept ;
 	/**
 	 * @brief 保存済みconst snapshotの所有を共有し、関係を所有します
 	 * @param[in] snapshot 完全な原保存snapshot
@@ -623,6 +664,8 @@ private:
 	IndexLookupProgress								  progress_ ;
 	/// 省略済み確定不一致を含む元native inventoryのread-open証拠です
 	std::shared_ptr<const NativeIndexLookupLease>	  nativeLease_ ;
+	/// 完全Hardware IDの優先後に選んだ、互換属性の取得用元位置を昇順に保持します
+	std::vector<std::size_t>						  preferredCatalogCompatible_ ;
 } ;
 
 /** @brief 全体の入力拒否と読取り成立を区別します */

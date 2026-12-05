@@ -2,7 +2,7 @@
 /**
  * @file signed_index_manifest_tests.cpp
  * @brief 非永続CNG RSA鍵の実署名でmanifest認証の拒否境界を検査します
- * @version 01.67.00
+ * @version 01.82.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -105,6 +105,24 @@
  * Ver.01.65.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
  * Ver.01.66.00 Shunji Ogawa  2026/11/27  Display付随INFの不在・別配置と同版を元配布物に固定
  * Ver.01.67.00 Shunji Ogawa  2026/11/27  二段規約の署名付き原項目と従来二形式の互換を回帰
+ * Ver.01.68.00 Shunji Ogawa  2026/11/28  同じCatalog追加欄の版別期限を通常スキャンへ接続
+ * Ver.01.68.01 Shunji Ogawa  2026/11/29  原発行時点の公式Catalog証拠を署名方式と位置別に確認
+ * Ver.01.69.00 Shunji Ogawa  2026/11/29  独立した機種別索引署名と親v2の原バイト結合を検証
+ * Ver.01.70.00 Shunji Ogawa  2026/11/29  機種別索引本文と原期限による前回候補の統合を検証
+ * Ver.01.71.00 Shunji Ogawa  2026/11/29  実署名付きASUS候補を通常検索と端末照合で検証
+ * Ver.01.72.00 Shunji Ogawa  2026/11/29  親v2結合と二段リンク規約専用索引の正負を検証
+ * Ver.01.73.00 Shunji Ogawa  2026/11/29  二段規約の署名前の個別期限と原GZipの照合を検証
+ * Ver.01.74.00 Shunji Ogawa  2026/11/29  予約再開用の最短元期限と拒否時の出力維持を検証
+ * Ver.01.75.00 Shunji Ogawa  2026/11/29  専用署名索引を通常の端末照合と規約計画の回帰へ接続
+ * Ver.01.76.00 Shunji Ogawa  2026/11/29  公式Catalog追加欄を含む親と専用規約索引の共存を検証
+ * Ver.01.77.00 Shunji Ogawa  2026/11/29  Catalog追加配布索引の親・署名用途・期限をRAM鍵で検証
+ * Ver.01.78.00 Shunji Ogawa  2026/11/29  Catalog追加配布本文の受理・親DC重複・改変を検証
+ * Ver.01.79.00 Shunji Ogawa  2026/11/29  Catalog別配布の部分失効と固定取得を通常検索で検証
+ * Ver.01.80.00 Shunji Ogawa  2026/11/29  Catalog別配布の親子の実圧縮合計上限を検証
+ * Ver.01.80.01 Shunji Ogawa  2026/11/30  同じCatalog配布の再観測を通常照合の試験署名へ追加
+ * Ver.01.80.02 Shunji Ogawa  2026/11/30  機種別の暦日パッケージ版と元行の更新条件を検証
+ * Ver.01.81.00 Shunji Ogawa  2026/12/02  独立SoftwareComponentの内容を通常取得準備の試験署名へ結合
+ * Ver.01.82.00 Shunji Ogawa  2026/12/04  個別に有効なCatalog掲載の合成前競合判定を検証
  * </pre>
  *
  * @note 秘密鍵はCNG handleのRAM内だけにあり、public blob以外をexportしません
@@ -115,6 +133,7 @@
  */
 //------------------------------------------------------------------------------
 #include "signed_index_manifest_tests.h"
+#include "core/index_capacity_limits.h"
 #include "core/operation_controller.h"
 #include "platform/local_scan_diagnostics.h"
 #include "signed_index_candidate_binding_tests.h"
@@ -168,6 +187,10 @@
 #include "platform/official_html_terms.h"
 #include "local_index_acceptance.h"
 #include "test_framework.h"
+
+#ifdef DRIVERCRATE_ASUS_MODEL_ZIP_INDEX_TESTS
+#include "platform/signed_index_asus_model_zip.h"
+#endif
 
 namespace drivercrate::signed_index_store_detail {
 //------------------------------------------------------------------------------
@@ -352,6 +375,97 @@ void runCatalogSupplementConsumerScan( TestContext &context, std::shared_ptr<Sig
 									  std::string_view			 catalogZip,
 									  const IndexManifestSha256 &baseDigest,
 									  const IndexManifestSha256 &supplementDigest) ;
+//------------------------------------------------------------------------------
+/**
+ * @brief 親と専用索引を通常検索に渡し、失敗時の本文継続と規約対象の照合を確認します
+ * @param[in,out] context 共通の試験集計です
+ * @param[in] store 親v2を元署名とGZipで保存した隔離ストアです
+ * @param[in] trust 同じ親子を検証するRAM公開鍵です
+ * @param[in] index 専用索引の原行・ハッシュ・期限の照合用です
+ * @param[in] wire 専用ポインターの元署名バイトです
+ * @param[in] gzip 専用索引の元圧縮バイトです
+ * @param[in] now 短期限行がちょうど失効した信頼UTCです
+ * @param[in] bodies 配布ページ、規約一覧、規約全文の元HTMLです
+ * @param[in] zip 偽署名表の初期化に使う人工ZIPです
+ * @param[in] catalog 親に含めた公式Catalog一行の原認証です。本文だけの対照ではnullptrです
+ */
+//------------------------------------------------------------------------------
+void runLinkedTermsConsumerScan( TestContext &context, std::shared_ptr<SignedIndexStore> store,
+								std::span<const signed_index_detail::TrustKey> trust,
+								const IndexConsumerSupplementResult &index, std::string_view wire,
+								std::string_view gzip, std::chrono::sys_seconds now,
+								const std::array<std::string, 3U> &bodies, std::string_view zip,
+								const IndexConsumerSupplementResult *catalog = nullptr) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じCatalog追加欄を署名版ごとの通常スキャン・取得期限で確認します
+ * @param[in,out] context 共通の試験集計です
+ * @param[in] store 指定版を再認証する隔離ストアです
+ * @param[in] independent 版2の行別期限を期待する場合trueです
+ * @param[in] shortExpiry 短いCatalog行の元期限です
+ * @param[in] longExpiry 本文と長いCatalog行の元期限です
+ * @param[in] longZip 取得に成功する長い行の元人工ZIPです
+ * @param[in] rows 本文、短いCatalog行、長いCatalog行の順の元バイトです
+ */
+//------------------------------------------------------------------------------
+void runCatalogIndependentExpiryScan( TestContext &context, std::shared_ptr<SignedIndexStore> store,
+									 bool independent, std::chrono::sys_seconds shortExpiry,
+									 std::chrono::sys_seconds longExpiry, std::string_view longZip,
+									 const std::array<std::string_view, 3U> &rows) ;
+//------------------------------------------------------------------------------
+/**
+ * @brief 新しいCatalog別配布を同じ親の通常検索に通し、個別期限と失敗時の継続を確認します
+ * @param[in,out] context 共通試験の集計先です
+ * @param[in] store 親v2の元バイトを保持した隔離ストアです
+ * @param[in] trust 親と子を検査するRAM公開鍵です
+ * @param[in] index 認証済みの別配布原行です
+ * @param[in] manifest 認証済みの子マニフェストと固定配布情報です
+ * @param[in] wire 同じ子の署名済み外側です
+ * @param[in] gzip 同じ子の圧縮元バイトです
+ * @param[in] cutoff 短い元行がちょうど期限を迎える時刻です
+ * @param[in] zip 低位取得表を初期化する人工ZIPです
+ * @param[in] asus 同じ親の認証済み機種別索引です。不在時はnullptrです
+ */
+//------------------------------------------------------------------------------
+void runCatalogOverflowConsumerScan( TestContext &context, std::shared_ptr<SignedIndexStore> store,
+									std::span<const signed_index_detail::TrustKey> trust,
+									const IndexConsumerSupplementResult			  &index,
+									const CatalogOverflowIndexManifestData		  &manifest,
+									std::string_view wire, std::string_view gzip,
+									std::chrono::sys_seconds cutoff, std::string_view zip,
+									const AuthenticatedAsusModelZipIndex *asus) ;
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ人工Catalog配布の再観測を通常の検索と取得前判定へ渡します
+ * @param[in,out] context 共通試験の集計先です
+ * @param[in] store 認証済みの原本文と追加欄を保持する隔離ストアです
+ * @param[in] now 検索と取得前判定に使う固定UTCです
+ * @param[in] body 通信表を初期化する人工配布バイトです
+ * @param[in] older 古い確認時刻を持つレコードの署名対象原文です
+ * @param[in] newer 新しい確認時刻を持つレコードの署名対象原文です
+ * @param[in] sameDistribution 同じ取得条件を持つ正例の場合にtrueです
+ */
+//------------------------------------------------------------------------------
+void runCatalogRenewedConsumerScan( TestContext &context, std::shared_ptr<SignedIndexStore> store,
+								   std::chrono::sys_seconds now, std::string_view body,
+								   std::string_view older, std::string_view newer,
+								   bool sameDistribution) ;
+#ifdef DRIVERCRATE_ASUS_MODEL_ZIP_INDEX_TESTS
+//------------------------------------------------------------------------------
+/**
+ * @brief ASUS機種別の原署名と完全Hardware IDを通常検索に通します
+ * @param[in,out] context 共通の試験集計です
+ * @param[in] store 同じ親を再認証する隔離ストアです
+ * @param[in] index 親へ結んだ認証済みの二行です
+ * @param[in] cutoff 最初の行が期限に達した時点です
+ * @param[in] zip 既存低位署名表に使う本文の人工ZIPです
+ */
+//------------------------------------------------------------------------------
+void runAsusModelZipConsumerScan( TestContext &context, std::shared_ptr<SignedIndexStore> store,
+								 const AuthenticatedAsusModelZipIndex &index,
+								 std::chrono::sys_seconds cutoff, std::string_view zip) ;
+#endif
 //------------------------------------------------------------------------------
 /**
  * @brief 同じ署名索引から通常スキャンと承認済みWiX検査取得の境界を検証します
@@ -764,6 +878,19 @@ void rejectManifest( TestContext &context, const RamKey &key,
 				   expected) ;
 }
 
+//------------------------------------------------------------------------------
+/**
+ * @brief 機種別の独立署名を元のv2署名とGZipへ結ぶ正負の境界を検査します
+ * @param[in,out] context 共通unit assertion集計先です
+ * @param[in] key 親と機種別を署名するRAM鍵です
+ * @param[in] otherKey 正しく署名できる別のRAM鍵です
+ * @param[in] trust 両公開鍵を持つ内部test専用集合です
+ */
+//------------------------------------------------------------------------------
+void runAsusModelZipIndexManifestTests( TestContext &context, const RamKey &key,
+									   const RamKey									 &otherKey,
+									   std::span<const signed_index_detail::TrustKey> trust) ;
+
 } // namespace
 
 //------------------------------------------------------------------------------
@@ -1168,6 +1295,7 @@ void runSignedIndexManifestTests( TestContext &context)
 	DRIVERCRATE_EXPECT( context, signed_index_detail::authenticateWithTrustKeys( maxEnvelope, NOW,
 																			   std::nullopt, trust)
 										.status == SignedIndexManifestStatus::AUTHENTICATED) ;
+	runAsusModelZipIndexManifestTests( context, mainKey, otherKey, trust) ;
 	std::cout << "Signed index manifest assertions: " << context.assertionCount() - firstAssertion
 			  << ", failures: " << context.failureCount() - firstFailure << '\n' ;
 }
@@ -1940,6 +2068,647 @@ constexpr std::string_view RECORD_EVIDENCE_HASH =
 	}
 
 	return result ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ親の発行世代8に結ぶ専用マニフェストの原JSONを作ります
+ * @param[in] parentHash 認証済みの親v2マニフェストの原SHA-256です
+ * @param[in] gzipHash 親の認証済みGZipの原SHA-256です
+ * @param[in] sideHash 専用GZipの原SHA-256です
+ * @param[in] sizeBytes 専用GZipの実サイズです
+ * @param[in] recordCount 署名内で宣言する専用索引の元行数です
+ * @param[in] generation 同じ親と結ぶ公開世代です
+ * @return 実CNG署名に渡す専用マニフェストの元バイトです
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::string asusModelZipManifest( const std::string_view parentHash,
+											   const std::string_view gzipHash,
+											   const std::string_view sideHash,
+											   const std::size_t	  sizeBytes,
+											   const std::size_t	  recordCount,
+											   const std::uint64_t	  generation = 8U)
+{
+	return std::format(
+		R"({{"schema":"driver-index-asus-model-driver-zip-manifest-v1",)"
+		R"("repository":"EnterOgawa/drivercrate","channel":"driver-index","keyId":"fixture-main",)"
+		R"("generation":{},"publishedAtUtc":"2026-10-11T05:00:00Z",)"
+		R"("expiresAtUtc":"2026-10-11T08:00:00Z","baseManifestSha256":"{}","baseAssetSha256":"{}",)"
+		R"("recordCount":{},"asset":{{"tag":"index-asus-model-driver-zip-v1-{}-{}",)"
+		R"("name":"asus-model-driver-zip-index.json.gz","compression":"gzip","sizeBytes":{},"sha256":"{}"}}}})",
+		generation, parentHash, gzipHash, recordCount, generation, sideHash, sizeBytes, sideHash) ;
+}
+
+#ifdef DRIVERCRATE_ASUS_MODEL_ZIP_INDEX_TESTS
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 公式機種別ZIPの行形式を持つ架空の収集結果を組み立てます
+ * @param[in] key 元系列の検査用SHA-256を計算するRAM鍵helperです
+ * @param[in] familyId 架空の収集系列のSHA-256です
+ * @param[in] observed 初回の公式機種ページ観測の固定UTCです
+ * @param[in] version 架空INFの四分割版です
+ * @param[in] packageVersion 空ならINFと同じ値にする公式配布版です
+ * @return 初回観測から八日間の原期限と改行を持つ候補の元UTF-8です
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::string asusModelZipRecord( const RamKey &key, const std::string_view familyId,
+											 const std::chrono::sys_seconds observed,
+											 const std::string_view			version,
+											 const std::string_view			packageVersion = {})
+{
+	using namespace std::chrono_literals ;
+	// 元収集は時刻や版から独立した系列・OS・相対位置を候補IDへ結びます
+	const auto id = recordDigest(
+		key,
+		std::format( R"(["driver-index-asus-model-driver-zip-record-v1","{}","45","","lab.inf"])",
+					familyId)) ;
+	const auto listing	= packageVersion.empty() ? version : packageVersion ;	// 配布一覧の元版です
+	const auto basename = std::format( "DRV_Test_UCM_V{}.zip", listing) ;		// 同じ系列の元ZIP名です
+	const auto archiveHash = recordDigest( key, basename) ;						// 配布版ごとに異なる架空の公表値です
+	constexpr std::string_view PRODUCT_URL =
+		"https://www.asus.com/supportonly/fixture%20board%20x-1/helpdesk_download/" ;	// 架空機種の公式起点です
+	constexpr std::string_view LIST_URL =
+		"https://www.asus.com/support/webapi/ProductV2/GetPDDrivers?website=global"
+		"&model=Fixture+Board+X-1&osid=45&siteID=www&sitelang=en" ;	// 同じ機種のWindows 10一覧です
+	// 同期中に借用するURLと固定UTCから、四つの元項目を持つ応答観測を作ります
+	const auto page = []( const std::string_view url, const std::chrono::sys_seconds time) {
+		return std::format(
+			R"({{"url":"{}","sha256":"{}","bytes":100,"observedAtUtc":"{:%FT%TZ}"}})", url,
+			RECORD_EVIDENCE_HASH, time) ;
+	} ;
+	return std::format(
+		R"json({{
+  "schema": "driver-index-asus-model-driver-zip-record-v1",
+  "recordId":"{}","familyId":"{}","titlePrefix":"Fixture UCM Driver V","basenamePrefix":"DRV_Test_UCM_V",
+  "release":{{"model":"Fixture Board X-1","osId":"45","category":"USB","id":"1@66@6@2@45@22@{}",
+    "title":"Fixture UCM Driver V{} for Windows 10/11 64-bit.","version":"{}","releaseDate":"2026/10/01",
+    "globalPath":"/pub/ASUS/fixture/USB/{}","publishedSha256":"{}","sha256":"{}","displaySize":"5 MB"}},
+  "productPage":{},"firstListPage":{},"listPage":{},
+  "checkedAtUtc":"{:%FT%TZ}","validUntilUtc":"{:%FT%TZ}","archiveBytes":25,
+  "inf":{{"infIdentity":"Lab.inf","nestedArchiveIdentity":"","catalogIdentity":"Lab.cat",
+    "infSha256":"{}","catalogSha256":"{}","classGuid":"{{A42DB515-33F0-46F1-944D-723E5621F8E4}}",
+    "driverVersion":"{}","driverDate":"10/01/2026","provider":"Fixture","verifiedPublisher":"Fixture"}},
+  "modelsPlatform":{{"majorVersion":10,"minorVersion":0,"buildNumber":19045,
+    "processorArchitecture":9,"productType":1,"suiteMask":0}},
+  "models":[{{"modelSection":"Fixture.NTamd64.10.0...19045",
+    "pnpIds":[{{"kind":"HARDWARE","value":"PCI\\VEN_FFFF&DEV_0010"}}]}}]
+}})json",
+		id, familyId, basename, listing, listing, basename, archiveHash, archiveHash,
+		page( PRODUCT_URL, observed), page( LIST_URL, observed + 1s), page( LIST_URL, observed + 2s),
+		observed + 3s, observed + std::chrono::days{8}, RECORD_CLAIM_HASH, RECORD_EVIDENCE_HASH,
+		version) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 実署名付き機種別本文と原期限・元観測・配布版による候補の統合を検査します
+ * @param[in,out] context 共通unit assertion集計先です
+ * @param[in] key 親と同じ機種別署名を発行するRAM鍵です
+ * @param[in] trust 親の鍵を持つ試験専用集合です
+ * @param[in] base 実v2署名と元GZipを認証済みの親です
+ * @param[in] parentHash 親の署名本文の実SHA-256です
+ * @param[in] gzipHash 親の圧縮元バイトの実SHA-256です
+ * @throws std::runtime_error 初期候補、署名または既存本文の正例が成立しません
+ */
+//------------------------------------------------------------------------------
+void runAsusModelZipIndexBodyTests( TestContext &context, const RamKey &key,
+								   const std::span<const signed_index_detail::TrustKey> trust,
+								   const AuthenticatedIndexAssetBytes				   &base,
+								   const std::string_view								parentHash,
+								   const std::string_view								gzipHash)
+{
+	using namespace std::chrono_literals ;
+	static_assert( !std::is_default_constructible_v<AuthenticatedAsusModelZipIndex>) ;
+	const ComApartment apartment( COINIT_MULTITHREADED) ;	// WinRTの行検査を行う試験用MTAです
+	DRIVERCRATE_EXPECT( context, SUCCEEDED( apartment.result())) ;
+	const auto cutoff		 = NOW + 15min ;										// 一つの前回行の元期限と等しい公開窓の境界です
+	const auto shortObserved = cutoff - std::chrono::days{8} ;						// 境界の一秒前だけ公開窓を越えます
+	const auto longObserved	 = NOW - std::chrono::days{1} ;							// 境界後も同じ元期限を保つ別系列です
+	const auto shortFamily	 = recordDigest( key, "short ASUS fixture family") ;	// 最初の架空系列です
+	const auto longFamily = recordDigest( key, "long ASUS fixture family") ;		// 二つ目の架空系列です
+	const auto early =
+		// 短い原期限です
+		asusModelZipRecord( key, shortFamily, shortObserved, "1.2.3.10") ;
+	const auto late =
+		// 長い原期限です
+		asusModelZipRecord( key, longFamily, longObserved, "1.2.3.10") ;
+	const auto initial =
+		// 初回の候補です
+		mergeAsusModelZipIndex( nullptr, std::array{early, late}, NOW, NOW) ;
+	// 試験行が現codecで有効である場合にだけ原GZipへ含めます
+	if( !initial || initial->heldRecords != 0U || initial->records.size() != 2U) {
+		throw std::runtime_error( "ASUS companion fixture rows rejected") ;
+	}
+
+	const auto encoded = encodeAsusModelZipIndex( 8U, *initial) ;	// 各元行をJSON文字列で保持します
+	// 本文の生成失敗をGZipや署名の拒否合格へ読み替えません
+	if( !encoded) {
+		throw std::runtime_error( "ASUS companion fixture body encoding failed") ;
+	}
+
+	const auto gzip = assetGzip( *encoded) ;	// 専用マニフェストに結ぶ実GZipです
+	// 実署名と親への全結合が成立してから検査対象の本文を渡します
+	const auto sign = [&]( const std::span<const std::byte> compressed, const std::size_t count) {
+		const auto raw =
+			asusModelZipManifest( parentHash, gzipHash, recordDigest( key, assetText( compressed)),
+								 // 同じ元バイトの実hashです
+								 compressed.size(), count) ;
+		const auto receipt = signed_index_detail::authenticateAsusModelZipIndexWithTrustKeys(
+			// 実CNG署名を検査します
+			envelope( raw, key.sign( raw)), base, NOW, trust) ;
+		// 意図した本文の拒否は実署名の認証成功を前提とします
+		if( !receipt.manifest) {
+			throw std::runtime_error( "ASUS companion fixture body manifest rejected") ;
+		}
+
+		return *receipt.manifest ;
+	} ;
+	const auto manifest = sign( gzip, 2U) ;										// 行数、親の発行世代とGZipを認証済みです
+	const auto prior = authenticateAsusModelZipIndex( manifest, gzip, NOW) ;	// 認証済みの前回本文です
+	// マージ試験に手作りの前回認証値を使いません
+	if( !prior) {
+		throw std::runtime_error( "ASUS companion fixture signed body rejected") ;
+	}
+
+	DRIVERCRATE_EXPECT(
+		context, prior->manifest().generation == 8U &&
+					 std::ranges::is_permutation( prior->records(), std::array{early, late}, {},
+												 &AsusModelZipIndexRecord::originalBytes)) ;
+	// 元配列を反転しても統合が先に候補ID順を固定し、同じ原バイトの本文を生成します
+	const auto reverse = mergeAsusModelZipIndex( nullptr, std::array{late, early}, NOW, NOW) ;
+	DRIVERCRATE_EXPECT( context, reverse && encodeAsusModelZipIndex( 8U, *reverse) == encoded) ;
+	auto outOfOrder = *initial ;	// 既に統合した行を意図的に不正な順へ変更した対照です
+	std::ranges::reverse( outOfOrder.records) ;
+	DRIVERCRATE_EXPECT( context, !encodeAsusModelZipIndex( 8U, outOfOrder)) ;
+
+	auto changedGzip = gzip ;	// 同じ長さ、同じ展開本文の圧縮原バイトだけを変更します
+	// GZipヘッダのMTIMEの下位バイトです
+	changedGzip[4U] ^= std::byte{1U} ;
+	std::vector<std::byte> expanded ;	// 原バイトの不一致とGZip展開失敗を区別します
+	DRIVERCRATE_EXPECT( context,
+					   decompressOfficialGzip( changedGzip, encoded->size(), expanded) == 0 &&
+						   assetText( expanded) == *encoded &&
+						   !authenticateAsusModelZipIndex( manifest, changedGzip, NOW)) ;
+	// 有効な専用署名を発行しても本文の世代だけが異なる対照です
+	const auto wrongGeneration =
+		assetGzip( replaced( *encoded, "\"generation\":8", "\"generation\":7")) ;
+	DRIVERCRATE_EXPECT(
+		context, !authenticateAsusModelZipIndex( sign( wrongGeneration, 2U), wrongGeneration, NOW)) ;
+	DRIVERCRATE_EXPECT( context, !authenticateAsusModelZipIndex( sign( gzip, 1U), gzip, NOW)) ;
+	DRIVERCRATE_EXPECT( context, !authenticateAsusModelZipIndex( sign( gzip, 3U), gzip, NOW)) ;
+
+	const auto before =
+		// 短い原期限の直前です
+		mergeAsusModelZipIndex( &*prior, {}, NOW, cutoff - 1s) ;
+	DRIVERCRATE_EXPECT( context, before && before->heldRecords == 0U &&
+									encodeAsusModelZipIndex( 8U, *before) == encoded) ;
+	const auto boundary =
+		// 一行だけが実失効します
+		authenticateAsusModelZipIndex( manifest, gzip, cutoff) ;
+	const auto retained =
+		// 同じ長い元行を保持します
+		mergeAsusModelZipIndex( &*prior, {}, NOW, cutoff) ;
+	DRIVERCRATE_EXPECT( context, boundary && boundary->records().size() == 2U && retained &&
+									retained->heldRecords == 0U && retained->records.size() == 1U &&
+									retained->records.front().originalBytes == late &&
+									retained->records.front().validUntilUtc ==
+										longObserved + std::chrono::days{8}) ;
+
+	const auto newer =
+		// 有効な更改です
+		asusModelZipRecord( key, longFamily, longObserved + 1h, "1.2.3.11") ;
+	// 同じ候補だけをより新しい元観測に置換した結果です
+	const auto updated = mergeAsusModelZipIndex( &*prior, std::array{newer}, NOW, cutoff - 1s) ;
+	DRIVERCRATE_EXPECT(
+		context, updated && updated->heldRecords == 0U &&
+					 std::ranges::is_permutation( updated->records, std::array{early, newer}, {},
+												 &AsusModelZipIndexRecord::originalBytes)) ;
+
+	const auto calendar = asusModelZipRecord( key, longFamily, longObserved + 1h, "1.2.3.11",
+											 "2026.10.02") ;	// 配布版だけが暦日形式です
+	const auto newerCalendar =
+		// 従来版の次の日の元公開です
+		replaced( calendar, "2026/10/01", "2026/10/02") ;
+	const auto sameDay = decodeAsusModelZipIndexRecord( calendar) ;	// 既存の四要素版と同じ公開日です
+	const auto nextDay =
+		// 同じINF版と次の日の公式公開です
+		decodeAsusModelZipIndexRecord( newerCalendar) ;
+	const auto oldNumeric = decodeAsusModelZipIndexRecord( late) ;	// 従来形式で同じ系列の保持行です
+	DRIVERCRATE_EXPECT( context, sameDay && nextDay && oldNumeric &&
+									nextDay->releaseVersion.calendar &&
+									nextDay->deviceMatch.driverVersion == L"1.2.3.11" &&
+									!isNewerAsusModelZipRecord( *sameDay, *oldNumeric) &&
+									isNewerAsusModelZipRecord( *nextDay, *oldNumeric)) ;
+	const auto changedFormat = mergeAsusModelZipIndex(
+		&*prior, std::array{newerCalendar}, NOW, cutoff - 1s) ;	// 元日付に基づく異形式への更新です
+	DRIVERCRATE_EXPECT( context, changedFormat && changedFormat->heldRecords == 0U &&
+									std::ranges::is_permutation(
+										changedFormat->records, std::array{early, newerCalendar},
+										{}, &AsusModelZipIndexRecord::originalBytes)) ;
+	// 完全に同じ元行を再度読んでも元本文を維持した結果です
+	const auto unchanged = mergeAsusModelZipIndex( &*prior, std::array{late}, NOW, cutoff - 1s) ;
+	DRIVERCRATE_EXPECT( context, unchanged && unchanged->heldRecords == 0U &&
+									encodeAsusModelZipIndex( 8U, *unchanged) == encoded) ;
+
+	const std::array conflicts{
+		// 同じ観測で空白だけが違う行と、新しい版でも古い観測または新しい観測でも低い版です
+		replaced( late, "\n", "\n "),
+		asusModelZipRecord( key, longFamily, longObserved - 1h, "1.2.3.11"),
+		asusModelZipRecord( key, longFamily, longObserved + 1h, "1.2.3.9")} ;
+	// 単独で各今回行が有効なことを先に確認し、前回行との順序で拒否することを検査します
+	for( const auto &raw : conflicts) {
+		const std::span single{&raw, 1U} ;	// 一つの今回行を同期中だけ借用します
+		const auto		valid =
+			// 前回行がない対照です
+			mergeAsusModelZipIndex( nullptr, single, NOW, cutoff - 1s) ;
+		const auto held =
+			// 同じIDの前回行があります
+			mergeAsusModelZipIndex( &*prior, single, NOW, cutoff - 1s) ;
+		DRIVERCRATE_EXPECT(
+			context, valid && valid->heldRecords == 0U && valid->records.size() == 1U && held &&
+						 held->heldRecords == 1U && encodeAsusModelZipIndex( 8U, *held) == encoded) ;
+	}
+
+	// 他系列の衝突と独立して採用する新しい元候補です
+	const auto shortNewer = asusModelZipRecord( key, shortFamily, longObserved + 1h, "1.2.3.11") ;
+	const auto duplicate =
+		mergeAsusModelZipIndex( &*prior, std::array{newer, shortNewer, newer}, NOW,
+							   cutoff - 1s) ;	// 衝突した二行と独立した一行です
+	DRIVERCRATE_EXPECT(
+		context, duplicate && duplicate->heldRecords == 2U &&
+					 std::ranges::is_permutation( duplicate->records, std::array{shortNewer, late},
+												 {}, &AsusModelZipIndexRecord::originalBytes)) ;
+}
+
+#endif
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Catalog追加配布索引専用の署名と元親2ハッシュ、原期限を検査します
+ * @param[in,out] context 共通unit assertion集計先です
+ * @param[in] key 元親を署名したRAM鍵です
+ * @param[in] otherKey 信頼集合に含む別のRAM鍵です
+ * @param[in] trust 両公開鍵を持つ内部test専用集合です
+ * @param[in] base v2署名世代8とGZip世代7を持つ認証済み親です
+ * @param[in] legacy 親v2と同じ元GZipを検査したv1の認証値です
+ * @param[in] changedParent 親v2と同じGZipを参照する、署名対象の原バイトだけが異なる親です
+ * @param[in] repackedParent 展開結果を保ち圧縮元バイトだけを変更した認証済み親です
+ */
+//------------------------------------------------------------------------------
+void runCatalogOverflowIndexManifestTests(
+	TestContext &context, const RamKey &key, const RamKey &otherKey,
+	const std::span<const signed_index_detail::TrustKey> trust,
+	const AuthenticatedIndexAssetBytes &base, const AuthenticatedIndexAssetBytes &legacy,
+	const AuthenticatedIndexAssetBytes &changedParent,
+	const AuthenticatedIndexAssetBytes &repackedParent)
+{
+	using Status = SignedIndexManifestStatus ;
+	static_assert( !std::is_default_constructible_v<AuthenticatedCatalogOverflowIndexManifest>) ;
+	static_assert( !std::is_constructible_v<AuthenticatedCatalogOverflowIndexManifest,
+										   CatalogOverflowIndexManifestData>) ;
+	static_assert( CATALOG_OVERFLOW_INDEX_POINTER == "index/current-catalog-overflow-v1.json") ;
+	const auto &baseData  = base.manifest().data() ;						// 元親の署名と圧縮を照合した値です
+	const auto parentHash = recordDigest( key, baseData.manifestBytes) ;	// 親v2の署名対象の実hashです
+	const auto gzipHash =
+		// 親の圧縮元hashです
+		baseData.asset.tag.substr( baseData.asset.tag.size() - 64U) ;
+	const auto sideGzip = assetGzip( "{\"fixture\":\"catalog-overflow\"}") ;	// 署名する独立配布物です
+	const auto sideHash = recordDigest( key, assetText( sideGzip)) ;			// 別配布物の圧縮元hashです
+	const auto asusRaw	= asusModelZipManifest( parentHash, gzipHash, sideHash, sideGzip.size(),
+											   1U) ;	// 同じ値を機種別用途で持つ対照です
+	// 既存の閉形式を使い、署名用途、タグと配布ファイル名だけをCatalogの固定値に置き換えます
+	auto	   raw = replaced( asusRaw, "driver-index-asus-model-driver-zip-manifest-v1",
+							  "driver-index-catalog-overflow-manifest-v1") ;
+	raw = replaced( std::move( raw), "index-asus-model-driver-zip-v1-", "index-catalog-overflow-v1-") ;
+	raw = replaced( std::move( raw), "asus-model-driver-zip-index.json.gz",
+				   "catalog-overflow-index.json.gz") ;
+	const auto wire		= envelope( raw, key.sign( raw)) ;	// 元親と同じRAM鍵による独立署名です
+	const auto accepted = signed_index_detail::authenticateCatalogOverflowIndexWithTrustKeys(
+		wire, base, NOW, trust) ;	// 専用署名と親の正常な結合です
+	DRIVERCRATE_EXPECT( context, accepted.status == Status::AUTHENTICATED && accepted.error == 0 &&
+									accepted.manifest.has_value()) ;
+	// 認証成功後にだけ署名された全値を原バイトと比較します
+	if( accepted.manifest) {
+		const auto &data = accepted.manifest->data() ;	// 認証済みで変更できない所有値です
+		DRIVERCRATE_EXPECT( context,
+						   data.generation == 8U && data.generation == baseData.generation &&
+							   baseData.assetGeneration == 7U && data.keyId == baseData.keyId &&
+							   data.publishedAtUtc == baseData.publishedAtUtc &&
+							   data.expiresAtUtc == NOW + std::chrono::hours{2} &&
+							   data.manifestBytes == raw && data.manifestSha256 == key.digest( raw)) ;
+		DRIVERCRATE_EXPECT(
+			context, data.baseManifestSha256 == baseData.manifestSha256 &&
+						 data.baseAssetSha256 == baseData.asset.sha256 && data.recordCount == 1U &&
+						 data.asset.tag == "index-catalog-overflow-v1-8-" + sideHash &&
+						 data.asset.name == "catalog-overflow-index.json.gz" &&
+						 data.asset.sizeBytes == sideGzip.size() &&
+						 data.asset.compression == IndexManifestCompression::GZIP &&
+						 data.asset.sha256 == key.digest( assetText( sideGzip))) ;
+	}
+
+	// 拒否する理由と認証値の不在を、異なる元親や検査時刻でも確認します
+	const auto expect =
+		[&]( const std::string_view candidate, const AuthenticatedIndexAssetBytes &parent,
+			const std::optional<std::chrono::sys_seconds> now, const Status wanted) {
+			const auto result = signed_index_detail::authenticateCatalogOverflowIndexWithTrustKeys(
+				candidate, parent, now, trust) ;	// 各対照の独立した元署名と結合の検査結果です
+			DRIVERCRATE_EXPECT( context, result.status == wanted && !result.manifest) ;
+		} ;
+	// 署名対象だけ変更した対照は再署名してから、同じ原親に照合します
+	const auto reject = [&]( const std::string_view changed, const Status wanted) {
+		expect( envelope( changed, key.sign( changed)), base, NOW, wanted) ;
+	} ;
+	expect( wire, changedParent, NOW, Status::CATALOG_OVERFLOW_BASE_MISMATCH) ;
+	const auto repackedHash = recordDigest( key,
+										   // 圧縮元だけを変えた親の署名対象hashです
+										   repackedParent.manifest().data().manifestBytes) ;
+	const auto staleAsset =
+		// 親署名の照合は通り、元GZipだけが異なります
+		replaced( raw, parentHash, repackedHash) ;
+	expect( envelope( staleAsset, key.sign( staleAsset)), repackedParent, NOW,
+		   Status::CATALOG_OVERFLOW_BASE_MISMATCH) ;
+	const auto legacyHash =
+		// 旧親の正しい署名対象hashです
+		recordDigest( key, legacy.manifest().data().manifestBytes) ;
+	const auto boundToLegacy =
+		// 旧親の両hashを正しく指定してもv1を拒否します
+		replaced( raw, parentHash, legacyHash) ;
+	expect( envelope( boundToLegacy, key.sign( boundToLegacy)), legacy, NOW,
+		   Status::CATALOG_OVERFLOW_BASE_MISMATCH) ;
+	const auto wrongGeneration =
+		// 親GZipの世代を誤って使う対照です
+		replaced( raw, "\"generation\":8", "\"generation\":7") ;
+	reject(
+		replaced( wrongGeneration, "index-catalog-overflow-v1-8-", "index-catalog-overflow-v1-7-"),
+		Status::CATALOG_OVERFLOW_BASE_MISMATCH) ;
+	reject( replaced( raw, "2026-10-11T05:00:00Z", "2026-10-11T05:00:01Z"),
+		   Status::CATALOG_OVERFLOW_BASE_MISMATCH) ;
+
+	auto badSignature = key.sign( raw) ;	// 正しい鍵と原文から得た署名バイトです
+	badSignature.back() ^= std::uint8_t{1U} ;
+	expect( envelope( raw, badSignature), base, NOW, Status::INVALID_SIGNATURE) ;
+	expect( envelope( raw + " ", key.sign( raw)), base, NOW, Status::INVALID_SIGNATURE) ;
+	expect( envelope( raw, key.sign( raw), "unknown-key"), base, NOW, Status::UNKNOWN_KEY) ;
+	const auto otherRaw =
+		// 信頼集合内で親と異なる鍵を指定します
+		replaced( raw, "fixture-main", "fixture-other") ;
+	reject( otherRaw, Status::KEY_MISMATCH) ;
+	expect( envelope( otherRaw, otherKey.sign( otherRaw), "fixture-other"), base, NOW,
+		   Status::CATALOG_OVERFLOW_BASE_MISMATCH) ;
+	const auto product = authenticateCatalogOverflowIndexManifest(
+		wire, base, NOW) ;	// 製品信頼集合はRAM鍵を受理しません
+	DRIVERCRATE_EXPECT( context, product.status == Status::UNKNOWN_KEY && !product.manifest) ;
+
+	// 親と同じ値を持つ署名でも、用途又は不変配布先が異なる場合は拒否します
+	reject( asusRaw, Status::INVALID_MANIFEST) ;
+	reject( replaced( raw, "driver-index-catalog-overflow-manifest-v1",
+					"driver-index-linked-terms-manifest-v1"),
+		   Status::INVALID_MANIFEST) ;
+	reject( replaced( raw, "catalog-overflow-index.json.gz", "index.json.gz"), Status::INVALID_ASSET) ;
+	reject( replaced( raw, "index-catalog-overflow-v1-8-", "index-catalog-overflow-v1-7-"),
+		   Status::INVALID_ASSET) ;
+	expectRejected( context,
+				   signed_index_detail::authenticateWithTrustKeys( wire, NOW, std::nullopt, trust),
+				   Status::INVALID_MANIFEST) ;
+	const auto asus = signed_index_detail::authenticateAsusModelZipIndexWithTrustKeys(
+		wire, base, NOW, trust) ;	// 機種別入口で用途違いを拒否します
+	const auto linked = signed_index_detail::authenticateLinkedTermsIndexWithTrustKeys(
+		wire, base, NOW, trust) ;	// 二段リンク規約入口で用途違いを拒否します
+	DRIVERCRATE_EXPECT( context, asus.status == Status::INVALID_MANIFEST && !asus.manifest) ;
+	DRIVERCRATE_EXPECT( context, linked.status == Status::INVALID_MANIFEST && !linked.manifest) ;
+
+	const auto expires = NOW + std::chrono::hours{2} ;	// 専用側だけが失効する排他的境界です
+	expect( wire, base, std::nullopt, Status::TIME_UNAVAILABLE) ;
+	expect( wire, base, expires, Status::INVALID_TIME) ;
+	reject( replaced( raw, "2026-10-11T08:00:00Z", "2026-10-12T05:00:01Z"), Status::INVALID_TIME) ;
+	const auto sameExpiry = replaced( raw, "2026-10-11T08:00:00Z",
+									 "2026-10-12T05:00:00Z") ;	// 親と同じ原期限の署名対象です
+	const auto expiryWire =
+		// 期限が一致する正例の独立署名です
+		envelope( sameExpiry, key.sign( sameExpiry)) ;
+	const auto last = signed_index_detail::authenticateCatalogOverflowIndexWithTrustKeys(
+		expiryWire, base, baseData.expiresAtUtc - std::chrono::seconds{1},
+		trust) ;	// 共通期限の一秒前です
+	DRIVERCRATE_EXPECT( context, last.manifest &&
+									last.manifest->data().expiresAtUtc == baseData.expiresAtUtc) ;
+	expect( expiryWire, base, baseData.expiresAtUtc, Status::INVALID_TIME) ;
+
+	const auto unsignedData = signed_index_detail::decodeUnsignedCatalogOverflowIndexManifestData(
+		raw, baseData, NOW) ;	// 同じ閉形式と親結合を認証値の発行なしで検査します
+	DRIVERCRATE_EXPECT( context, unsignedData && unsignedData->manifestBytes == raw &&
+									unsignedData->manifestSha256 == key.digest( raw)) ;
+	DRIVERCRATE_EXPECT( context,
+					   !signed_index_detail::decodeUnsignedCatalogOverflowIndexManifestData(
+						   staleAsset, repackedParent.manifest().data(), NOW)) ;
+	DRIVERCRATE_EXPECT(
+		context, !signed_index_detail::decodeUnsignedCatalogOverflowIndexManifestData( raw, baseData,
+																					  expires)) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 機種別の独立署名を元のv2署名とGZipへ結ぶ正負の境界を検査します
+ * @param[in,out] context 共通unit assertion集計先です
+ * @param[in] key 親と機種別を署名するRAM鍵です
+ * @param[in] otherKey 正しく署名できる別のRAM鍵です
+ * @param[in] trust 両公開鍵を持つ内部test専用集合です
+ */
+//------------------------------------------------------------------------------
+void runAsusModelZipIndexManifestTests( TestContext &context, const RamKey &key,
+									   const RamKey &otherKey,
+									   const std::span<const signed_index_detail::TrustKey> trust)
+{
+	using Status = SignedIndexManifestStatus ;
+	static_assert( !std::is_default_constructible_v<AuthenticatedAsusModelZipIndexManifest>) ;
+	static_assert( !std::is_constructible_v<AuthenticatedAsusModelZipIndexManifest,
+										   AsusModelZipIndexManifestData>) ;
+	const auto	gzip	  = assetGzip( "{\"fixture\":\"base\"}") ;	// 親の小さい単一GZipです
+	const auto	legacy	  = assetManifest( key, gzip, true) ;		// 発行世代8からGZip世代7を参照します
+	const auto &legacyRaw = legacy.data().manifestBytes ;			// 同世代v1の認証済み元バイトです
+	const auto	legacyBytes =
+		// 旧経路の実GZip検査です
+		authenticateIndexAssetBytes( legacy, gzip, NOW) ;
+	DRIVERCRATE_EXPECT( context, legacyBytes.receipt.has_value()) ;
+	// 従来v1が成立してから、同じGZipに旧原バイトを結ぶv2の受入を確かめます
+	if( !legacyBytes.receipt) {
+		throw std::runtime_error( "ASUS companion fixture legacy asset rejected") ;
+	}
+
+	// 旧原バイトと同じ配布物を参照するv2の署名本文を作ります
+	auto parentRaw = replaced( legacyRaw, "driver-index-manifest-v1", "driver-index-manifest-v2") ;
+	parentRaw	   = replaced( std::move( parentRaw), "index-v1-", "index-v2-") ;
+	parentRaw	   = replaced( std::move( parentRaw), "2026-10-25T05:00:00Z", "2026-10-12T05:00:00Z") ;
+	parentRaw.pop_back() ;
+	parentRaw += ",\"legacyManifestSha256\":\"" + recordDigest( key, legacyRaw) + "\"}" ;
+	// 参照先は毎回このRAM公開鍵と実GZipで認証し、仮の親receiptは組み立てません
+	const auto parentBytes = [&]( const std::string_view			  raw,
+								 const std::span<const std::byte> compressed) {
+		const auto signedParent = signed_index_detail::authenticateWithTrustKeys(
+			// 既存v2入口の実CNG検証です
+			envelope( raw, key.sign( raw)), NOW, std::nullopt, trust) ;
+		// 親の署名認証失敗で機種別の拒否を代用しません
+		if( !signedParent.manifest) {
+			throw std::runtime_error( "ASUS companion fixture v2 manifest rejected") ;
+		}
+
+		auto bytes = authenticateIndexAssetBytes( *signedParent.manifest, compressed,
+												 NOW) ;	// 親の実圧縮元検査です
+		// 署名済みGZipが検証を通過してからだけ親を渡します
+		if( !bytes.receipt) {
+			throw std::runtime_error( "ASUS companion fixture v2 asset rejected") ;
+		}
+
+		return std::move( bytes.receipt.value()) ;
+	} ;
+	const auto	base	 = parentBytes( parentRaw, gzip) ;	// v2署名と原GZipの全検査済み親です
+	const auto &baseData = base.manifest().data() ;			// 認証した親の型付き元値です
+	DRIVERCRATE_EXPECT( context, baseData.schemaVersion == 2U && baseData.generation == 8U &&
+									baseData.assetGeneration == 7U &&
+									baseData.manifestBytes == parentRaw &&
+									baseData.legacyManifestSha256 == key.digest( legacyRaw) &&
+									std::ranges::equal( base.expandedBytes(),
+													   legacyBytes.receipt->expandedBytes())) ;
+
+	const auto sideGzip = assetGzip( "{\"fixture\":\"side\"}") ;		// 別配布物の独立した圧縮バイトです
+	const auto sideHash = recordDigest( key, assetText( sideGzip)) ;	// 固定タグ末尾と署名欄を結びます
+	const auto parentHash = recordDigest( key, parentRaw) ;				// 正規化前の署名本文のハッシュです
+	const auto gzipHash	  = recordDigest( key, assetText( gzip)) ;		// 親の圧縮元バイトのハッシュです
+	const std::string tag =
+		"index-asus-model-driver-zip-v1-8-" + sideHash ;	// 発行世代に結ぶ配布タグです
+	// 専用マニフェストだけを署名し、親の署名付き原バイトとGZipを独立の値として指定します
+	const auto raw = asusModelZipManifest( parentHash, gzipHash, sideHash, sideGzip.size(), 1U) ;
+	const auto signedSide = envelope( raw, key.sign( raw)) ;	// 既存の四欄形式に包んだ専用署名です
+	const auto accepted	  = signed_index_detail::authenticateAsusModelZipIndexWithTrustKeys(
+		  signedSide, base, NOW, trust) ;	// 同世代かつ同じ親の成功結果です
+	DRIVERCRATE_EXPECT( context, accepted.status == Status::AUTHENTICATED && accepted.error == 0 &&
+									accepted.manifest.has_value()) ;
+	// 署名付きの全値と元バイトが受理後にも保たれることを確認します
+	if( accepted.manifest) {
+		const auto &data = accepted.manifest->data() ;	// 不変の機種別認証値です
+		DRIVERCRATE_EXPECT( context, data.keyId == baseData.keyId && data.generation == 8U &&
+										data.publishedAtUtc == baseData.publishedAtUtc &&
+										data.expiresAtUtc == NOW + std::chrono::hours{2} &&
+										data.recordCount == 1U && data.manifestBytes == raw &&
+										data.manifestSha256 == key.digest( raw)) ;
+		DRIVERCRATE_EXPECT( context, data.baseManifestSha256 == baseData.manifestSha256 &&
+										data.baseAssetSha256 == baseData.asset.sha256 &&
+										data.asset.tag == tag &&
+										data.asset.name == "asus-model-driver-zip-index.json.gz" &&
+										data.asset.compression == IndexManifestCompression::GZIP &&
+										data.asset.sizeBytes == sideGzip.size() &&
+										data.asset.sha256 == key.digest( assetText( sideGzip))) ;
+	}
+
+	// 失敗理由と認証値の不在を、同じ親と別の認証済み親の両方で確認します
+	const auto expect = [&]( const std::string_view wire, const AuthenticatedIndexAssetBytes &parent,
+							const std::optional<std::chrono::sys_seconds> now,
+							const Status								  wanted) {
+		const auto result = signed_index_detail::authenticateAsusModelZipIndexWithTrustKeys(
+			wire, parent, now, trust) ;	// 検査対象の実署名と元結合の結果です
+		DRIVERCRATE_EXPECT( context, result.status == wanted && !result.manifest) ;
+	} ;
+	// 意味だけを変えた負例へ正しい実署名を付け直し、署名不一致での拒否を排除します
+	const auto reject = [&]( const std::string_view changed, const Status wanted) {
+		expect( envelope( changed, key.sign( changed)), base, NOW, wanted) ;
+	} ;
+	const auto changedParent =
+		// 同じ型付き値で署名原バイトだけが異なります
+		parentBytes( parentRaw + " ", gzip) ;
+	expect( signedSide, changedParent, NOW, Status::ASUS_MODEL_ZIP_BASE_MISMATCH) ;
+	reject( replaced( raw, parentHash, recordDigest( key, legacyRaw)),
+		   Status::ASUS_MODEL_ZIP_BASE_MISMATCH) ;
+	reject( replaced( raw, gzipHash, recordDigest( key, assetText( base.expandedBytes()))),
+		   Status::ASUS_MODEL_ZIP_BASE_MISMATCH) ;
+	const auto repacked =
+		// 展開内容を変えずに原GZipだけを変えます
+		padAssetGzip( gzip, gzip.size() + 4U) ;
+	const auto repackedLegacy = assetManifest( key, repacked, true) ;		// 変更した元GZipの実認証です
+	const auto repackedHash = recordDigest( key, assetText( repacked)) ;	// 変更後の圧縮元ハッシュです
+	// 親v2を新しい圧縮元ハッシュ・長さと、その同世代v1への結合で署名し直します
+	auto	   repackedRaw = replaced( parentRaw, gzipHash, repackedHash) ;
+	repackedRaw			   = replaced( std::move( repackedRaw), gzipHash, repackedHash) ;
+	repackedRaw = replaced( std::move( repackedRaw), "\"sizeBytes\":" + std::to_string( gzip.size()),
+						   "\"sizeBytes\":" + std::to_string( repacked.size())) ;
+	repackedRaw = replaced( std::move( repackedRaw), recordDigest( key, legacyRaw),
+						   recordDigest( key, repackedLegacy.data().manifestBytes)) ;
+	const auto repackedParent =
+		// 別圧縮元を正しく認証した親です
+		parentBytes( repackedRaw, repacked) ;
+	DRIVERCRATE_EXPECT( context,
+					   std::ranges::equal( repackedParent.expandedBytes(), base.expandedBytes())) ;
+	const auto staleGzipHash =
+		// 親署名だけを更新します
+		replaced( raw, parentHash, recordDigest( key, repackedRaw)) ;
+	expect( envelope( staleGzipHash, key.sign( staleGzipHash)), repackedParent, NOW,
+		   Status::ASUS_MODEL_ZIP_BASE_MISMATCH) ;
+	expect( signedSide, *legacyBytes.receipt, NOW, Status::ASUS_MODEL_ZIP_BASE_MISMATCH) ;
+	const auto olderGeneration =
+		// 元GZipに合わせた誤世代です
+		replaced( raw, "\"generation\":8", "\"generation\":7") ;
+	reject( replaced( olderGeneration, "index-asus-model-driver-zip-v1-8-",
+					"index-asus-model-driver-zip-v1-7-"),
+		   Status::ASUS_MODEL_ZIP_BASE_MISMATCH) ;
+	reject( replaced( raw, "2026-10-11T05:00:00Z", "2026-10-11T05:00:01Z"),
+		   Status::ASUS_MODEL_ZIP_BASE_MISMATCH) ;
+	expectRejected(
+		context,
+		signed_index_detail::authenticateWithTrustKeys( signedSide, NOW, std::nullopt, trust),
+		Status::INVALID_MANIFEST) ;
+	expect( envelope( legacyRaw, key.sign( legacyRaw)), base, NOW, Status::INVALID_MANIFEST) ;
+	expect( envelope( parentRaw, key.sign( parentRaw)), base, NOW, Status::INVALID_MANIFEST) ;
+
+	reject( replaced( raw, "asus-model-driver-zip-index.json.gz", "index.json.gz"),
+		   Status::INVALID_ASSET) ;
+	reject( replaced( raw, "asus-model-driver-zip-index.json.gz",
+					"../asus-model-driver-zip-index.json.gz"),
+		   Status::INVALID_ASSET) ;
+	reject( replaced( raw, tag, tag + "/"), Status::INVALID_ASSET) ;
+	reject( replaced( raw, "index-asus-model-driver-zip-v1-8-", "index-asus-model-driver-zip-v1-7-"),
+		   Status::INVALID_ASSET) ;
+	reject( replaced( raw, "\"compression\":\"gzip\"", "\"compression\":\"zip\""),
+		   Status::INVALID_ASSET) ;
+	reject( replaced( raw, "\"recordCount\":1", "\"recordCount\":0"), Status::INVALID_MANIFEST) ;
+	reject( replaced( raw, "\"recordCount\":1",
+					"\"recordCount\":" + std::to_string( index_capacity::RECORDS + 1U)),
+		   Status::INVALID_MANIFEST) ;
+	reject( replaced( raw, "\"recordCount\":1", "\"recordCount\":1,\"recordCount\":1"),
+		   Status::INVALID_MANIFEST) ;
+	reject( raw.substr( 0U, raw.size() - 1U), Status::INVALID_MANIFEST) ;
+	expect( signedSide + "{}", base, NOW, Status::INVALID_ENVELOPE) ;
+	expect( envelope( raw, key.sign( raw), "unknown-key"), base, NOW, Status::UNKNOWN_KEY) ;
+	expect( envelope( raw + " ", key.sign( raw)), base, NOW, Status::INVALID_SIGNATURE) ;
+	reject( replaced( raw, "fixture-main", "fixture-other"), Status::KEY_MISMATCH) ;
+	const auto otherRaw =
+		// 信頼済みでも親とは異なる鍵です
+		replaced( raw, "fixture-main", "fixture-other") ;
+	expect( envelope( otherRaw, otherKey.sign( otherRaw), "fixture-other"), base, NOW,
+		   Status::ASUS_MODEL_ZIP_BASE_MISMATCH) ;
+	const auto product = authenticateAsusModelZipIndexManifest(
+		signedSide, base, NOW) ;	// 製品経路の固定公開鍵を使います
+	DRIVERCRATE_EXPECT( context, product.status == Status::UNKNOWN_KEY && !product.manifest) ;
+
+	expect( signedSide, base, std::nullopt, Status::TIME_UNAVAILABLE) ;
+	expect( signedSide, base, baseData.publishedAtUtc - std::chrono::seconds{1},
+		   Status::INVALID_TIME) ;
+	expect( signedSide, base, NOW + std::chrono::hours{2}, Status::INVALID_TIME) ;
+	expect( signedSide, base, baseData.expiresAtUtc, Status::INVALID_TIME) ;
+	reject( replaced( raw, "2026-10-11T08:00:00Z", "2026-10-12T05:00:01Z"), Status::INVALID_TIME) ;
+	const auto sameExpiry =
+		// 親の期限までの正例です
+		replaced( raw, "2026-10-11T08:00:00Z", "2026-10-12T05:00:00Z") ;
+	const auto expiryWire = envelope( sameExpiry, key.sign( sameExpiry)) ;	// 親と同じ排他的原期限です
+	const auto last		  = signed_index_detail::authenticateAsusModelZipIndexWithTrustKeys(
+		  expiryWire, base, baseData.expiresAtUtc - std::chrono::seconds{1},
+		  trust) ;	// 親の期限直前の検査です
+	DRIVERCRATE_EXPECT( context, last.manifest &&
+									last.manifest->data().expiresAtUtc == baseData.expiresAtUtc) ;
+	expect( expiryWire, base, baseData.expiresAtUtc, Status::INVALID_TIME) ;
+	runCatalogOverflowIndexManifestTests( context, key, otherKey, trust, base, *legacyBytes.receipt,
+										 changedParent, repackedParent) ;
+#ifdef DRIVERCRATE_ASUS_MODEL_ZIP_INDEX_TESTS
+	runAsusModelZipIndexBodyTests( context, key, trust, base, parentHash, gzipHash) ;
+#endif
 }
 
 //------------------------------------------------------------------------------
@@ -3087,7 +3856,23 @@ void testIndexSupplementRecords( TestContext &context, const RamKey &key)
 		replaced( catalogB, R"(testbus\\synth_0001)",
 				 R"(testbus\\synth_0002)") ;	// B行の対象は残し、全体の公式表だけ変えます
 	const auto changedUpdate = replaced( catalogB, "updateid=bc41fadb",
-										"updateid=ac41fadb") ;	// 同じ配布物の別更新です
+										"updateid=ac41fadb") ;						// 同じ配布物の別更新です
+	const auto retained = pending( recordEntry( key, catalogA), catalogSource) ;	// 前回掲載の単独検証
+	const auto incoming =
+		// 別掲載の単独検証
+		pending( recordEntry( key, changedUpdate), catalogSource) ;
+	DRIVERCRATE_EXPECT( context, retained.data && retained.data->records.size() == 1U &&
+									incoming.data && incoming.data->records.size() == 1U) ;
+	// 両方が単独で有効でも、同じ配布物の異なる掲載だけを合成前に保留する
+	if( retained.data && retained.data->records.size() == 1U && incoming.data &&
+	   incoming.data->records.size() == 1U) {
+		const auto &prior = retained.data->records.front() ;	// 検証済みの保持対象
+		const auto &next  = incoming.data->records.front() ;	// 検証済みの今回対象
+		DRIVERCRATE_EXPECT( context,
+						   !signed_index_detail::catalogAssemblyScopeConflict( prior, prior)) ;
+		DRIVERCRATE_EXPECT( context, signed_index_detail::catalogAssemblyScopeConflict( prior, next)) ;
+	}
+
 	// 同じ配布物を指す四つの矛盾を各々単独で確認し、元行の一部も返しません
 	for( const auto &alias : {orderedAlias, kindAlias, changedTable, changedUpdate}) {
 		const auto conflict = pendingPair( catalogA, alias) ;	// 両行の検査済み証拠を比較します
@@ -3322,6 +4107,49 @@ void testIndexSupplementRecords( TestContext &context, const RamKey &key)
 	const auto expired = read( extra, expiry, expiry) ;	// 元期限ちょうどにはレコードを返しません
 	DRIVERCRATE_EXPECT( context, expired.transportStatus == IndexAssetSupplementStatus::EXPIRED &&
 									expired.records.empty()) ;
+
+	const auto emptyBase = descriptorIndex( {}, {}) ;	// 旧形式に出力できる行がない系列です
+	const auto candidate = [&]( const std::string_view additional) {
+		const auto gzip = assetWithExtra(
+			assetGzip( emptyBase), assetSupplementFrame( key, emptyBase, assetGzip( additional),
+													   expiry)) ;	// 全候補が同じ圧縮hashへ結合します
+		// 追加欄だけを検証するための空本文に対応する試験用マニフェスト
+		auto manifest = assetManifest( key, gzip, false, recordQuality( {})).data() ;
+		// 候補明細の元期限から得た試験用manifest値です
+		manifest.expiresAtUtc = expiry ;
+		// 空の本文について圧縮物の元サイズとハッシュを照合した結果
+		const auto asset = signed_index_detail::decodeIndexAssetData( manifest, gzip, NOW) ;
+		// 圧縮物が検証できない場合は試験の前提が成立しません
+		if( !asset.data) {
+			throw std::runtime_error( "empty base fixture asset invalid") ;
+		}
+
+		// 追加欄を結合する前提となる、空本文を共通codecで読んだ結果
+		const auto base =
+			signed_index_detail::decodeIndexRecordsData( manifest, asset.data->expanded, NOW) ;
+		// 空の本文を読めない場合は追加欄との組合せ試験を続けません
+		if( !base.data) {
+			throw std::runtime_error( "empty base fixture records invalid") ;
+		}
+
+		DRIVERCRATE_EXPECT( context, base.data->records.empty() && base.data->sources.empty()) ;
+		return signed_index_detail::validateNativeSupplementCandidateData( manifest, *asset.data,
+																		  *base.data, NOW) ;
+	} ; // 署名型を持たない候補の値検査です
+	const auto extendedOnly = candidate( extra) ;	// 旧形式の架空行を補いません
+	DRIVERCRATE_EXPECT( context, extendedOnly.status == Status::SCHEMA_VALIDATED &&
+									extendedOnly.records.size() == 2U &&
+									extendedOnly.sources.size() == 1U) ;
+	const auto oldContent = descriptorRecord(
+		descriptor,
+		distributionRecord( "old-content", true,
+						   "CONTENT_INSPECTED")) ;	// 旧文法で保持できる内容検査済み行です
+	// 内容検査行の用途を変えた候補を共通検査へ渡す負例
+	const auto misplaced = candidate( index( source, recordEntry( key, oldContent))) ;
+	DRIVERCRATE_EXPECT( context,
+					   misplaced.transportStatus == IndexAssetSupplementStatus::BYTE_VALIDATED &&
+						   misplaced.status == Status::INVALID_SUPPLEMENT_PURPOSE &&
+						   misplaced.records.empty()) ;
 }
 
 //------------------------------------------------------------------------------
@@ -4434,6 +5262,382 @@ void runLinkedTermsLookupFixture( TestContext &context, AuthenticatedIndexSnapsh
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 人工ZIPとその原INFを同じCatalog試験用レコードに結びます
+ * @param[in] key 人工配布物と原INFのハッシュを計算する試験鍵です
+ * @param[in] id 索引の元行IDです
+ * @param[in] source 索引の取得元IDです
+ * @param[in] zip 架空の配布ZIP原バイトです
+ * @param[in] inf 同じZIP内の人工INF原バイトです
+ * @return 取得元を置換する前のv2元行です
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::string catalogFixtureArchiveRecord( const RamKey &key, std::string_view id,
+													  std::string_view source, std::string_view zip,
+													  std::string_view inf)
+{
+	auto row =
+		descriptorRecord( descriptorFixture(), distributionRecord( id, true, "CONTENT_INSPECTED",
+																 source)) ;	// 一件の人工原行です
+	const auto hash	 = recordDigest( key, zip) ;							// 発行側計算・公表の両申告に同じ原byteを使います
+	row				 = replaced( std::move( row), RECORD_CLAIM_HASH, hash) ;
+	row				 = replaced( std::move( row), RECORD_CLAIM_HASH, hash) ;
+	const auto claim = "\"calculatedHash\":{\"state\":\"KNOWN\",\"sha256\":\"" + hash +
+					   "\"" ;	// 元配布バイトの計算結果だけを原導線と同じ根拠へ結合します
+	row = replaced(
+		std::move( row),
+		claim + ",\"evidenceUrl\":\"https://vendor.example/support\",\"evidenceSha256\":\"" +
+			std::string{RECORD_EVIDENCE_HASH},
+		claim + ",\"evidenceUrl\":\"https://vendor.example/fixture.zip\",\"evidenceSha256\":\"" +
+			hash) ;
+	row = replaced( std::move( row), "\"valueBytes\":1234",
+				   "\"valueBytes\":" + std::to_string( zip.size())) ;
+	row = replaced( std::move( row), "drivers/fixture.inf", "fixture.inf") ;
+	row = replaced( std::move( row), "{11111111-2222-3333-4444-555555555555}",
+				   "{4d36e978-e325-11ce-bfc1-08002be10318}") ;
+	row = replaced( std::move( row), "Fixture.NTamd64", "Models.NTamd64") ;
+	return replaced( std::move( row),
+					"fixture.inf\",\"evidenceSha256\":\"" + std::string{RECORD_EVIDENCE_HASH},
+					"fixture.inf\",\"evidenceSha256\":\"" + recordDigest( key, inf)) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ人工索引内のURLを固定の公式Catalog起点へ結びます
+ * @param[in] raw 架空の取得元又は元行です
+ * @return 固定Catalog起点に結んだ人工の元バイトです
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::string catalogFixtureOrigin( std::string raw)
+{
+	// 同一原行内にある各URLを一度ずつ同じ架空のCatalog配布へ移します
+	while( raw.find( "vendor.example") != raw.npos) {
+		raw = replaced( std::move( raw), "vendor.example", "www.catalog.update.microsoft.com") ;
+	}
+
+	return raw ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 共有の公式Catalog v3対象条件を人工の元配布に付けます
+ * @param[in] record Catalogへ結び付ける人工v2元行です
+ * @param[in] escapedId 同じ人工INFにあるJSONエスケープ済みの完全Hardware IDです
+ * @return 公開用途の元条件を含む人工v3元行です
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::string catalogFixtureScope( std::string record, std::string_view escapedId)
+{
+	record = replaced( catalogFixtureOrigin( std::move( record)), "driver-index-record-v2",
+					  "driver-index-record-v3") ;
+	record.pop_back() ;
+	return record +
+		   R"json(,"catalogHardwareScope":{"detailsUrl":"https://www.catalog.update.microsoft.com/ScopedViewInline.aspx?updateid=11111111-2222-4333-8444-555555555555","detailsSha256":")json" +
+		   std::string{RECORD_EVIDENCE_HASH} +
+		   R"json(","observedAtUtc":"2026-10-10T02:00:00Z","packageHardwareIds":[")json" +
+		   std::string{escapedId} + R"json("]}})json" ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 別配布の試験署名を使い親と二段規約付きの元行を独立して検査します
+ * @param[in,out] context 共通試験集計です
+ * @param[in] key 親と専用マニフェストを署名するRAM鍵です
+ * @param[in] source 架空の同じ公式取得元です
+ * @param[in] linked 二段リンク規約が付いた検査済み元行です
+ * @param[in] ordinary 旧本文で使える直接リンク規約の元行です
+ * @param[in] baseline 同意不要で別端末に照合できる親本文の元行です
+ * @param[in] bodies 二段リンクで提示する配布ページ、規約一覧、規約全文の元HTMLです
+ */
+//------------------------------------------------------------------------------
+void runLinkedTermsIndexChecks( TestContext &context, const RamKey &key,
+							   const std::string_view source, const std::string_view linked,
+							   const std::string_view ordinary, const std::string_view baseline,
+							   const std::array<std::string, 3U> &bodies)
+{
+	using ManifestStatus = SignedIndexManifestStatus ;
+	using RecordStatus	 = IndexRecordsStatus ;
+	static_assert( !std::is_constructible_v<AuthenticatedLinkedTermsIndexManifest,
+										   LinkedTermsIndexManifestData>) ;
+	// 親と専用署名の認証に使うRAM公開鍵です
+	const std::array<signed_index_detail::TrustKey, 1U> trust{{{"fixture-main", key.publicBlob}}} ;
+	const auto catalogExpiry = NOW + std::chrono::hours{3} ;	// Catalog行独自の期限です
+	// 同じ原GZipを認証する旧署名のハッシュを親v2に結び付けます
+	const auto makeParent = [&]( const std::string_view parentRow,
+								const std::string_view catalogBody = {}) {
+		// 親の一行を含む同じ元圧縮です
+		const auto parentBody = descriptorIndex( source, recordEntry( key, parentRow)) ;
+		auto	   gzip		  = assetGzip( parentBody) ;	// 親本文の元GZipです
+		// 公式Catalog追加欄もある正例では同じ親の署名対象へ含めます
+		if( !catalogBody.empty()) {
+			gzip = assetWithExtra(
+				std::move( gzip),
+				assetSupplementFrame( key, parentBody, assetGzip( catalogBody), catalogExpiry)) ;
+		}
+
+		// 原GZipを署名する旧版です
+		const auto	legacy = assetManifest( key, gzip, true, recordQuality( {1U, 1U, 1U, 0U, 0U})) ;
+		const auto &raw	   = legacy.data().manifestBytes ;	// 署名済みの旧読取り形式です
+		// 親v2の版と元期限へ置き換える署名原文です
+		auto		parent = replaced( raw, "driver-index-manifest-v1", "driver-index-manifest-v2") ;
+		parent			   = replaced( std::move( parent), "index-v1-", "index-v2-") ;
+		parent = replaced( std::move( parent), "2026-10-25T05:00:00Z", "2026-10-12T05:00:00Z") ;
+		parent.pop_back() ;
+		parent += ",\"legacyManifestSha256\":\"" + recordDigest( key, raw) + "\"}" ;
+		const auto parentWire = envelope( parent, key.sign( parent)) ;	// 保存にも用いる原署名です
+		// 同じ試験鍵で認証した親v2の結果です
+		const auto verified =
+			signed_index_detail::authenticateWithTrustKeys( parentWire, NOW, std::nullopt, trust) ;
+		// fixtureの親自体が不正なら専用索引の拒否例として扱いません
+		if( !verified.manifest) {
+			throw std::runtime_error( "linked index fixture parent manifest rejected") ;
+		}
+
+		// 親v2に結ぶ同じ原GZipの認証です
+		const auto bytes = authenticateIndexAssetBytes( *verified.manifest, gzip, NOW) ;
+		// 旧版に結ぶ同じ原GZipの認証です
+		const auto legacyBytes = authenticateIndexAssetBytes( legacy, gzip, NOW) ;
+		// 両版の署名と元GZipを検査してから元本文を比較します
+		if( !bytes.receipt || !legacyBytes.receipt) {
+			throw std::runtime_error( "linked index fixture parent gzip rejected") ;
+		}
+
+		// 親v2で読んだ原行です
+		auto	   base = readSignedIndexRecords( *bytes.receipt, NOW) ;
+		// 旧版で読んだ同じ原行です
+		const auto v1 = readSignedIndexRecords( *legacyBytes.receipt, NOW) ;
+		// 親本文の原行が両版に一件ずつ残ることを確認します
+		if( !base.receipt || !v1.receipt || base.receipt->records().size() != 1U ||
+		   v1.receipt->records().size() != 1U) {
+			throw std::runtime_error( "linked index fixture parent rows rejected") ;
+		}
+
+		DRIVERCRATE_EXPECT( context,
+						   base.receipt->records()[0].originalBytes == parentRow &&
+							   v1.receipt->records()[0].originalBytes == parentRow &&
+							   base.receipt->assetBytes().manifest().data().assetGeneration == 7U) ;
+		return std::tuple{std::move( *base.receipt), std::move( gzip), parentWire} ;
+	} ;
+	// 通常の人工端末と同じクラスを使い、対象INFが重複する親を別に保持します
+	const auto portsRow = []( const std::string_view row) {
+		return replaced( std::string{row}, "{11111111-2222-3333-4444-555555555555}",
+						"{4d36e978-e325-11ce-bfc1-08002be10318}") ;
+	} ;
+	// 通常検索に保存する親v2と元配布物です
+	const auto [parent, parentGzip, parentWire] = makeParent( portsRow( baseline)) ;
+	// 専用行と同じINFを持つ拒否対照の親です
+	const auto [alias, aliasGzip, aliasWire] = makeParent( portsRow( ordinary)) ;
+	const std::string claim{RECORD_CLAIM_HASH} ;	// 架空本体の実SHA-256申告です
+	// 実計算hashに結ぶ原出典の置換位置です
+	const auto		  calculated = "\"calculatedHash\":{\"state\":\"KNOWN\",\"sha256\":\"" + claim +
+							"\",\"evidenceUrl\":\"https://vendor.example/" ;
+	// 配布ZIPの元計算hashに結んだ長期限行です
+	const auto checkedRow =
+		replaced( portsRow( linked),
+				 calculated + "support\",\"evidenceSha256\":\"" + std::string{RECORD_EVIDENCE_HASH},
+				 calculated + "fixture.zip\",\"evidenceSha256\":\"" + claim) ;
+	// 別の元IDと元期限を持つ対照行です
+	const auto shortRow =
+		replaced( replaced( checkedRow, "\"recordId\":\"linked\"", "\"recordId\":\"early\""),
+				 "2026-10-12T03:00:00Z", "2026-10-11T07:00:00Z") ;
+	// 親のGZip世代7とは別に、専用本文を署名世代8へ結び付けます
+	const auto body = [&]( const std::string_view entries) {
+		return replaced( replaced( descriptorIndex( source, entries), "\"assetGeneration\":7",
+								 "\"assetGeneration\":8"),
+						"driver-index-records-v2", "driver-index-linked-terms-records-v1") ;
+	} ;
+	// 専用側の原二行を含む元GZipです
+	const auto compressed =
+		assetGzip( body( recordEntry( key, checkedRow) + "," + recordEntry( key, shortRow))) ;
+	// 専用の固定名と用途で本文に対応する元署名を作ります
+	const auto makeWire = [&]( const IndexRecordsSchemaReceipt &base,
+							  const std::span<const std::byte> gzip, const std::size_t count) {
+		const auto &asset = base.assetBytes() ;			// 認証済みの親の元署名と圧縮参照です
+		const auto &data  = asset.manifest().data() ;	// 親の元GZipハッシュです
+		// 親の元署名対象バイトのハッシュです
+		const auto	parentHash = recordDigest( key, data.manifestBytes) ;
+		// 親の元圧縮ハッシュをタグから取り出します
+		const auto	gzipHash = data.asset.tag.substr( data.asset.tag.size() - 64U) ;
+		// 専用側の元圧縮ハッシュです
+		const auto	sideHash = recordDigest( key, assetText( gzip)) ;
+		// 同じ基礎項目の雛形に専用名と用途を適用します
+		auto		raw = asusModelZipManifest( parentHash, gzipHash, sideHash, gzip.size(), count) ;
+		raw				= replaced( std::move( raw), "driver-index-asus-model-driver-zip-manifest-v1",
+								   "driver-index-linked-terms-manifest-v1") ;
+		raw				= replaced( std::move( raw), "index-asus-model-driver-zip-v1-",
+								   LINKED_TERMS_INDEX_TAG_PREFIX) ;
+		return replaced( std::move( raw), "asus-model-driver-zip-index.json.gz",
+						LINKED_TERMS_INDEX_ASSET) ;
+	} ;
+	const auto	raw = makeWire( parent, compressed, 2U) ;	// 限定用途の署名対象原文です
+	const auto &parentData =
+		// 署名前にも同じ元親を要求します
+		parent.assetBytes().manifest().data() ;
+	auto firstExpires = std::chrono::sys_seconds::max() ;	// 原予約の署名前に確認する最短期限です
+	// 親と専用行がそろった署名前の検査です
+	const auto unsignedValue = validateUnsignedLinkedTermsIndex( raw, compressed, parentData,
+																parentGzip, NOW, &firstExpires) ;
+	DRIVERCRATE_EXPECT( context,
+					   unsignedValue && unsignedValue->manifestBytes == raw &&
+						   unsignedValue->recordCount == 2U &&
+						   firstExpires == std::chrono::sys_days{std::chrono::year{2026} /
+																 std::chrono::October / 11} +
+											   std::chrono::hours{7}) ;
+	firstExpires = std::chrono::sys_seconds::max() ;
+	DRIVERCRATE_EXPECT( context, !validateUnsignedLinkedTermsIndex( raw, compressed, parentData,
+																  aliasGzip, NOW, &firstExpires) &&
+									firstExpires == std::chrono::sys_seconds::max()) ;
+	// 親と専用マニフェストの期限内でも、署名前は一方の原行の期限到達を受理しません
+	DRIVERCRATE_EXPECT( context,
+					   !validateUnsignedLinkedTermsIndex( raw, compressed, parentData, parentGzip,
+														 NOW + std::chrono::hours{1})) ;
+	const auto wire = envelope( raw, key.sign( raw)) ;	// RAM鍵で署名した外側の原文です
+	// 元親へ結合した署名の認証結果です
+	const auto authenticated = signed_index_detail::authenticateLinkedTermsIndexWithTrustKeys(
+		wire, parent.assetBytes(), NOW, trust) ;
+	// 実署名を認証した不変値だけを本文読取りへ渡します
+	if( !authenticated.manifest) {
+		throw std::runtime_error( "linked index fixture manifest rejected") ;
+	}
+
+	const auto &manifest = *authenticated.manifest ;	// 同じ親へ結合した専用署名です
+	// 原二行と展開全体のハッシュを返す読取り結果です
+	const auto	accepted = readSignedLinkedTermsIndex( manifest, compressed, parent, NOW) ;
+	DRIVERCRATE_EXPECT( context, accepted.contents.status == RecordStatus::SCHEMA_VALIDATED &&
+									accepted.contents.records.size() == 2U &&
+									accepted.individualRecordExpiry &&
+									!accepted.publicationCatalogVerified) ;
+	// 成立した場合だけ元行のバイトと認証した領域ハッシュを照合します
+	if( accepted.contents.records.size() == 2U) {
+		DRIVERCRATE_EXPECT( context, accepted.contents.records[0].originalBytes == checkedRow &&
+										accepted.contents.records[1].originalBytes == shortRow &&
+										accepted.expandedSha256 ==
+											key.digest( body( recordEntry( key, checkedRow) + "," +
+															recordEntry( key, shortRow)))) ;
+	}
+
+	// 短期限の元行に到達した時点でも認証した原二行です
+	const auto partial =
+		readSignedLinkedTermsIndex( manifest, compressed, parent, NOW + std::chrono::hours{1}) ;
+	DRIVERCRATE_EXPECT( context, partial.contents.status == RecordStatus::SCHEMA_VALIDATED &&
+									partial.contents.records.size() == 2U &&
+									partial.individualRecordExpiry) ;
+	DRIVERCRATE_EXPECT(
+		context,
+		readSignedLinkedTermsIndex( manifest, compressed, parent, manifest.data().expiresAtUtc)
+				.contents.transportStatus == IndexAssetSupplementStatus::EXPIRED) ;
+	DRIVERCRATE_EXPECT( context, signed_index_detail::authenticateLinkedTermsIndexWithTrustKeys(
+									wire, alias.assetBytes(), NOW, trust)
+										.status == ManifestStatus::LINKED_TERMS_BASE_MISMATCH) ;
+	DRIVERCRATE_EXPECT(
+		context,
+		readSignedLinkedTermsIndex( manifest, compressed, alias, NOW).contents.transportStatus ==
+			IndexAssetSupplementStatus::BINDING_MISMATCH) ;
+	DRIVERCRATE_EXPECT( context, signed_index_detail::authenticateAsusModelZipIndexWithTrustKeys(
+									wire, parent.assetBytes(), NOW, trust)
+										.status == ManifestStatus::INVALID_MANIFEST) ;
+	// 親の二つのハッシュを一つずつ変えても、正しい独立署名から親へ結合できません
+	for( const auto field : {"baseManifestSha256", "baseAssetSha256"}) {
+		const std::string prefix  = "\"" + std::string{field} + "\":\"" ;	// 変更する親欄です
+		const auto		  first	  = raw.find( prefix) + prefix.size() ;		// 親ハッシュの開始位置です
+		auto			  changed = raw ;									// 一つの元ハッシュだけを変える対照です
+		changed[first]			  = changed[first] == '0' ? '1' : '0' ;
+		// 一方の親ハッシュを変えた原署名の認証結果です
+		const auto result = signed_index_detail::authenticateLinkedTermsIndexWithTrustKeys(
+			envelope( changed, key.sign( changed)), parent.assetBytes(), NOW, trust) ;
+		DRIVERCRATE_EXPECT( context, result.status == ManifestStatus::LINKED_TERMS_BASE_MISMATCH &&
+										!result.manifest) ;
+	}
+
+	auto damaged = compressed ;	// 署名の実圧縮ハッシュに一致しないバイトです
+	damaged.back() ^= std::byte{1U} ;
+	DRIVERCRATE_EXPECT(
+		context,
+		readSignedLinkedTermsIndex( manifest, damaged, parent, NOW).contents.transportStatus ==
+			IndexAssetSupplementStatus::HASH_FAILURE) ;
+	const auto aliasRaw = makeWire( alias, compressed, 2U) ;	// 内容は元のまま別名に結び直します
+	// 同じINFを持つ別名の親へ結び直した結果です
+	const auto aliasSignature = signed_index_detail::authenticateLinkedTermsIndexWithTrustKeys(
+		envelope( aliasRaw, key.sign( aliasRaw)), alias.assetBytes(), NOW, trust) ;
+	DRIVERCRATE_EXPECT(
+		context, aliasSignature.manifest &&
+					 readSignedLinkedTermsIndex( *aliasSignature.manifest, compressed, alias, NOW)
+							 .contents.status == RecordStatus::INVALID_EVIDENCE) ;
+	const auto wrongRow = replaced(
+		replaced( std::string{ordinary}, "\"recordId\":\"direct\"",
+				 "\"recordId\":\"without-linked-terms\""),
+		"METADATA_ONLY", "CONTENT_INSPECTED") ;					// 元IDの重複を避け、規約形式の違いだけを調べます
+	const auto wrongBody = body( recordEntry( key, wrongRow)) ;	// 二段規約を持たない元行です
+	const auto wrongGzip = assetGzip( wrongBody) ;				// 旧形式の行にも正しい圧縮ハッシュを署名します
+	const auto wrongRaw	 = makeWire( parent, wrongGzip, 1U) ;	// 署名の用途と親は正常です
+	// 規約形式を変えた原署名の認証結果です
+	const auto wrong = signed_index_detail::authenticateLinkedTermsIndexWithTrustKeys(
+		envelope( wrongRaw, key.sign( wrongRaw)), parent.assetBytes(), NOW, trust) ;
+	DRIVERCRATE_EXPECT(
+		context,
+		wrong.manifest &&
+			readSignedLinkedTermsIndex( *wrong.manifest, wrongGzip, parent, NOW).contents.status ==
+				RecordStatus::INVALID_SUPPLEMENT_PURPOSE) ;
+
+	auto opened = signed_index_store_detail::Access::createIsolated( trust) ;	// 通常検索が読む親です
+	// 認証済み親を通常どおり再読できなければ検索の正負に使いません
+	if( !opened.store || !opened.store->commit( parent, parentWire, parentGzip, NOW).snapshot) {
+		throw std::runtime_error( "linked terms scan fixture parent commit failed") ;
+	}
+
+	const auto zip =
+		// 人工署名表用です
+		normalWorkerDriverZip( false, nullptr, {}, true, 0U, 0U, {}) ;
+	runLinkedTermsConsumerScan( context, std::shared_ptr<SignedIndexStore>{std::move( opened.store)},
+							   trust, accepted, wire, assetText( compressed),
+							   NOW + std::chrono::hours{1}, bodies, zip) ;
+
+	std::string catalogInf ;	// 同じ署名済み配布に結ぶ人工INFです
+	static_cast<void>( normalWorkerDriverZip( false, &catalogInf, {}, true, 0U, 0U, {})) ;
+	catalogInf = replaced( std::move( catalogInf), R"(TESTBUS\SYNTH_0001)", R"(TESTBUS\SYNTH_0003)") ;
+	// 本文と専用規約とは別の人工端末を含む元配布です
+	const auto catalogZip = normalWorkerDriverZip( false, nullptr, {}, true, 0U, 0U, catalogInf) ;
+	auto	   catalogRow =
+		catalogFixtureArchiveRecord( key, "fixture-catalog", "catalog-source", catalogZip,
+									catalogInf) ;	// 実人工ZIPとINFのハッシュに結んだ元行です
+	catalogRow =
+		replaced( std::move( catalogRow), R"(TESTBUS\\SYNTH_0001)", R"(TESTBUS\\SYNTH_0003)") ;
+	catalogRow = catalogFixtureScope( std::move( catalogRow), R"(testbus\\synth_0003)") ;
+	catalogRow = replaced( std::move( catalogRow), "2026-10-12T03:00:00Z", "2026-10-11T09:00:00Z") ;
+	// 同じ親GZipへ組み込む公式Catalog公開欄の原展開バイトです
+	const auto catalogBody =
+		replaced( descriptorIndex( catalogFixtureOrigin( recordSource( "catalog-source")),
+								 recordEntry( key, catalogRow)),
+				 "driver-index-records-v2", "driver-index-records-supplement-v1") ;
+	// 既存本文は同じまま、Catalog追加欄の原圧縮を結合して親を署名し直します
+	const auto [combined, combinedGzip, combinedWire] = makeParent( portsRow( baseline), catalogBody) ;
+	const auto catalog = readSignedIndexConsumerSupplement( combined, NOW) ;	// 公開用途も検査します
+	// 正常な公式Catalogを持たない親を共存試験へ送りません
+	if( !catalog.publicationCatalogVerified || catalog.contents.records.size() != 1U ||
+	   catalog.contents.records.front().originalBytes != catalogRow ||
+	   catalog.expandedSha256 != key.digest( catalogBody) || catalog.expiresAtUtc != catalogExpiry) {
+		throw std::runtime_error( "linked terms coexistence fixture catalog rejected") ;
+	}
+
+	auto combinedStore = signed_index_store_detail::Access::createIsolated( trust) ;	// 共存専用です
+	// 同じ親と元GZipを通常どおり保存できた場合だけ検索へ渡します
+	if( !combinedStore.store ||
+	   !combinedStore.store->commit( combined, combinedWire, combinedGzip, NOW).snapshot) {
+		throw std::runtime_error( "linked terms coexistence fixture parent commit failed") ;
+	}
+
+	// 専用本文は元のまま、公式Catalogを持つ新しい親の署名とGZipへ結び直します
+	const auto combinedChild = makeWire( combined, compressed, 2U) ;
+	const auto combinedEnvelope =
+		// 子の原署名です
+		envelope( combinedChild, key.sign( combinedChild)) ;
+	runLinkedTermsConsumerScan( context,
+							   std::shared_ptr<SignedIndexStore>{std::move( combinedStore.store)},
+							   trust, accepted, combinedEnvelope, assetText( compressed),
+							   NOW + std::chrono::hours{1}, bodies, zip, &catalog) ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 実署名索引で二段規約を読み、従来のHTML申告と不正な結合を回帰します
  * @param[in,out] context 共通試験集計です
  * @param[in] key テスト用のRAM内署名鍵です
@@ -4690,7 +5894,12 @@ void runLinkedStaticTermsCodecChecks( TestContext &context, const RamKey &key)
 						   "\"documentSizeBytes\":" + std::to_string( selected.size())) ;
 	actual		= replaced( std::move( actual), "\"textSizeBytes\":128",
 						   "\"textSizeBytes\":" + std::to_string( fullText.size())) ;
-	static_cast<void>( withSupplement( row( actual, "linked", true), true)) ;
+	const auto liveTermsRow = row( actual, "linked", true) ;	// 検索で取得する元HTMLと結合した元行です
+	const auto baseline =
+		replaced( replaced( row( priorTerms, "base"), "drivers/fixture.inf", "other.inf"),
+				 R"(TESTBUS\\SYNTH_0001)", R"(TESTBUS\\SYNTH_0002)") ;	// 同意不要の別端末です
+	runLinkedTermsIndexChecks( context, key, source, liveTermsRow, oldDirect, baseline, bodies) ;
+	static_cast<void>( withSupplement( liveTermsRow, true)) ;
 }
 
 //------------------------------------------------------------------------------
@@ -7398,6 +8607,125 @@ std::string normalWorkerDriverZip( const bool network = false, std::string *cons
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 認証済み親のCatalog欄を保ち、別配布だけに属する元行又は重複行を検査します
+ * @param[in,out] context 共通の試験集計です
+ * @param[in] key 親と子の原署名に使うRAM鍵です
+ * @param[in] trust 同じRAM鍵の公開部を保持する試験集合です
+ * @param[in] parent 通常本文と既存DCを持つ認証済み親です
+ * @param[in] parentGzip 同じ親の認証済み原圧縮です
+ * @param[in] separate 別配布だけの公式対象を持つ人工原行です
+ * @param[in] shortSeparate 同じ別配布に含める短期限の人工原行です
+ * @param[in] duplicate 既存DCが掲載する人工原行です
+ * @param[in] store 通常検索で同じ親を読む隔離ストアです
+ * @param[in] cutoff 短い行がちょうど期限を迎える時刻です
+ * @param[in] zip 低位取得表を初期化する人工ZIPです
+ * @param[in] asus 同じ親の認証済み機種別索引です。不在時はnullptrです
+ */
+//------------------------------------------------------------------------------
+void testCatalogOverflowIndexBody( TestContext &context, const RamKey &key,
+								  const std::span<const signed_index_detail::TrustKey> trust,
+								  const IndexRecordsSchemaReceipt					  &parent,
+								  const std::span<const std::byte>					   parentGzip,
+								  const std::string_view							   separate,
+								  const std::string_view				   shortSeparate,
+								  const std::string_view				   duplicate,
+								  const std::shared_ptr<SignedIndexStore> &store,
+								  const std::chrono::sys_seconds cutoff, const std::string_view zip,
+								  const AuthenticatedAsusModelZipIndex *asus)
+{
+	const auto &parentData = parent.assetBytes().manifest().data() ;		// 認証済み親v2の元参照です
+	const auto	parentHash = recordDigest( key, parentData.manifestBytes) ;	// 親の元署名対象です
+	const auto	gzipHash   = recordDigest( key, assetText( parentGzip)) ;	// 親の圧縮実ハッシュです
+	const auto	alias	   = replaced(
+		  replaced( std::string{duplicate}, "fixture-catalog", "fixture-catalog-alias"),
+		  "11111111-2222-4333-8444-555555555555",
+		  "33333333-4444-4555-8666-777777777777") ;	// 同じ配布物とINFを別の公式対象に見せる対照です
+	// 独立した元行の受理と、既存DCの同じ元行又は別名の拒否を比較します
+	for( const auto row : {separate, duplicate, std::string_view{alias}}) {
+		const bool expected = row == separate ;	// 別配布だけに属する場合に限る正例です
+		const auto entry =
+			recordEntry( key, row) + (expected ? "," + recordEntry( key, shortSeparate)
+											  : std::string{}) ;	// 正例は異なる期限を持つ二件です
+		const auto expanded = replaced(
+			replaced( descriptorIndex( catalogFixtureOrigin( recordSource( "catalog-source")), entry),
+					 "driver-index-records-v2", "driver-index-records-supplement-v1"),
+			"\"assetGeneration\":7",
+			std::format( "\"assetGeneration\":{}",
+						parentData.generation)) ;					// 子は親署名の世代に結びます
+		const auto gzip = assetGzip( expanded) ;					// 子だけを収めた単一GZipです
+		const auto hash = recordDigest( key, assetText( gzip)) ;	// 子の圧縮実ハッシュです
+		auto raw = asusModelZipManifest( parentHash, gzipHash, hash, gzip.size(), expected ? 2U : 1U,
+										parentData.generation) ;	// 共通の署名項目です
+		raw		 = replaced( std::move( raw), "driver-index-asus-model-driver-zip-manifest-v1",
+							CATALOG_OVERFLOW_INDEX_MANIFEST_SCHEMA) ;
+		raw		 = replaced( std::move( raw), "index-asus-model-driver-zip-v1-",
+							CATALOG_OVERFLOW_INDEX_TAG_PREFIX) ;
+		raw		 = replaced( std::move( raw), "asus-model-driver-zip-index.json.gz",
+							CATALOG_OVERFLOW_INDEX_ASSET) ;
+		const auto wire		= envelope( raw, key.sign( raw)) ;	// 通常検索へ渡す元の子署名です
+		const auto manifest = signed_index_detail::authenticateCatalogOverflowIndexWithTrustKeys(
+			wire, parent.assetBytes(), NOW,
+			trust) ;	// 内容検査と別の元署名です
+		// マニフェストの不成立を本文の重複拒否に数えません
+		if( !manifest.manifest) {
+			throw std::runtime_error( "Catalog overflow fixture manifest failed") ;
+		}
+
+		const auto beforeSigning = validateUnsignedCatalogOverflowIndex(
+			raw, gzip, parentData, parentGzip, NOW) ;	// 署名前の検査です
+		const auto afterSigning = readSignedCatalogOverflowIndex( *manifest.manifest, gzip, parent,
+																 NOW) ;	// 同じ元本文を再検査します
+		DRIVERCRATE_EXPECT( context,
+						   beforeSigning.has_value() == expected &&
+							   afterSigning.publicationCatalogVerified == expected &&
+							   afterSigning.contents.records.size() == (expected ? 2U : 0U)) ;
+		// 同じ元配布物の別名は取得時の範囲競合として拒否します
+		if( row == alias) {
+			DRIVERCRATE_EXPECT( context, afterSigning.contents.status ==
+											IndexRecordsStatus::CATALOG_SCOPE_CONFLICT) ;
+		}
+
+		// 受理時の元UTF-8と期限、圧縮改変時にも親を保持する独立した失敗を確認します
+		if( expected && !afterSigning.contents.records.empty()) {
+			const auto capacity =
+				index_capacity::GZIP_BYTES - parentGzip.size() ;	// 子だけに使える原圧縮枠です
+			const std::vector<std::byte> oversized( capacity +
+												   1U) ;	// 子単体でなく親子合計だけが超過します
+			const auto over = readSignedCatalogOverflowIndex( *manifest.manifest, oversized, parent,
+															 NOW) ;	// 実長を展開前に検査します
+			const auto at	= readSignedCatalogOverflowIndex(
+				  *manifest.manifest, std::span{oversized}.first( capacity), parent,
+				  NOW) ;	// 上限ちょうどは後続の原圧縮不一致で拒否します
+			DRIVERCRATE_EXPECT( context,
+							   oversized.size() <= index_capacity::GZIP_BYTES &&
+								   over.contents.status == IndexRecordsStatus::INDEX_SIZE_LIMIT &&
+								   over.contents.records.empty() &&
+								   at.contents.transportStatus ==
+									   IndexAssetSupplementStatus::GZIP_REJECTED &&
+								   at.contents.records.empty()) ;
+			DRIVERCRATE_EXPECT( context,
+							   afterSigning.contents.records.front().originalBytes == row &&
+								   afterSigning.expandedSha256 == key.digest( expanded) &&
+								   afterSigning.individualRecordExpiry) ;
+			auto changed = gzip ;	// 元署名を変更せず同じ長さの原圧縮だけを改変します
+			changed.back() ^= std::byte{1U} ;
+			const auto rejected = readSignedCatalogOverflowIndex(
+				*manifest.manifest, changed, parent, NOW) ;	// 改変子に対する元診断です
+			const auto held =
+				// 元DCは独立して読めます
+				readSignedIndexConsumerSupplement( parent, NOW) ;
+			DRIVERCRATE_EXPECT( context, rejected.contents.records.empty() &&
+											held.publicationCatalogVerified &&
+											held.contents.records.size() == 2U) ;
+			runCatalogOverflowConsumerScan( context, store, trust, afterSigning,
+										   manifest.manifest->data(), wire, assetText( gzip), cutoff,
+										   zip, asus) ;
+		}
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 本文と対象付き追加欄を同じ署名と隔離ストアに保存し、通常の端末スキャンへ渡します
  * @param[in,out] context 共通の試験集計です
  * @param[in] key 人工索引の原byteだけを署名するRAM内の鍵です
@@ -7413,56 +8741,24 @@ void testCatalogSupplementConsumer( TestContext &context, const RamKey &key)
 	const auto baseZip =
 		// 本文は別の原配布物です
 		normalWorkerDriverZip( false, nullptr, {}, true, 0U, 0U, baseInf) ;
-	// 各レコードは実際の配布物とそのINFの原byteに結びます
-	const auto record = [&]( std::string_view id, std::string_view source, std::string_view zip,
-							std::string_view inf) {
-		auto row =
-			descriptorRecord( descriptorFixture(), distributionRecord( id, true, "CONTENT_INSPECTED",
-																	 source)) ;	// 一件の人工原行です
-		const auto hash = recordDigest( key, zip) ;								// 発行側計算・公表の両申告に同じ原byteを使います
-		row				= replaced( std::move( row), RECORD_CLAIM_HASH, hash) ;
-		row				= replaced( std::move( row), RECORD_CLAIM_HASH, hash) ;
-		row				= replaced( std::move( row), "\"valueBytes\":1234",
-								   "\"valueBytes\":" + std::to_string( zip.size())) ;
-		row				= replaced( std::move( row), "drivers/fixture.inf", "fixture.inf") ;
-		row				= replaced( std::move( row), "{11111111-2222-3333-4444-555555555555}",
-								   "{4d36e978-e325-11ce-bfc1-08002be10318}") ;
-		row				= replaced( std::move( row), "Fixture.NTamd64", "Models.NTamd64") ;
-		return replaced( std::move( row),
-						"fixture.inf\",\"evidenceSha256\":\"" + std::string{RECORD_EVIDENCE_HASH},
-						"fixture.inf\",\"evidenceSha256\":\"" + recordDigest( key, inf)) ;
-	} ;
-	// Catalog側の元レコードと起点の全申告を同じ取得元へ結びます
-	const auto atCatalog = []( std::string raw) {
-		// 同一原行内にある各URLを一度ずつ同じ架空のCatalog配布へ移します
-		while( raw.find( "vendor.example") != raw.npos) {
-			raw = replaced( std::move( raw), "vendor.example", "www.catalog.update.microsoft.com") ;
-		}
-
-		return raw ;
-	} ;
 	const auto base =
 		// 旧本文の一件です
-		record( "fixture-base", "fixture-source", baseZip, baseInf) ;
-	auto catalog = atCatalog(
-		// 追加欄の対象行です
-		record( "fixture-catalog", "catalog-source", catalogZip, catalogInf)) ;
-	catalog = replaced( std::move( catalog), "driver-index-record-v2", "driver-index-record-v3") ;
-	catalog.pop_back() ;
-	catalog +=
-		R"json(,"catalogHardwareScope":{"detailsUrl":"https://www.catalog.update.microsoft.com/ScopedViewInline.aspx?updateid=11111111-2222-4333-8444-555555555555","detailsSha256":")json" +
-		std::string{RECORD_EVIDENCE_HASH} +
-		R"json(","observedAtUtc":"2026-10-10T02:00:00Z","packageHardwareIds":["testbus\\synth_0001"]}})json" ;
+		catalogFixtureArchiveRecord( key, "fixture-base", "fixture-source", baseZip, baseInf) ;
+	const auto catalog =
+		catalogFixtureScope( catalogFixtureArchiveRecord( key, "fixture-catalog", "catalog-source",
+														catalogZip, catalogInf),
+							R"(testbus\\synth_0001)") ;	// 既存の公式Catalog追加欄の元行です
 	const auto expiry = NOW + std::chrono::minutes{1} ;	// 追加欄のうち最も短い元期限です
 	const auto early =
-		replaced( atCatalog( record( "fixture-short", "catalog-source", baseZip, baseInf)),
+		replaced( catalogFixtureOrigin( catalogFixtureArchiveRecord(
+					 key, "fixture-short", "catalog-source", baseZip, baseInf)),
 				 "2026-10-12T03:00:00Z",
 				 "2026-10-11T06:01:00Z") ;	// この対象条件のない行だけが追加欄の期限を決めます
 	const auto baseIndex =
 		// 署名集計は本文一件だけです
 		descriptorIndex( recordSource(), recordEntry( key, base)) ;
 	const auto supplemental =
-		replaced( descriptorIndex( atCatalog( recordSource( "catalog-source")),
+		replaced( descriptorIndex( catalogFixtureOrigin( recordSource( "catalog-source")),
 								 recordEntry( key, early) + "," + recordEntry( key, catalog)),
 				 "driver-index-records-v2",
 				 "driver-index-records-supplement-v1") ;	// 非対象行を先頭に置きます
@@ -7501,6 +8797,249 @@ void testCatalogSupplementConsumer( TestContext &context, const RamKey &key)
 	runCatalogSupplementConsumerScan(
 		context, std::shared_ptr<SignedIndexStore>{std::move( opened.store)}, NOW, expiry, baseZip,
 		catalogZip, key.digest( baseIndex), key.digest( supplemental)) ;
+
+	auto older = catalog ;	// 同じ公開ID、INF、取得元の人工CABです
+	// 元経路と配布ファイル名の両方をCABへ揃えます
+	while( older.find( ".zip") != older.npos) {
+		older = replaced( std::move( older), ".zip", ".cab") ;
+	}
+
+	older			  = replaced( std::move( older), "\"format\":\"ZIP\"", "\"format\":\"CABINET\"") ;
+	older			  = replaced( std::move( older), "application/zip", "application/octet-stream") ;
+	const auto source = catalogFixtureOrigin( recordSource( "catalog-source")) ;	// 最初の元取得先です
+	const auto renewedSource = catalogFixtureOrigin(
+		// 同じページの再確認に割り当てた別元IDです
+		recordSource( "catalog-renewed-source")) ;
+	const auto renewedExpiry = std::chrono::sys_days{std::chrono::year{2026} / 10 / 12} +
+							   std::chrono::hours{3} ;	// 両元確認が宣言する実期限です
+	// 取得条件を変えずに再確認した場合と取得上限が変わった場合を比較します
+	for( const bool sameDistribution : {true, false}) {
+		auto newer =
+			// 同じCABの再確認です
+			replaced( older, "catalog-source", "catalog-renewed-source") ;
+		// 原成功と取得証拠の時刻だけを後へ進めます
+		while( newer.find( "2026-10-10T03:00:00Z") != newer.npos) {
+			newer = replaced( std::move( newer), "2026-10-10T03:00:00Z", "2026-10-10T04:00:00Z") ;
+		}
+
+		// 同じ公式詳細を別時刻に読み、同じ対象を含む原応答が更新された観測です
+		newer =
+			replaced( std::move( newer), "\"detailsSha256\":\"" + std::string{RECORD_EVIDENCE_HASH},
+					 "\"detailsSha256\":\"" + std::string( 64U, 'c')) ;
+		newer = replaced( std::move( newer), "2026-10-10T02:00:00Z", "2026-10-10T03:00:00Z") ;
+
+		// 別条件の対照も単独では元配布を許可できる有効な上限です
+		if( !sameDistribution) {
+			newer = replaced( std::move( newer), "134217728", "134217727") ;
+		}
+
+		const auto extraBody =
+			replaced( descriptorIndex( source + "," + renewedSource,
+									 recordEntry( key, older) + "," + recordEntry( key, newer)),
+					 "driver-index-records-v2",
+					 "driver-index-records-supplement-v1") ;	// 署名する二つの元行です
+		const auto renewedGzip =
+			// 本文と追加欄を同じ原署名で覆います
+			assetWithExtra(
+				assetGzip( baseIndex),
+				assetSupplementFrame( key, baseIndex, assetGzip( extraBody), renewedExpiry)) ;
+		const auto legacyManifest = assetManifest(
+			key, renewedGzip, false, recordQuality( {1U, 1U, 0U, 1U, 0U})) ;	// 同じ親GZipの元v1です
+		const auto legacy = replaced( legacyManifest.data().manifestBytes, "2026-10-25T05:00:00Z",
+									 "2026-10-12T03:00:00Z") ;	// 両版共通の元期限です
+		auto	   raw	  = replaced( legacy, "driver-index-manifest-v1",
+									 "driver-index-manifest-v2") ;	// 公開Catalog用途のv2です
+		raw				  = replaced( std::move( raw), "index-v1-", "index-v2-") ;
+		raw.pop_back() ;
+		raw += ",\"legacyManifestSha256\":\"" + recordDigest( key, legacy) + "\"}" ;
+		const auto wire			   = envelope( raw, key.sign( raw)) ;	// 実際の読取り境界へ渡す署名です
+		const auto renewedManifest = signed_index_detail::authenticateWithTrustKeys(
+			wire, NOW, std::nullopt, trust) ;	// v2の元認証です
+		// 署名不成立では元Catalog領域を検査しません
+		if( !renewedManifest.manifest) {
+			throw std::runtime_error( "Catalog renewed manifest authentication") ;
+		}
+
+		const auto renewedBytes =
+			// 元署名の配布です
+			authenticateIndexAssetBytes( *renewedManifest.manifest, renewedGzip, NOW) ;
+		// 圧縮や外側署名の失敗を候補の集約結果に数えません
+		if( !renewedBytes.receipt) {
+			throw std::runtime_error( "Catalog renewed asset authentication") ;
+		}
+
+		const auto renewedBody = readSignedIndexRecords( *renewedBytes.receipt, NOW) ;	// 同じ本文です
+		auto	   renewedStore =
+			// 試験専用の保存先です
+			signed_index_store_detail::Access::createIsolated( trust) ;
+		// 元署名を通常の同じストアで再認証できる場合だけ検索を起動します
+		if( !renewedBody.receipt || !renewedStore.store ||
+		   !renewedStore.store->commit( *renewedBody.receipt, wire, renewedGzip, NOW).snapshot) {
+			throw std::runtime_error( "Catalog renewed isolated commit") ;
+		}
+
+		runCatalogRenewedConsumerScan(
+			context, std::shared_ptr<SignedIndexStore>{std::move( renewedStore.store)}, NOW,
+			catalogZip, older, newer, sameDistribution) ;
+	}
+
+	const auto shortInf = replaced( catalogInf, "Fixture Device",
+								   "Short Catalog fixture device") ;	// 別の原INFと配布物です
+	// 期限以外の拒否を避け、短い行にも同じ形式の検査用ZIPを使います
+	const auto shortZip = normalWorkerDriverZip( false, nullptr, {}, true, 0U, 0U, shortInf) ;
+	// Catalog側の元対象を共有しても、ハッシュと期限を独立に持つ二行にします
+	auto	   shortCatalog = catalogFixtureOrigin(
+		  catalogFixtureArchiveRecord( key, "fixture-short", "catalog-source", shortZip, shortInf)) ;
+	shortCatalog =
+		replaced( std::move( shortCatalog), "driver-index-record-v2", "driver-index-record-v3") ;
+	shortCatalog =
+		replaced( std::move( shortCatalog), "2026-10-12T03:00:00Z", "2026-10-11T06:01:00Z") ;
+	shortCatalog.pop_back() ;
+	shortCatalog += catalog.substr( catalog.find( ",\"catalogHardwareScope\":")) ;
+	shortCatalog = replaced( std::move( shortCatalog), "11111111-2222-4333-8444-555555555555",
+							"22222222-3333-4444-8555-666666666666") ;
+	const auto catalogOnly = replaced(
+		descriptorIndex( catalogFixtureOrigin( recordSource( "catalog-source")),
+						recordEntry( key, shortCatalog) + "," + recordEntry( key, catalog)),
+		"driver-index-records-v2", "driver-index-records-supplement-v1") ;	// 二行のCatalog専用欄です
+	const auto pairedGzip = assetWithExtra(
+		assetGzip( baseIndex), assetSupplementFrame( key, baseIndex, assetGzip( catalogOnly),
+												   expiry)) ;	// 両版の全原転送byteです
+	const auto original = assetManifest( key, pairedGzip, false,
+										// 既存fixtureの資産名と集計です
+										recordQuality( {1U, 1U, 0U, 1U, 0U})) ;
+	const auto legacyRaw =
+		replaced( original.data().manifestBytes, "2026-10-25T05:00:00Z",
+				 "2026-10-12T03:00:00Z") ;	// 版1の本文と版2の全欄で一致する最長元期限です
+	// 同じGZipを指し、旧原マニフェストに結び付く版2の署名対象です
+	auto independentRaw =
+		replaced( legacyRaw, "driver-index-manifest-v1", "driver-index-manifest-v2") ;
+	independentRaw = replaced( std::move( independentRaw), "index-v1-", "index-v2-") ;
+	independentRaw.pop_back() ;
+	independentRaw += ",\"legacyManifestSha256\":\"" + recordDigest( key, legacyRaw) + "\"}" ;
+	const std::array<std::string_view, 3U> rows{base, shortCatalog,
+												catalog} ;	// 元の欄順と各原行です
+	const auto longExpiry = std::chrono::sys_days{std::chrono::year{2026} / 10 / 12} +
+							std::chrono::hours{3} ;	// 長い行と署名全体の期限です
+	// 両署名を個別の隔離ストアへ保存し、版ごとの通常入口で比較します
+	for( const bool independent : {false, true}) {
+		const auto &raw	 = independent ? independentRaw : legacyRaw ;	// 指定版の署名対象原文です
+		const auto	wire = envelope( raw, key.sign( raw)) ;				// 改変していない原署名envelopeです
+		// 指定版の署名全体を再認証します
+		const auto	pairedManifest =
+			signed_index_detail::authenticateWithTrustKeys( wire, NOW, std::nullopt, trust) ;
+		// 署名が成立しない場合は後続の期限試験へ進みません
+		if( !pairedManifest.manifest) {
+			throw std::runtime_error( "Catalog expiry paired manifest authentication") ;
+		}
+
+		DRIVERCRATE_EXPECT(
+			context,
+			pairedManifest.manifest->data().expiresAtUtc == longExpiry &&
+				pairedManifest.manifest->data().asset.sha256 == original.data().asset.sha256 &&
+				pairedManifest.manifest->data().legacyManifestSha256 ==
+					(independent ? std::optional{key.digest( legacyRaw)} : std::nullopt)) ;
+		// 両版とも同じ転送byteと全体ハッシュを認証します
+		const auto packed = authenticateIndexAssetBytes( *pairedManifest.manifest, pairedGzip, NOW) ;
+		// 原転送byteの認証成功を確認してから本文を読みます
+		if( !packed.receipt) {
+			throw std::runtime_error( "Catalog expiry paired asset authentication") ;
+		}
+
+		const auto body = readSignedIndexRecords( *packed.receipt, NOW) ;	// 両版の共通本文です
+		auto	   pairedStore =
+			// 版ごとの隔離ストアです
+			signed_index_store_detail::Access::createIsolated( trust) ;
+		// 通常スキャンには保存が成立した元署名だけを渡します
+		if( !body.receipt || !pairedStore.store ||
+		   !pairedStore.store->commit( *body.receipt, wire, pairedGzip, NOW).snapshot) {
+			throw std::runtime_error( "Catalog expiry paired isolated commit") ;
+		}
+
+		auto owned = std::shared_ptr<SignedIndexStore>{	// 同じ認証済み親を試験ごとに読戻します
+													   std::move( pairedStore.store)} ;
+		runCatalogIndependentExpiryScan( context, owned, independent, expiry, longExpiry, catalogZip,
+										rows) ;
+		std::optional<AuthenticatedAsusModelZipIndex> sharedAsus ;	// 同じ親の認証済み機種別索引です
+#ifdef DRIVERCRATE_ASUS_MODEL_ZIP_INDEX_TESTS
+		// 通常検索用の同じ親v2へ、元時刻が異なる機種別二行を結びます
+		if( independent) {
+			const auto makeRow = [&]( const std::string_view			family,
+									 const std::chrono::sys_seconds observed) {
+				auto row =
+					asusModelZipRecord( key, recordDigest( key, family), observed,
+									   "1.2.3.10") ;	// 有限の閉形式と原個別期限を持つ人工元行です
+				row = replaced( std::move( row), "A42DB515-33F0-46F1-944D-723E5621F8E4",
+							   "4d36e978-e325-11ce-bfc1-08002be10318") ;
+				return replaced( std::move( row), R"(PCI\\VEN_FFFF&DEV_0010)",
+								R"(TESTBUS\\SYNTH_0001)") ;
+			} ;
+			const std::array asusRows{
+				makeRow( "ASUS expired consumer", expiry - std::chrono::days{8}),
+				makeRow( "ASUS valid consumer",
+						NOW - std::chrono::days{1})} ;	// 同じWindowsを対象とする別取得系列です
+			const auto assembled =
+				// 元行を両方保持します
+				mergeAsusModelZipIndex( nullptr, asusRows, NOW, NOW) ;
+			const auto generation =
+				// 同じ親の公開世代です
+				pairedManifest.manifest->data().generation ;
+			const auto asusBody = assembled ? encodeAsusModelZipIndex( generation, *assembled)
+											: std::nullopt ;	// 元行の署名用本文です
+			// 元本文を作れなかった場合は端末不一致の成功へ読み替えません
+			if( !asusBody) {
+				throw std::runtime_error( "ASUS consumer fixture assembly failed") ;
+			}
+
+			const auto asusGzip = assetGzip( *asusBody) ;	// 同じ原JSONの圧縮原バイトです
+			const auto side		= asusModelZipManifest(
+				recordDigest( key, raw), recordDigest( key, assetText( pairedGzip)),
+				recordDigest( key, assetText( asusGzip)), asusGzip.size(), asusRows.size(),
+				generation) ;	// 同じ親の原二hashを署名します
+			const auto signature = signed_index_detail::authenticateAsusModelZipIndexWithTrustKeys(
+				envelope( side, key.sign( side)), *packed.receipt, NOW,
+				trust) ;	// 同じ試験鍵の実署名です
+			const auto signedIndex =
+				signature.manifest
+					? authenticateAsusModelZipIndex( *signature.manifest, asusGzip, NOW)
+					: std::nullopt ;	// 本文認証後だけ端末へ渡します
+			// 署名・本文の不成立を端末照合の合格に数えません
+			if( !signedIndex) {
+				throw std::runtime_error( "ASUS consumer fixture authentication failed") ;
+			}
+
+			runAsusModelZipConsumerScan( context, owned, *signedIndex, expiry, catalogZip) ;
+			sharedAsus = *signedIndex ;
+		}
+#endif
+		// 親v2の通常本文と二件のDCを保ったまま、別の元配布組を含む子を検査します
+		if( independent) {
+			const auto separateInf = replaced( catalogInf, "Fixture Device",
+											  "Separate Catalog fixture device") ;	// 子だけのINFです
+			const auto separateZip = normalWorkerDriverZip( false, nullptr, {}, true, 0U, 0U,
+														   separateInf) ;	// 既公開とは別の元配布です
+			const auto separate	   = catalogFixtureScope(
+				   catalogFixtureArchiveRecord( key, "fixture-separate", "catalog-source", separateZip,
+											   separateInf),
+				   R"(testbus\\synth_0001)") ;	// 親DCとは元配布のハッシュが異なる一組です
+			const auto shortSeparateInf =
+				replaced( separateInf, "Separate Catalog",
+						 "Short separate Catalog") ;	// 子のもう一つのINFです
+			const auto shortSeparateZip =
+				normalWorkerDriverZip( false, nullptr, {}, true, 0U, 0U,
+									  shortSeparateInf) ;	// 短期限の独立配布物です
+			const auto shortSeparate =
+				replaced( catalogFixtureScope( catalogFixtureArchiveRecord(
+												 key, "fixture-separate-short", "catalog-source",
+												 shortSeparateZip, shortSeparateInf),
+											 R"(testbus\\synth_0001)"),
+						 "2026-10-12T03:00:00Z",
+						 "2026-10-11T06:01:00Z") ;	// 元の短い期限ちょうどの照合用です
+			testCatalogOverflowIndexBody( context, key, trust, *body.receipt, pairedGzip, separate,
+										 shortSeparate, catalog, owned, expiry, separateZip,
+										 sharedAsus ? &*sharedAsus : nullptr) ;
+		}
+	}
 }
 
 //------------------------------------------------------------------------------
@@ -8437,6 +9976,55 @@ void expectLookupRelations( TestContext &context, const IndexRecordLookupResult 
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 独立SoftwareComponentの原INFと元IDを通常署名索引へ結合します
+ * @param[in,out] context 通常取得準備の検証結果を集計します
+ * @note 実機固有の情報を使わず、人工ZIPと隔離storeだけを使用します
+ */
+//------------------------------------------------------------------------------
+static void testSignedIndexIndependentComponentBinding( TestContext &context)
+{
+	constexpr std::string_view INF =	// 既にpresentの一台に対応する標準単一INFです
+		"[Version]\r\nSignature=\"$Windows NT$\"\r\nClass=SoftwareComponent\r\n"
+		"ClassGuid={5c4c3332-344d-483c-8739-259e934c9cc8}\r\nProvider=Fixture Vendor\r\n"
+		"DriverVer=10/11/2026,1.0.0.0\r\nCatalogFile=fixture.cat\r\n"
+		"[Manufacturer]\r\nVendor=Models,NTamd64\r\n[Models.NTamd64]\r\n"
+		"Component=Install,SWC\\SYNTH_INDEPENDENT\r\n"
+		"[Install.NT]\r\nCopyFiles=Files\r\n[Install.NT.Services]\r\nAddService=,2\r\n"
+		"[Files]\r\nfixture.sys\r\n[DestinationDirs]\r\nFiles=13\r\n"
+		"[SourceDisksNames]\r\n1=fixture,,,\r\n[SourceDisksFiles]\r\nfixture.sys=1\r\n" ;
+	const auto zip =
+		// 独立した単一INFの原配布です
+		normalWorkerDriverZip( false, nullptr, {}, true, 0U, 0U, INF) ;
+	RamKey key ;	// 人工索引のためだけの非永続鍵です
+	key.generate( 3072U) ;
+	const auto hash = recordDigest( key, zip) ;	// 申告・計算済みの両方を元ZIPへ結合します
+	// 人工公開レコードを同じ元ZIP、版、クラスと完全Hardware IDに結合します
+	auto raw = descriptorRecord( descriptorFixture(), distributionRecord( "independent-component",
+																		true, "CONTENT_INSPECTED")) ;
+	raw		 = replaced( std::move( raw), RECORD_CLAIM_HASH, hash) ;
+	raw		 = replaced( std::move( raw), RECORD_CLAIM_HASH, hash) ;
+	raw		 = replaced( std::move( raw), "\"valueBytes\":1234",
+						"\"valueBytes\":" + std::to_string( zip.size())) ;
+	raw		 = replaced( std::move( raw), "{11111111-2222-3333-4444-555555555555}",
+						"{5c4c3332-344d-483c-8739-259e934c9cc8}") ;
+	raw		 = replaced( std::move( raw), "drivers/fixture.inf", "fixture.inf") ;
+	raw		 = replaced( std::move( raw), "Fixture.NTamd64", "Models.NTamd64") ;
+	raw		 = replaced( std::move( raw), "1.2.3.4", "1.0.0.0") ;
+	raw		 = replaced( std::move( raw), "2026-10-01", "2026-10-11") ;
+	raw		 = replaced( std::move( raw), R"json(TESTBUS\\SYNTH_0001)json",
+						R"json(SWC\\SYNTH_INDEPENDENT)json") ;
+	raw		 = replaced( std::move( raw),
+						"\"evidenceUrl\":\"https://vendor.example/fixture.inf\",\"evidenceSha256\":\"" +
+							std::string{RECORD_EVIDENCE_HASH},
+						"\"evidenceUrl\":\"https://vendor.example/fixture.inf\",\"evidenceSha256\":\"" +
+							recordDigest( key, INF)) ;
+	std::shared_ptr<SignedIndexStore> store ;	// 原署名論理をそのまま通常workerへ通します
+	static_cast<void>( lookupSnapshot( key, raw, 1U, &store)) ;
+	runIndependentComponentConsumerBinding( context, store, NOW, zip) ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 実署名・gzip・schema・隔離commit／reloadから公開ID照合seamを検査します
  * @param[in,out] context 共通unit assertion集計先
  * @note Fake resolverを使用し、実端末適合・通常worker／UI・取得導入へ接続しません
@@ -8936,6 +10524,7 @@ void runSignedIndexRecordLookupTests( TestContext &context)
 	static_cast<void>( lookupSnapshot( key, inspectedBindingRaw, 1U, &bindingStore)) ;
 	runNormalSignedIndexCandidateBindingTests( context, bindingStore, NOW, driverZip) ;
 	runSignedIndexDeclarativeClassBindingTests( context) ;
+	testSignedIndexIndependentComponentBinding( context) ;
 	std::string netInf ;											// 別classの原INFです
 	const auto	netZip	= normalWorkerDriverZip( true, &netInf) ;	// 別classの非空通常INFです
 	const auto	netHash = recordDigest( key, netZip) ;				// 真署名recordを実原byteへ固定します
@@ -9611,6 +11200,60 @@ void runSignedIndexSupplementFixtureTests( TestContext				  &context,
 		std::cout << "SUPPLEMENT_FIXTURE recordSha256=" << recordDigest( key, record.originalBytes)
 				  << " ids=" << record.publishedIdentityEvidence.pnpIds.size() << '\n' ;
 		DRIVERCRATE_EXPECT( context, record.recordSha256 == key.digest( record.originalBytes)) ;
+	}
+
+	// 収集で未署名候補を検査する側の元マニフェスト読取り結果
+	const auto nativeManifest = signed_index_detail::decodeIndexManifestData( raw, keyId, now) ;
+	// 共通文法で元マニフェストが読めない場合は収集側の比較を中止します
+	if( !nativeManifest.data) {
+		throw std::runtime_error( "unsigned supplement fixture manifest invalid") ;
+	}
+
+	// 収集側が受け取る同じ原圧縮物を元ハッシュと照合した結果
+	const auto nativeAsset = signed_index_detail::decodeIndexAssetData(
+		*nativeManifest.data, std::as_bytes( std::span{compressed}), now) ;
+	// 原圧縮物を検証できないときは後続で展開本文を借用しません
+	if( !nativeAsset.data) {
+		throw std::runtime_error( "unsigned supplement fixture asset invalid") ;
+	}
+
+	// 同じ圧縮物から収集側のcodecで読み取った通常本文の結果
+	const auto nativeBase = signed_index_detail::decodeIndexRecordsData(
+		*nativeManifest.data, nativeAsset.data->expanded, now) ;
+	// 未署名候補の本文が成立しない場合は追加欄との比較を中断します
+	if( !nativeBase.data) {
+		throw std::runtime_error( "unsigned supplement fixture base records invalid") ;
+	}
+
+	const auto native = signed_index_detail::validateNativeSupplementCandidateData(
+		*nativeManifest.data, *nativeAsset.data, *nativeBase.data,
+		now) ;	// 同じ実圧縮の未署名候補検査です
+	DRIVERCRATE_EXPECT( context,
+					   std::ranges::none_of( nativeBase.data->records,
+											signed_index_detail::indexRecordNeedsSupplement) &&
+						   std::ranges::all_of( supplement.records,
+											   signed_index_detail::indexRecordNeedsSupplement)) ;
+	std::cout << "SUPPLEMENT_FIXTURE nativeTransport=" << static_cast<int>( native.transportStatus)
+			  << " nativeStatus=" << static_cast<int>( native.status)
+			  << " nativeRecords=" << native.records.size() << '\n' ;
+	// 追加欄の方が先に失効する入力では、その期限で利用を停止することを確認します
+	if( transport.expiresAtUtc < nativeManifest.data->expiresAtUtc) {
+		DRIVERCRATE_EXPECT( context,
+						   native.transportStatus == IndexAssetSupplementStatus::BYTE_VALIDATED &&
+							   native.status == IndexRecordsStatus::SUPPLEMENT_EXPIRY_MISMATCH &&
+							   native.records.empty()) ;
+	} else {
+		DRIVERCRATE_EXPECT(
+			context,
+			native.transportStatus == IndexAssetSupplementStatus::BYTE_VALIDATED &&
+				native.status == IndexRecordsStatus::SCHEMA_VALIDATED &&
+				native.sources == supplement.sources &&
+				std::ranges::equal( native.records, supplement.records, std::ranges::equal_to{},
+								   &IndexDistributionRecord::originalBytes,
+								   &IndexDistributionRecord::originalBytes) &&
+				std::ranges::equal( native.records, supplement.records, std::ranges::equal_to{},
+								   &IndexDistributionRecord::recordSha256,
+								   &IndexDistributionRecord::recordSha256)) ;
 	}
 
 	// 同じreceiptで元期限の到達を検査します
@@ -10443,6 +12086,7 @@ void runSignedIndexNormalBindingControl( TestContext &context)
 	std::shared_ptr<SignedIndexStore> store ;
 	static_cast<void>( lookupSnapshot( key, raw, 1U, &store)) ;
 	runNormalSignedIndexCandidateBindingTests( context, store, NOW, zip) ;
+	testSignedIndexIndependentComponentBinding( context) ;
 }
 
 //------------------------------------------------------------------------------

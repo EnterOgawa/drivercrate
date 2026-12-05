@@ -2,7 +2,7 @@
 /**
  * @file official_acquisition_tests.cpp
  * @brief 公式file検査用取得境界単体試験実装
- * @version 01.34.01
+ * @version 01.35.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -74,6 +74,7 @@
  * Ver.01.33.00 Shunji Ogawa  2026/11/27  署名した二段規約の送信順と失効分岐を回帰
  * Ver.01.34.00 Shunji Ogawa  2026/11/27  非実行配布の共通形式選択と再照合を回帰
  * Ver.01.34.01 Shunji Ogawa  2026/11/28  内部候補fixtureを通常unitの構成へ限定
+ * Ver.01.35.00 Shunji Ogawa  2026/11/29  機種別ZIPの公開URLとCDN二段符号化を回帰
  * </pre>
  *
  * @note Fake transportとcost readerを使用し、実network、実driver、実installへ依存せず検査用取得状態を検証します
@@ -2796,6 +2797,54 @@ void runAsusCdnTokenTests( TestContext &context)
 	// 不正文脈から使える要求を残さない
 	for( const auto &value : badPlan) {
 		DRIVERCRATE_EXPECT( context, makeAsusAnonymousCdnPost( value, post) != 0 && !post.valid()) ;
+	}
+
+	const OfficialAnonymousCdnPlan zipPlan{
+		L"Fixture Board X-1", L"/pub/ASUS/USB/fixture.zip", L"asus",
+		AsusAnonymousCdnPurpose::MODEL_DRIVER_ZIP} ;	// 空白を持つ架空の機種別ZIP
+	const std::wstring_view zipUrl =
+		L"https://dlcdnta.asus.com/pub/ASUS/USB/fixture.zip?model=Fixture%20Board%20X-1" ;	// 一段目の期待値
+	DRIVERCRATE_EXPECT( context, asusAnonymousCdnCanonicalUrl( zipPlan) == zipUrl) ;
+	DRIVERCRATE_EXPECT( context, makeAsusAnonymousCdnPost( zipPlan, post) == 0 && post.valid()) ;
+	DRIVERCRATE_EXPECT( context, post.url() ==
+									L"https://cdnta.asus.com/api/v1/TokenHQ?filePath="
+									L"https:%2F%2Fdlcdnta.asus.com%2Fpub%2FASUS%2FUSB%2Ffixture.zip"
+									L"%3Fmodel%3DFixture%2520Board%2520X-1&systemCode=asus") ;
+	OfficialAnonymousCdnResolution zipResolved ;	// ZIPの元公開URLに結ぶ架空の解決結果
+	DRIVERCRATE_EXPECT(
+		context,
+		parseAsusAnonymousCdnResponse( prefix + L"2000000000}}", zipPlan, zipResolved) == 0 &&
+			zipResolved.expiresUtcSeconds == 2000000000U &&
+			matchesAsusAnonymousCdnTarget( zipPlan, zipResolved.target.view(),
+										  zipResolved.expiresUtcSeconds)) ;
+	DRIVERCRATE_EXPECT( context, zipResolved.target.view().starts_with( zipUrl) &&
+									zipResolved.target.view().substr( zipUrl.size()) ==
+										L"&Signature=a-Z_9~&Expires=2000000000&Key-Pair-Id=K12") ;
+	DRIVERCRATE_EXPECT(
+		context, !matchesAsusAnonymousCdnTarget(
+					 zipPlan,
+					 L"https://dlcdnta.asus.com/pub/ASUS/USB/fixture.zip?model=Fixture+Board+X-1"
+					 L"&Signature=a-Z_9~&Expires=2000000000&Key-Pair-Id=K12",
+					 zipResolved.expiresUtcSeconds)) ;
+	const auto zipPurpose = zipPlan.purpose ;	// 閉じたZIPの文脈を負例にも明示します
+	const std::array<OfficialAnonymousCdnPlan, 8U> badZipPlans{{
+		{zipPlan.model, zipPlan.path, zipPlan.systemCode},
+		{L" Fixture Board", zipPlan.path, zipPlan.systemCode, zipPurpose},
+		{L"Fixture Board ", zipPlan.path, zipPlan.systemCode, zipPurpose},
+		{L"Fixture%20Board", zipPlan.path, zipPlan.systemCode, zipPurpose},
+		{L"Fixture Board&Version=1", zipPlan.path, zipPlan.systemCode, zipPurpose},
+		{L"Fixture\tBoard", zipPlan.path, zipPlan.systemCode, zipPurpose},
+		{zipPlan.model, plan.path, zipPlan.systemCode, zipPurpose},
+		{zipPlan.model, L"/pub/ASUS/USB/../fixture.zip", zipPlan.systemCode, zipPurpose},
+	}} ; // 用途違い・元値の変形・別形式・パス変更の負例です
+	// 不正な文脈では公開URL・要求・解決結果のいずれも生成しません
+	for( const auto &value : badZipPlans) {
+		DRIVERCRATE_EXPECT( context, asusAnonymousCdnCanonicalUrl( value).empty() &&
+										makeAsusAnonymousCdnPost( value, post) != 0 &&
+										!post.valid() &&
+										parseAsusAnonymousCdnResponse( prefix + L"2000000000}}",
+																	  value, zipResolved) != 0 &&
+										zipResolved.target.empty()) ;
 	}
 
 	std::cout << "Anonymous CDN protocol: COM-only MTA, real HTTP: 0\n" ;

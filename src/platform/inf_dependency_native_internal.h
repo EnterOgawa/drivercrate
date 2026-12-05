@@ -2,7 +2,7 @@
 /**
  * @file inf_dependency_native_internal.h
  * @brief 同worker内の完全な低位依存API表を隔離して所有します
- * @version 01.04.00
+ * @version 01.06.00
  * @date 2026/10/13
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -29,6 +29,8 @@
  * Ver.01.02.00 Shunji Ogawa  2026/11/21  起動グループ順序の読み取りを完全APIへ追加
  * Ver.01.03.00 Shunji Ogawa  2026/11/22  保護された仮想Wi-Fi INFの同期読取りを接続
  * Ver.01.04.00 Shunji Ogawa  2026/11/23  イベント資源の明示コピー先を両方のINF読取りで共有
+ * Ver.01.05.00 Shunji Ogawa  2026/11/29  PCI ASPM二段委譲の元graph照合を追加
+ * Ver.01.06.00 Shunji Ogawa  2026/12/03  Windows標準音声INFの固定読取り契約を追加
  * </pre>
  */
 //------------------------------------------------------------------------------
@@ -46,6 +48,7 @@
 #include <string>
 #include <string_view>
 namespace drivercrate {
+struct InfDependencyEdge ;
 struct InfDependencyNativeResult ;
 struct StorageLoadOrder ;
 
@@ -61,6 +64,23 @@ struct StorageLoadOrder ;
 [[nodiscard]] bool hasExplicitStorageEventCopyDestination( HINF inf, const std::wstring &list) ;
 }
 namespace drivercrate::inf_dependency_native_detail {
+//------------------------------------------------------------------------------
+/**
+ * @brief 一選択のPCI ASPMに必要な四つの元参照を全解決辺へ照合する
+ * @param[in] edges 元名・由来・解決状態を維持した同じ選択の全参照
+ * @param[in] root 公式配布の元基本INFの非零ID
+ * @param[in] machine 正規Windowsのmachine.infの非零ID
+ * @param[in] pci 正規Windowsのpci.infの非零ID
+ * @param[in] selectedInstallSection 同じ元基本INFから選択された実導入節
+ * @return 全四参照が一意に対応し他の参照がない場合true
+ * @note 文書資格と参照先の元行は別途検査する。機器の設定や導入権限は変更しない
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool matchesScopedNetPciAspmReferences( std::span<const InfDependencyEdge> edges,
+													 std::uint64_t root, std::uint64_t machine,
+													 std::uint64_t	   pci,
+													 std::wstring_view selectedInstallSection) ;
+
 /** @brief 署名・OS・対応Storeを一括で置換する完全な同期表です */
 struct Api {
 	/// 同一観測のOS versionとnative architectureです
@@ -135,6 +155,20 @@ private:
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] NativeError inspectProtectedWifiBusInf(
+	const OfficialDownloadWorkspace								 &workspace,
+	const std::function<NativeError( const std::wstring &, std::wstring_view,
+									std::span<const std::byte>)> &inspect) ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Windows標準のwdmaudio.infを署名・保護・対応Driver Storeへ結合して読み取ります
+ * @param[in] workspace 同じ元パッケージを所有する保護領域です
+ * @param[in] inspect 元INFの位置、対応Storeの位置、署名済み元バイトを同期の間だけ借用します
+ * @return 正規INBOXの全照合と読取り後の再確認が成立した場合0、その他は元HRESULTです
+ * @note System32の同名INF、署名の変化、Store対応先の変化を拒否します。導入は行いません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError inspectProtectedAudioInf(
 	const OfficialDownloadWorkspace								 &workspace,
 	const std::function<NativeError( const std::wstring &, std::wstring_view,
 									std::span<const std::byte>)> &inspect) ;

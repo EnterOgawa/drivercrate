@@ -2,7 +2,7 @@
 /**
  * @file official_zip.cpp
  * @brief 公式ZIP package安全展開実装
- * @version 01.02.00
+ * @version 01.03.00
  * @date 2026/09/03
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -36,6 +36,7 @@
  * Ver.01.01.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.01.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.02.00 Shunji Ogawa  2026/11/22  規約メンバーの一件展開と原バイト照合を追加
+ * Ver.01.03.00 Shunji Ogawa  2026/11/30  指定EXE一件の事前検査と有界ストリーム展開を追加
  * </pre>
  *
  * @note ZIP metadataを全件検証してから、CRC検証付きstream展開を行います。Archive名を絶対pathへ直接連結せず、保護workspace境界を再検証します
@@ -54,6 +55,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <new>
@@ -70,14 +73,16 @@ namespace {
 // 定数定義
 //------------------------------------------------------------------------------
 
-constexpr std::size_t MAXIMUM_ARCHIVE_PATH_BYTES	 = 160 ;			// 受理するentry相対pathの最大byte数
-constexpr std::size_t MAXIMUM_PATH_COMPONENT_BYTES	 = 96 ;				// 一path要素の最大byte数
-constexpr std::size_t MAXIMUM_NOTICE_BYTES			 = 64U * 1024U ;	// 規約メンバー一件の展開上限
-constexpr std::size_t MAXIMUM_NOTICE_STATEMENT_BYTES = 512U ;			// 規約指定文の原ASCII最大byte数
-constexpr mz_uint16	  UNIX_HOST_SYSTEM				 = 3 ;				// ZIP made-byのUnix識別値
-constexpr mz_uint32	  UNIX_FILE_TYPE_MASK			 = 0170000U ;		// Unix modeのfile type mask
-constexpr mz_uint32	  UNIX_REGULAR_FILE				 = 0100000U ;		// Unix modeの通常file type
-constexpr mz_uint32	  UNIX_DIRECTORY				 = 0040000U ;		// Unix modeのdirectory type
+constexpr std::size_t	MAXIMUM_ARCHIVE_PATH_BYTES	   = 160 ;			// 受理するentry相対pathの最大byte数
+constexpr std::size_t	MAXIMUM_PATH_COMPONENT_BYTES   = 96 ;			// 一path要素の最大byte数
+constexpr std::size_t	MAXIMUM_NOTICE_BYTES		   = 64U * 1024U ;	// 規約メンバー一件の展開上限
+constexpr std::size_t	MAXIMUM_NOTICE_STATEMENT_BYTES = 512U ;			// 規約指定文の原ASCII最大byte数
+constexpr std::uint64_t MAXIMUM_SELECTED_EXECUTABLE_BYTES =
+	2ULL * 1024ULL * 1024ULL * 1024ULL ;				// 指定EXE一件の展開上限
+constexpr mz_uint16 UNIX_HOST_SYSTEM	= 3 ;			// ZIP made-byのUnix識別値
+constexpr mz_uint32 UNIX_FILE_TYPE_MASK = 0170000U ;	// Unix modeのfile type mask
+constexpr mz_uint32 UNIX_REGULAR_FILE	= 0100000U ;	// Unix modeの通常file type
+constexpr mz_uint32 UNIX_DIRECTORY		= 0040000U ;	// Unix modeのdirectory type
 
 //------------------------------------------------------------------------------
 // 内部型定義
@@ -114,16 +119,83 @@ struct ParsedZipEntry {
 } ;
 
 /**
+ * @brief 同期ZIP検査中に最初の取消しを保持する
+ */
+struct ZipCancellation {
+	/// 呼出し中だけ借用する非blocking取消し照会。空の場合は未取消し
+	const std::function<bool()> &check ;
+	/// 明示取消しまたは照会の例外を保持し、以後の照会を止める
+	bool						 stopped{} ;
+
+	/**
+	 * @brief C callbackから例外を漏らさず取消しを照会する
+	 * @return 今回か以前に取消しが成立した場合はtrue
+	 */
+	[[nodiscard]] bool			 requested() noexcept
+	{
+		// 一度成立した取消しは以後の照会なしに保持する
+		if( !stopped && check) {
+			try {
+				stopped = check() ;
+			} catch( ...) {
+				// 照会不能のまま出力を成功させない
+				stopped = true ;
+			}
+		}
+
+		return stopped ;
+	}
+} ;
+
+/**
+ * @brief 取消し付きMiniz readerが同期中に借用する原ZIPと照会状態を保持する
+ */
+struct ZipReadContext {
+	/// コピーせずに参照するZIP原byte全体
+	std::span<const std::byte> archive ;
+	/// Readerより長く生存する取消し状態。通常入口ではnullptr
+	ZipCancellation			  *cancellation ;
+} ;
+
+/**
  * @brief 展開callbackが借用する出力handleと、連続書込み位置・最初の失敗を保持する
  */
 struct ExtractionContext {
 	/// Workspaceが所有権を呼出し側へ渡した出力handle
-	HANDLE		  file ;
+	HANDLE			 file ;
 	/// 次に受理する連続出力offset
-	std::uint64_t nextOffset ;
+	std::uint64_t	 nextOffset ;
 	/// Callback内で最初に発生したWin32 error
-	NativeError	  error ;
+	NativeError		 error ;
+	/// 事前検査で確定したこのfileの最大出力offset
+	std::uint64_t	 expectedBytes ;
+	/// 指定EXEの取消し状態。通常展開ではnullptr
+	ZipCancellation *cancellation ;
 } ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 書込み先へ原ZIPの指定範囲を供給する
+ * @param[in,out] opaque 同期中だけ借用するZipReadContext
+ * @param[in] offset 原ZIP内の入力offset
+ * @param[out] bytes Minizが用意した書込み先
+ * @param[in] byteCount 要求byte数
+ * @return 範囲全体を供給した場合はbyteCount。取消しや入力範囲不正は0
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] size_t readZipBytes( void *opaque, const mz_uint64 offset, void *bytes,
+								  const size_t byteCount) noexcept
+{
+	auto &context = *static_cast<ZipReadContext *>( opaque) ;	// Minizに登録した同期借用状態
+	// 取消し後の読み出しと原ZIPの外を参照する要求を拒否する
+	if( context.cancellation->requested() || offset > context.archive.size() ||
+	   byteCount > context.archive.size() - offset || byteCount == 0) {
+		return 0 ;
+	}
+
+	std::memcpy( bytes, context.archive.data() + static_cast<std::size_t>( offset), byteCount) ;
+	return byteCount ;
+}
 
 /**
  * @brief Miniz ZIP readerの終了処理を保証する
@@ -132,15 +204,27 @@ class ZipReader final {
 public:
 	//------------------------------------------------------------------------------
 	/**
-     * @brief Memory readerを初期化し、失敗状態もinstance内へ保持する
+     * @brief 原ZIPを借用するreaderと任意の取消し付きread callbackを初期化する
      *
      * @param[in] archive Reader存続中に有効なZIP全byte列
+     * @param[in] cancellation Reader存続中に有効な取消し状態。通常入口はnullptr
      */
 	//------------------------------------------------------------------------------
-	explicit ZipReader( const std::span<const std::byte> archive) noexcept
+	explicit ZipReader( const std::span<const std::byte> archive,
+					   ZipCancellation				   *cancellation = nullptr) noexcept
+		: readContext_{archive, cancellation}
 	{
 		mz_zip_zero_struct( &archive_) ;
-		initialized_ = mz_zip_reader_init_mem( &archive_, archive.data(), archive.size(), 0) != 0 ;
+		// 通常ZIPの入口では従来のmemory readerを使用する
+		if( cancellation == nullptr) {
+			initialized_ =
+				mz_zip_reader_init_mem( &archive_, archive.data(), archive.size(), 0) != 0 ;
+		} else {
+			// 格納形式でもMinizの有界読取りを経由させ、読取り・CRC間で停止可能にする
+			archive_.m_pRead	  = readZipBytes ;
+			archive_.m_pIO_opaque = &readContext_ ;
+			initialized_		  = mz_zip_reader_init( &archive_, archive.size(), 0) != 0 ;
+		}
 	}
 
 	//------------------------------------------------------------------------------
@@ -202,6 +286,8 @@ public:
 	}
 
 private:
+	/// 指定EXE入口でreaderに登録する原ZIPと取消し照会
+	ZipReadContext readContext_ ;
 	/// Destructorで終了するMiniz reader状態
 	mz_zip_archive archive_{} ;
 	/// `true`の場合だけreader終了処理を行う
@@ -500,12 +586,16 @@ private:
  * @param[in] policy Providerが固定した有限上限
  * @param[in,out] reader `archive`を参照する初期化済みreader
  * @param[out] entries 成功時の通常file一覧
+ * @param[in] selectedExecutable 空、または特別上限を適用する検証済みの完全一致EXE名
+ * @param[in,out] cancellation 指定EXE入口の取消し状態。通常入口はnullptr
  * @return 全entryが安全なら0、不正形式または上限違反はHRESULT
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] NativeError parseZipEntries( const std::span<const std::byte>	 archive,
 										  const OfficialZipExtractionPolicy &policy,
-										  ZipReader &reader, std::vector<ParsedZipEntry> &entries)
+										  ZipReader &reader, std::vector<ParsedZipEntry> &entries,
+										  const std::wstring_view selectedExecutable = {},
+										  ZipCancellation		 *cancellation		 = nullptr)
 {
 	entries.clear() ;
 	// 空 archive とゼロ・相互矛盾のある展開上限を事前検証で拒否する
@@ -538,6 +628,12 @@ private:
 		entries.reserve( entryCount) ;
 		// Central directoryの全entryを有限上限内で検証する
 		for( mz_uint index = 0; index < entryCount; ++index) {
+			// 全entry検証は取消し済みのまま継続しない
+			if( cancellation != nullptr && cancellation->requested()) {
+				entries.clear() ;
+				return nativeErrorFromWin32( ERROR_CANCELLED) ;
+			}
+
 			mz_zip_archive_file_stat status{} ;	// 現在entryのcentral directory情報
 			// Entry 情報の取得失敗、未対応・暗号化形式、危険な種別を拒否する
 			if( mz_zip_reader_file_stat( &zip, index, &status) == 0 || status.m_is_supported == 0 ||
@@ -588,13 +684,32 @@ private:
 				return error ;
 			}
 
+			// 指定EXE入口では選択外も中央情報とローカルヘッダーの整合を確認する
+			if( !selectedExecutable.empty() &&
+			   mz_zip_validate_file( &zip, index, MZ_ZIP_FLAG_VALIDATE_HEADERS_ONLY) == 0) {
+				entries.clear() ;
+				return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
+			}
+
 			// Directory entry は path 確認後に通常 file の展開量集計から除く
 			if( directory) {
 				continue ;
 			}
 
-			// 単一 file と累積展開量の上限を超える ZIP は一覧ごと拒否する
-			if( status.m_uncomp_size > policy.maximumSingleFileBytes ||
+			const bool selected =
+				// 一意な大文字小文字込みの相対名
+				relativePath == selectedExecutable ;
+			// 指定EXEの空データをMinizの早期成功へ渡さない
+			if( selected && (status.m_uncomp_size == 0 || status.m_comp_size == 0)) {
+				entries.clear() ;
+				return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
+			}
+
+			const std::uint64_t maximumSingleFileBytes =
+				selected ? MAXIMUM_SELECTED_EXECUTABLE_BYTES
+						 : policy.maximumSingleFileBytes ;	// 現在fileに適用する上限
+			// 指定EXEでも、適用する個別上限と既存の累積枠をともに守る
+			if( status.m_uncomp_size > maximumSingleFileBytes ||
 			   status.m_uncomp_size > policy.maximumTotalExpandedBytes - totalExpandedBytes) {
 				entries.clear() ;
 				return nativeErrorFromWin32( ERROR_FILE_TOO_LARGE) ;
@@ -807,7 +922,7 @@ private:
 /**
  * @brief Miniz展開byte列をWorkspace fileへ書き込む
  *
- * 連続offsetだけをDWORD上限単位で書込み、例外を外へ出さない
+ * 連続offsetだけを書込む。指定EXEでは宣言長を超えるbyteと短い書込みを拒否する
  *
  * @param[in,out] opaque `ExtractionContext`への非所有pointer
  * @param[in] fileOffset Entry先頭からの出力offset
@@ -830,17 +945,31 @@ private:
 		return 0 ;
 	}
 
+	// 指定EXEの宣言長を超える入力はディスクへ書き込まない
+	if( context.cancellation != nullptr && byteCount > context.expectedBytes - context.nextOffset) {
+		context.error = nativeErrorFromWin32( ERROR_INVALID_DATA) ;
+		return 0 ;
+	}
+
 	const auto *source = static_cast<const std::byte *>( bytes) ;	// 今回byte列の先頭
 	std::size_t offset{} ;											// 今回byte列内の次の書込み位置
 	// WriteFileのDWORD上限ごとに全byteを順序どおり書き込む
 	while( offset < byteCount) {
+		// 取消し成立後は次の有界チャンクを保存しない
+		if( context.cancellation != nullptr && context.cancellation->requested()) {
+			context.error = nativeErrorFromWin32( ERROR_CANCELLED) ;
+			return 0 ;
+		}
+
 		const DWORD requested = static_cast<DWORD>( std::min<std::size_t>(
 			byteCount - offset, std::numeric_limits<DWORD>::max())) ;	// 今回の要求byte数
 		DWORD		written{} ;											// WriteFileが実際に保存したbyte数
-		// 書込み失敗・進捗停止時は context に診断値を残して展開を停止する
-		if( WriteFile( context.file, source + offset, requested, &written, nullptr) == FALSE ||
-		   written == 0) {
-			DWORD error = GetLastError() ;	// WriteFileが設定した診断値
+		const BOOL	writeSucceeded = WriteFile( context.file, source + offset, requested, &written,
+											   nullptr) ;	// OSの書込み結果
+		// I/O失敗、進捗停止、指定EXEの短い書込みではそのentryを成功させない
+		if( writeSucceeded == FALSE || written == 0 ||
+		   (context.cancellation != nullptr && written != requested)) {
+			DWORD error = writeSucceeded == FALSE ? GetLastError() : ERROR_WRITE_FAULT ;	// 原診断値
 			// 停止に診断値がない場合も成功扱いせず書込み失敗へ変換する
 			if( error == ERROR_SUCCESS) {
 				error = ERROR_WRITE_FAULT ;
@@ -855,6 +984,92 @@ private:
 	}
 
 	return byteCount ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 検証済み通常file一件を作成し、CRC・長さを照合してSHA-256を返す
+ * @param[in,out] zip 検証済み元ZIPのreader
+ * @param[in] archiveIndex CRC付きで展開する元entry index
+ * @param[in,out] entry 検証済みの相対名と長さ。成功時にSHA-256を追加する
+ * @param[in,out] workspace 新規fileを所有する保護領域
+ * @param[in,out] cancellation 指定EXEの停止と失敗時回収の状態。通常展開はnullptr
+ * @return 完全な展開と識別に成功すれば0。取消し・I/O・整合性失敗はHRESULT
+ * @note 指定EXEの途中fileは直ちに回収を試み、失敗時もworkspaceが所有を保持する
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError extractParsedEntry( mz_zip_archive &zip, const mz_uint archiveIndex,
+											 OfficialZipEntry		   &entry,
+											 OfficialDownloadWorkspace &workspace,
+											 ZipCancellation		   *cancellation = nullptr)
+{
+	HANDLE		rawFile = INVALID_HANDLE_VALUE ;								// Workspaceが作成する所有handle
+	NativeError error	= workspace.createFile( entry.relativePath, rawFile) ;	// 新規file作成結果
+	// 新規作成に失敗した場合は元から存在したfileに触れない
+	if( error != 0) {
+		return error ;
+	}
+
+	{
+		const UniqueFile  file( rawFile) ;	// 展開終了時に閉じるhandle
+		ExtractionContext context{rawFile, 0, 0, entry.uncompressedSize,
+								  cancellation} ;	// Callbackが借用する連続書込み状態
+		// CRC、展開長または書込みの不一致を拒否し、I/O診断値があれば保持する
+		if( mz_zip_reader_extract_to_callback( &zip, archiveIndex, writeExtractedBytes, &context,
+											 0) == 0 ||
+		   context.nextOffset != entry.uncompressedSize) {
+			error = context.error != 0 ? context.error : nativeErrorFromWin32( ERROR_INVALID_DATA) ;
+		}
+
+		// 読取りまたは書込みで成立した取消しをMinizの形式失敗へ置き換えない
+		if( cancellation != nullptr &&
+		   (cancellation->stopped || (error == 0 && cancellation->requested()))) {
+			error = nativeErrorFromWin32( ERROR_CANCELLED) ;
+		}
+
+		// 指定EXEはCRC展開したhandleを閉じず、差替えを許さない同じ実体からhashを求める
+		if( error == 0 && cancellation != nullptr) {
+			try {
+				// 同期hashが同じ取消し状態を借り、readごとに停止を確認する
+				const auto hashCancellation = [cancellation]() noexcept {
+					return cancellation->requested() ;
+				} ;
+				error = computeOpenedFileSha256( rawFile, entry.sha256, hashCancellation) ;
+			} catch( const std::bad_alloc &) {
+				error = static_cast<NativeError>( E_OUTOFMEMORY) ;
+			}
+
+			// Hash終端で成立した取消しでも選択結果を返さない
+			if( error == 0 && cancellation->requested()) {
+				error = nativeErrorFromWin32( ERROR_CANCELLED) ;
+			}
+		}
+	}
+
+	// 通常ZIPは従来どおりCRCと長さの照合後に出力pathを再度開く
+	if( error == 0 && cancellation == nullptr) {
+		try {
+			const std::wstring extractedPath =
+				// 保護領域内の展開先
+				workspace.path( entry.relativePath) ;
+			error = extractedPath.empty() ? static_cast<NativeError>( E_UNEXPECTED)
+										  : computeFileSha256( extractedPath, entry.sha256) ;
+		} catch( const std::bad_alloc &) {
+			error = static_cast<NativeError>( E_OUTOFMEMORY) ;
+		}
+	}
+
+	// 指定EXEの途中fileだけを閉じた後に回収し、元の診断値を維持する
+	if( error != 0 && cancellation != nullptr) {
+		try {
+			static_cast<void>( workspace.discardFile( entry.relativePath)) ;
+		} catch( const std::bad_alloc &) {
+			// 回収準備の割当てに失敗してもworkspaceの所有記録を維持する
+			return error ;
+		}
+	}
+
+	return error ;
 }
 
 //------------------------------------------------------------------------------
@@ -906,42 +1121,12 @@ private:
 				continue ;
 			}
 
-			{
-				HANDLE			  rawFile = INVALID_HANDLE_VALUE ;	// Workspaceが作成する所有handle
-				// 保護workspaceに一entryの新規出力先を作成した結果
-				const NativeError creationError =
-					workspace.createFile( entry.publicEntry.relativePath, rawFile) ;
-				// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す
-				if( creationError != 0) {
-					return creationError ;
-				}
-
-				const UniqueFile  file( rawFile) ;			// 現在entryのhandle解放責任
-				ExtractionContext context{rawFile, 0, 0} ;	// Callbackへ渡す連続書込み状態
-				// 展開の失敗と宣言 size まで書けない結果を拒否し、I/O 診断値を優先する
-				if( mz_zip_reader_extract_to_callback( &zip, entry.archiveIndex, writeExtractedBytes,
-													 &context, 0) == 0 ||
-				   context.nextOffset != entry.publicEntry.uncompressedSize) {
-					return context.error != 0 ? context.error
-											  : nativeErrorFromWin32( ERROR_INVALID_DATA) ;
-				}
-			}
-
-			OfficialZipEntry   completedEntry = entry.publicEntry ;	// Hash確定後の公開値
-			const std::wstring extractedPath =
-				// 保護領域内の展開済みpath
-				workspace.path( completedEntry.relativePath) ;
-			// 展開後の検証用 path を解決できなければ成功結果へ追加しない
-			if( extractedPath.empty()) {
-				return static_cast<NativeError>( E_UNEXPECTED) ;
-			}
-
-			const NativeError hashError =
-				// 展開内容の識別結果
-				computeFileSha256( extractedPath, completedEntry.sha256) ;
-			// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す
-			if( hashError != 0) {
-				return hashError ;
+			OfficialZipEntry  completedEntry = entry.publicEntry ;	// Hash確定後の公開値
+			const NativeError error = extractParsedEntry( zip, entry.archiveIndex, completedEntry,
+														 workspace) ;	// 一件の展開・hash結果
+			// 一件でも失敗があれば途中までの一覧を公開しない
+			if( error != 0) {
+				return error ;
 			}
 
 			selectedEntries.push_back( std::move( completedEntry)) ;
@@ -1276,6 +1461,91 @@ NativeError extractOfficialZipFiles( const std::span<const std::byte>		 archive,
 
 	mz_zip_archive &zip = reader.get() ;	// 選択entryのCRC検証付き展開に使うreader
 	return extractParsedEntries( zip, parsedEntries, {}, selectedFiles, workspace, entries) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief ZIP全体を事前検証し、指定相対名と完全一致する通常EXE一件を保護領域へ展開する
+ * @param[in] archive 呼出し中だけ借用する検証済みZIPの原byte
+ * @param[in] policy ZIP全体と指定外の通常fileに適用する有限上限
+ * @param[in] selectedFile 大文字小文字を保持したASCIIの`\\`区切り相対EXE名
+ * @param[in,out] workspace 初期化済みの保護領域。展開先と途中失敗時の回収を所有する
+ * @param[out] entry 成功時の相対名、展開長、SHA-256。失敗時は空の値
+ * @param[in] cancellation 同期中だけ借用する任意の非blocking取消し照会。空は照会なし
+ * @return 成功0、取消し、形式・上限違反、CRCまたは入出力失敗はHRESULT
+ * @pre selectedFileはentryが所有する文字列へのviewでないこと
+ * @note 指定EXEの個別上限は2 GiB。原ZIPと展開EXEの真正性は呼出し側が別途確認する
+ */
+//------------------------------------------------------------------------------
+NativeError extractOfficialZipSelectedExecutable( const std::span<const std::byte>	archive,
+												 const OfficialZipExtractionPolicy &policy,
+												 const std::wstring_view			selectedFile,
+												 OfficialDownloadWorkspace		   &workspace,
+												 OfficialZipEntry				   &entry,
+												 const std::function<bool()>	   &cancellation)
+{
+	entry = {} ;
+	ZipCancellation stop{cancellation} ;	// 読取りから出力公開まで共有する取消し状態
+	// 取消し済みの操作から解析や出力を開始しない
+	if( stop.requested()) {
+		return nativeErrorFromWin32( ERROR_CANCELLED) ;
+	}
+
+	// 入力上限を超えるZIPにはreaderを初期化しない
+	if( archive.size() > policy.maximumArchiveBytes) {
+		return nativeErrorFromWin32( ERROR_FILE_TOO_LARGE) ;
+	}
+
+	constexpr int EXTENSION_LENGTH = 4 ;	// .exeを構成するASCII文字数
+	// 純粋な相対EXE名として検査可能な長さ・拡張子に限定する
+	if( selectedFile.size() <= EXTENSION_LENGTH ||
+	   selectedFile.size() > MAXIMUM_ARCHIVE_PATH_BYTES ||
+	   CompareStringOrdinal( selectedFile.data() + selectedFile.size() - EXTENSION_LENGTH,
+							EXTENSION_LENGTH, L".exe", EXTENSION_LENGTH, TRUE) != CSTR_EQUAL) {
+		return static_cast<NativeError>( E_INVALIDARG) ;
+	}
+
+	const std::array  selection{selectedFile} ;								// 共通の相対file名検査へ渡す一件の指定
+	const NativeError selectionError = validateSelectedFiles( selection) ;	// 展開前の構文結果
+	// traversalや区切りの異なる指定には拡張上限を与えない
+	if( selectionError != 0) {
+		return selectionError ;
+	}
+
+	ZipReader					reader( archive, &stop) ;	// 原ZIPの借用と有界入出力を管理するreader
+	std::vector<ParsedZipEntry> parsedEntries ;				// 同じZIPの検証済み通常file一覧
+	const NativeError			parseError = parseZipEntries( archive, policy, reader, parsedEntries,
+															 selectedFile, &stop) ;	// 全件の事前検査結果
+	// 読取りから伝わった取消しを保持し、事前検査失敗時はfileを作成しない
+	if( stop.stopped || (parseError == 0 && stop.requested())) {
+		return nativeErrorFromWin32( ERROR_CANCELLED) ;
+	}
+
+	// 選択外も含む事前検査に失敗した場合は書込みを開始しない
+	if( parseError != 0) {
+		return parseError ;
+	}
+
+	const auto selected =
+		std::ranges::find( parsedEntries, selectedFile, []( const ParsedZipEntry &item) noexcept {
+			// 元ZIPの大文字小文字を保持する相対名を検索中だけ借用する
+			return std::wstring_view{item.publicEntry.relativePath} ;
+		}) ; // 検証済みの一意な完全一致file
+	// 同名の別階層、表記差、欠落を別の展開先へ振り替えない
+	if( selected == parsedEntries.end()) {
+		return nativeErrorFromWin32( ERROR_FILE_NOT_FOUND) ;
+	}
+
+	const NativeError extractionError =
+		extractParsedEntry( reader.get(), selected->archiveIndex, selected->publicEntry, workspace,
+						   &stop) ;	// 当該一件のCRC・長さ・SHA-256結果
+	// 展開や取消しで失敗した場合は出力を空のままにする
+	if( extractionError != 0) {
+		return extractionError ;
+	}
+
+	entry = std::move( selected->publicEntry) ;
+	return 0 ;
 }
 
 } // namespace drivercrate

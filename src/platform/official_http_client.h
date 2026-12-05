@@ -2,7 +2,7 @@
 /**
  * @file official_http_client.h
  * @brief 公式配布元限定HTTP client定義
- * @version 01.35.00
+ * @version 01.43.00
  * @date 2026/09/23
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -79,6 +79,14 @@
  * Ver.01.33.00 Shunji Ogawa  2026/11/24  公開ファイル識別子で結ぶ収集用ZIP転送契約を追加
  * Ver.01.34.00 Shunji Ogawa  2026/11/27  取得処理に同掲載を確認したAMD公式参照元を結合
  * Ver.01.35.00 Shunji Ogawa  2026/11/28  署名スキーマを二つの固定索引入口に接続
+ * Ver.01.36.00 Shunji Ogawa  2026/11/29  ASUS機種別ZIPの公式一覧を型付き収集HTTPへ追加
+ * Ver.01.37.00 Shunji Ogawa  2026/11/29  公式一覧の固定URL構成を原観測の読戻しと共用
+ * Ver.01.38.00 Shunji Ogawa  2026/11/29  ASUS機種別ZIP署名索引の固定匿名取得を追加
+ * Ver.01.39.00 Shunji Ogawa  2026/11/29  二段リンク規約署名索引の固定匿名取得を追加
+ * Ver.01.40.00 Shunji Ogawa  2026/11/29  Catalog追加配布索引の固定匿名取得を追加
+ * Ver.01.41.00 Shunji Ogawa  2026/11/29  Catalog追加配布索引の固定署名ファイル読戻しを追加
+ * Ver.01.42.00 Shunji Ogawa  2026/12/02  配置付きSFX専用索引の固定匿名取得を追加
+ * Ver.01.43.00 Shunji Ogawa  2026/12/02  配置付きSFX索引の不変署名ファイルの匿名取得を宣言
  * </pre>
  *
  * @note HTTPS、host allowlist、応答上限を強制して公式metadataとpayloadを取得します。Catalogだけを期限とETag付きでcacheし、payloadは保
@@ -272,6 +280,24 @@ struct OfficialCollectorDnsApi ;
 class LocalCollectorHttpClient ;
 class CollectorInspectionAcquisition ;
 class AuthenticatedIndexManifest ;
+class AuthenticatedAsusModelZipIndexManifest ;
+class AuthenticatedLinkedTermsIndexManifest ;
+class AuthenticatedCatalogOverflowIndexManifest ;
+class AuthenticatedCopyInfIndexManifest ;
+enum class AsusModelDriverZipOs ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief ASUS機種別ZIPの公式一覧へ送る完全URLを公開機種と対象OSから構成する
+ * @param[in] model 符号化する前の公式公開機種名
+ * @param[in] os Windowsクライアントx64の公式選択肢
+ * @return 元値が有効なら一意なHTTPS URL、不正な機種・OSなら空
+ * @throws std::bad_alloc URLの所有領域を確保できない場合
+ * @note 通信や配布の取得許可を発行しない
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::wstring makeAsusModelDriverZipListUrl( std::wstring_view	  model,
+														 AsusModelDriverZipOs os) ;
 namespace signed_index_refresh_detail {
 struct Access ;
 }
@@ -786,6 +812,137 @@ private:
 		const AuthenticatedIndexManifest &manifest, SignedIndexHttpControl &control,
 		std::vector<std::byte> &raw, std::uint32_t &status) ;
 	/**
+	 * @brief ASUS機種別ZIP索引の固定ポインターを匿名取得します
+	 * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+	 * @param[out] raw 転送なしで受信に成功した最大96KiBの原バイトです。失敗時は空です
+	 * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+	 * @return HTTP検査成功時は0、失敗時は元HRESULTです
+	 */
+	[[nodiscard]] NativeError getAsusModelZipIndexCurrent( SignedIndexHttpControl &control,
+														  std::vector<std::byte> &raw,
+														  std::uint32_t			 &status) ;
+	/**
+	 * @brief 認証済みの専用Releaseから固定GZipを匿名取得し、署名された実長を照合します
+	 * @param[in] manifest 専用署名を同じ親v2に結合済みの不変値です
+	 * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+	 * @param[out] raw HTTPと実長の検査に成功した原圧縮バイトです。失敗時は空です
+	 * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+	 * @return HTTPと実長の検査成功時は0、失敗時は元HRESULTです
+	 */
+	[[nodiscard]] NativeError getAsusModelZipIndexAsset(
+		const AuthenticatedAsusModelZipIndexManifest &manifest, SignedIndexHttpControl &control,
+		std::vector<std::byte> &raw, std::uint32_t &status) ;
+	/**
+	 * @brief 認証済みの専用Releaseから固定manifest.jsonを匿名取得します
+	 * @param[in] manifest 専用署名を同じ親v2に結合済みの不変値です
+	 * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+	 * @param[out] raw HTTP検査に成功した最大96KiBの原バイトです。失敗時は空です
+	 * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+	 * @return HTTP検査成功時は0、失敗時は元HRESULTです
+	 */
+	[[nodiscard]] NativeError getAsusModelZipIndexManifestAsset(
+		const AuthenticatedAsusModelZipIndexManifest &manifest, SignedIndexHttpControl &control,
+		std::vector<std::byte> &raw, std::uint32_t &status) ;
+	/**
+	 * @brief 二段リンク規約索引の固定ポインターを匿名取得します
+	 * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+	 * @param[out] raw 転送なしで受信に成功した最大96KiBの原バイトです。失敗時は空です
+	 * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+	 * @return HTTP検査成功時は0、失敗時は元HRESULTです
+	 */
+	[[nodiscard]] NativeError getLinkedTermsIndexCurrent( SignedIndexHttpControl &control,
+														 std::vector<std::byte> &raw,
+														 std::uint32_t			&status) ;
+	/**
+	 * @brief 認証済みの二段リンク規約索引のReleaseから固定GZipを匿名取得します
+	 * @param[in] manifest 二段リンク規約の専用署名を同じ親v2に結合済みの不変値です
+	 * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+	 * @param[out] raw HTTPと署名済み実長の検査に成功した原圧縮バイトです。失敗時は空です
+	 * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+	 * @return HTTPと実長の検査成功時は0、失敗時は元HRESULTです
+	 */
+	[[nodiscard]] NativeError getLinkedTermsIndexAsset(
+		const AuthenticatedLinkedTermsIndexManifest &manifest, SignedIndexHttpControl &control,
+		std::vector<std::byte> &raw, std::uint32_t &status) ;
+	/**
+	 * @brief 認証済みの二段リンク規約索引のReleaseから固定manifest.jsonを匿名取得します
+	 * @param[in] manifest 二段リンク規約の専用署名を同じ親v2に結合済みの不変値です
+	 * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+	 * @param[out] raw HTTP検査に成功した最大96KiBの原バイトです。失敗時は空です
+	 * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+	 * @return HTTP検査成功時は0、失敗時は元HRESULTです
+	 */
+	[[nodiscard]] NativeError getLinkedTermsIndexManifestAsset(
+		const AuthenticatedLinkedTermsIndexManifest &manifest, SignedIndexHttpControl &control,
+		std::vector<std::byte> &raw, std::uint32_t &status) ;
+	/**
+	 * @brief Catalog追加配布索引の固定ポインターを転送なしで匿名取得します
+	 * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+	 * @param[out] raw 全HTTP検査に成功した最大96KiBの原バイトです。失敗時は空です
+	 * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+	 * @return HTTP検査成功時は0、失敗時は元HRESULTです
+	 */
+	[[nodiscard]] NativeError getCatalogOverflowIndexCurrent( SignedIndexHttpControl &control,
+															 std::vector<std::byte> &raw,
+															 std::uint32_t			&status) ;
+	/**
+	 * @brief 親v2に結合したCatalog追加配布用Releaseの固定GZipを匿名取得します
+	 * @param[in] manifest 独立署名と同じ親v2への結合を検査した不変値です
+	 * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+	 * @param[out] raw HTTPと署名済み実長を検査した原圧縮バイトです。失敗時は空です
+	 * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+	 * @return 全検査成功時は0、失敗時は元HRESULTです
+	 */
+	[[nodiscard]] NativeError getCatalogOverflowIndexAsset(
+		const AuthenticatedCatalogOverflowIndexManifest &manifest, SignedIndexHttpControl &control,
+		std::vector<std::byte> &raw, std::uint32_t &status) ;
+	/**
+	 * @brief 親v2に結合したCatalog追加配布用Releaseの固定manifest.jsonを匿名取得します
+	 * @param[in] manifest 独立署名と同じ親v2への結合を検査した不変値です
+	 * @param[in,out] control 同じ索引読取りの停止・送信・受信状態です
+	 * @param[out] raw HTTP検査に成功した最大96KiBの原バイトです。失敗時は空です
+	 * @param[out] status 実観測HTTP statusです。応答前の失敗時は0です
+	 * @return HTTP検査成功時は0、失敗時は元HRESULTです
+	 */
+	[[nodiscard]] NativeError getCatalogOverflowIndexManifestAsset(
+		const AuthenticatedCatalogOverflowIndexManifest &manifest, SignedIndexHttpControl &control,
+		std::vector<std::byte> &raw, std::uint32_t &status) ;
+	/**
+	 * @brief 配置付きSFX専用索引の現在署名を固定ポインターから匿名取得する
+	 * @param[in,out] control 同一の索引取得に使う期限・停止・通信観測
+	 * @param[out] raw 検査済みHTTP本文の原バイト。失敗時は空
+	 * @param[out] status 元HTTP状態。応答前に失敗した場合は0
+	 * @return 成功時は0、失敗時は元HRESULT
+	 * @note 取得先からの転送を許可しない
+	 */
+	[[nodiscard]] NativeError getCopyInfIndexCurrent( SignedIndexHttpControl &control,
+													 std::vector<std::byte> &raw,
+													 std::uint32_t			&status) ;
+	/**
+	 * @brief 同じ親v2に結合した署名が示す配置付きSFX専用GZipを取得する
+	 * @param[in] manifest 専用署名と元親を認証した不変値
+	 * @param[in,out] control 現在署名の取得と共有する期限・停止・通信観測
+	 * @param[out] raw 署名の実長とHTTP検査が成立した元圧縮。失敗時は空
+	 * @param[out] status 元HTTP状態。応答前に失敗した場合は0
+	 * @return 成功時は0、失敗時は元HRESULT
+	 * @note 元GZipの署名ハッシュと本文は取得後に共通codecが検査する
+	 */
+	[[nodiscard]] NativeError getCopyInfIndexAsset(
+		const AuthenticatedCopyInfIndexManifest &manifest, SignedIndexHttpControl &control,
+		std::vector<std::byte> &raw, std::uint32_t &status) ;
+	/**
+	 * @brief 認証済みの配置付きSFX専用タグから不変の署名ファイルを匿名で取得する
+	 * @param[in] manifest 同じ親v2と専用用途を認証した不変値
+	 * @param[in,out] control 同じ公開読戻しの期限・停止・通信観測
+	 * @param[out] raw 検査した署名ファイルの原バイト。失敗時は空
+	 * @param[out] status 元HTTP状態。応答前に失敗した場合は0
+	 * @return 成功時は0、失敗時は元HRESULT
+	 * @note 原署名の一致は同じ予約の読戻しで別に確認する
+	 */
+	[[nodiscard]] NativeError getCopyInfIndexManifestAsset(
+		const AuthenticatedCopyInfIndexManifest &manifest, SignedIndexHttpControl &control,
+		std::vector<std::byte> &raw, std::uint32_t &status) ;
+	/**
 	 * @brief 索引専用policyを共通URL/DNS/request/streamへ適用します
 	 * @param[in] url 固定currentか認証済みassetの起点だけです
 	 * @param[in] role 私有の三用途からMIMEとredirect規則を選びます
@@ -793,13 +950,14 @@ private:
 	 * @param[in,out] control 同一refreshの協調停止状態です
 	 * @param[out] raw 全成功時の所有原byteです
 	 * @param[out] status 失敗時も保持する実HTTP statusです
+	 * @param[in] exactSize trueの場合は実受信長とmaximumBytesの一致も要求します
 	 * @return 成功0、元拒否診断です。通常cache/ledgerは使いません
 	 */
 	[[nodiscard]] NativeError getSignedIndexBytes( std::wstring_view url, SignedIndexRole role,
 												  std::uint64_t			  maximumBytes,
 												  SignedIndexHttpControl &control,
 												  std::vector<std::byte> &raw,
-												  std::uint32_t			 &status) ;
+												  std::uint32_t &status, bool exactSize = false) ;
 	friend class LocalCollectorHttpClient ;
 	friend class CollectorInspectionAcquisition ;
 	friend class SignedIndexAcquisitionAdapter ;
@@ -840,6 +998,53 @@ private:
 		CollectorInspectionPageObservation *observation = nullptr,
 		CollectorHttpTransferObservation *transfer = nullptr, std::vector<std::byte> *raw = nullptr,
 		bool collectorJson = false, bool allowRedirects = true) ;
+	/**
+	 * @brief ASUSの公開機種名とWindows x64の選択値から構成した一つの公式一覧を取得します
+	 * @param[in] model 符号化前の公式公開機種名です
+	 * @param[in] os 一覧要求に結ぶWindowsクライアントx64の公式選択肢です
+	 * @param[in] cancellation 同じ収集workerの期限と取消しです
+	 * @param[out] text 成功時だけ厳密UTF-8を復号したJSON本文です
+	 * @param[out] finalUrl 成功時だけ同じ固定要求の完全URLです
+	 * @param[out] observation 任意の成功応答の原時刻・hashです。失敗時は空です
+	 * @param[out] transfer 任意のHTTPの実数です。失敗時も元statusと受信量を保持します
+	 * @param[out] raw 任意の応答原byteです。成功時だけ渡します
+	 * @return HTTPS・公開DNS・転送0・HTTP200・JSON・有限全受信成功時は0です
+	 */
+	[[nodiscard]] NativeError getCollectorAsusModelDriverZipList(
+		std::wstring_view model, AsusModelDriverZipOs os,
+		const HttpCancellationCallback &cancellation, std::wstring &text, std::wstring &finalUrl,
+		CollectorInspectionPageObservation *observation, CollectorHttpTransferObservation *transfer,
+		std::vector<std::byte> *raw) ;
+
+	/** @brief 同じ収集応答の媒体型と固定一覧だけの転送制限を区別します */
+	enum class CollectorInspectionPageKind {
+		/// 通常のHTML収集です
+		HTML,
+		/// 従来の固定JSON収集です
+		JSON,
+		/// 型付き機種名とOSで構成したASUSの公式一覧です
+		ASUS_MODEL_DRIVER_ZIP_LIST
+	} ;
+
+	/**
+	 * @brief 収集頁のHTTPS、公開DNS、応答型と原byte観測を共通処理します
+	 * @param[in] url 検査するHTTPS起点です。型付き一覧では元値から構成した固定URLです
+	 * @param[in] host 固定の小文字DNS hostです
+	 * @param[in] cancellation 同じworkerの期限と取消しです
+	 * @param[out] text 全受信と厳密UTF-8復号に成功した本文です
+	 * @param[out] finalUrl 成功時の最終URLです
+	 * @param[out] observation 任意の成功応答原byteの観測です。失敗時は空です
+	 * @param[out] transfer 任意のHTTP実数です。失敗時も元statusと受信量を保持します
+	 * @param[out] raw 任意の成功応答の原byteです
+	 * @param[in] kind 収集頁の媒体型と固定経路の区分です
+	 * @param[in] allowRedirects 従来の対応形式だけ同一originの転送を許す場合trueです
+	 * @return 同じ元応答を全検査できた場合は0、それ以外は元HRESULTです
+	 */
+	[[nodiscard]] NativeError getCollectorInspectionPageImpl(
+		std::wstring_view url, std::wstring_view host, const HttpCancellationCallback &cancellation,
+		std::wstring &text, std::wstring &finalUrl, CollectorInspectionPageObservation *observation,
+		CollectorHttpTransferObservation *transfer, std::vector<std::byte> *raw,
+		CollectorInspectionPageKind kind, bool allowRedirects) ;
 	/**
 	 * @brief 永続permitを照合した開発用adapterだけが使う有限GETです
 	 * @param[in] url 共通builderから再構築した公式URL

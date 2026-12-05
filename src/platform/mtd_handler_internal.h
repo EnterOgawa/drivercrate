@@ -2,7 +2,7 @@
 /**
  * @file mtd_handler_internal.h
  * @brief 指定導入に関与するクラスと端末の登録を型付きで観測する
- * @version 01.03.00
+ * @version 01.04.00
  * @date 2026/11/17
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -23,6 +23,7 @@
  * Ver.01.01.00 Shunji Ogawa  2026/11/19  独自クラスの登録と端末の作用の読み取りを追加
  * Ver.01.02.00 Shunji Ogawa  2026/11/19  導入直前に対象の登録と既存作用を比較
  * Ver.01.03.00 Shunji Ogawa  2026/11/22  仮想Wi-Fiバスの選択端末の上位フィルター観測を追加
+ * Ver.01.04.00 Shunji Ogawa  2026/11/29  PCIブリッジの現用サービスと上位フィルターを確認
  * </pre>
  *
  * @note 読取り専用です。登録値を実行許可へ変換しません
@@ -35,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace drivercrate {
@@ -194,4 +196,20 @@ struct SetupClassReadApi {
 [[nodiscard]] NativeError observeWifiBusUpperFilters( HDEVINFO set, SP_DEVINFO_DATA &device,
 													 DevicePropertyRead	 property,
 													 MtdHandlerProperty &observed) ;
+//------------------------------------------------------------------------------
+/**
+ * @brief 選択したPCIブリッジの現用サービスと上位フィルターの追記競合を確認する
+ * @param[in] set 選択端末を含む有効な情報集合です
+ * @param[in,out] device 両プロパティを読み取る同一のSetupAPI端末情報です
+ * @param[in] property 同じAPI表の端末プロパティ読取りです
+ * @param[in] appendedService 元INFが同端末の上位フィルターへ追記するサービス名です
+ * @param[out] observed 成功時は上位フィルターの元状態、型、順序を含む全byteです。失敗時は空です
+ * @return 現用サービスがpciで上位フィルターの正常な読取りと非競合を確認した場合は0です。それ以外はHRESULTです
+ * @note 不存在と型付き空は区別します。フィルターと端末は変更しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError observePciBridgeUpperFilters( HDEVINFO set, SP_DEVINFO_DATA &device,
+													   DevicePropertyRead  property,
+													   std::wstring_view   appendedService,
+													   MtdHandlerProperty &observed) ;
 } // namespace drivercrate

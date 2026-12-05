@@ -2,7 +2,7 @@
 /**
  * @file main_window.cpp
  * @brief DriverCrateメインウィンドウ実装
- * @version 01.46.00
+ * @version 01.49.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -136,6 +136,10 @@
  * Ver.01.44.00 Shunji Ogawa  2026/11/23  WiXの元規約と単一起動の変更内容を最終確認へ結合
  * Ver.01.45.00 Shunji Ogawa  2026/11/27  付随INF付き更新の表示除外を基本バージョンの事後観測へ結合
  * Ver.01.46.00 Shunji Ogawa  2026/11/27  混在GPU構成でディスクリートGPUの自動チェックを優先
+ * Ver.01.47.00 Shunji Ogawa  2026/11/29  同梱版の置換確認を通常表示と明示選択へ接続
+ * Ver.01.48.00 Shunji Ogawa  2026/11/29  機種別ZIPの新版を閲覧専用の確認候補として表示
+ * Ver.01.48.01 Shunji Ogawa  2026/12/03  一部導入失敗時も完了画面に再起動の案内を表示
+ * Ver.01.49.00 Shunji Ogawa  2026/12/03  格納済みの互換更新を通常検索に表示
  * </pre>
  *
  * @note Win32 TreeTable、候補選択、およびworker eventの表示を実装します。全UI操作はUI threadで実行します
@@ -153,6 +157,7 @@
 #include "platform/windows_error.h"
 #include "platform/windows_product_type.h"
 #include "platform/signed_index_manifest.h"
+#include "platform/signed_index_scan.h"
 #include "platform/local_diagnostic_log.h"
 #include "platform/local_scan_diagnostics.h"
 
@@ -2234,7 +2239,23 @@ bool MainWindow::isInitialPreparationReference( const UpdateCandidate &candidate
 
 //------------------------------------------------------------------------------
 /**
- * @brief 更新・検証済み初回と、未導入機器の初回確認だけを通常filterへ残します
+ * @brief 元計画が生きている機種別ZIPの版を現用ドライバーと比較します
+ * @param[in] candidate 同じ検索に属する閲覧用の元候補です
+ * @return 現用より新しく詳細でZIPを検査できるときだけtrueです
+ * @note 表示専用の条件です。チェックや導入を許可しません
+ */
+//------------------------------------------------------------------------------
+bool MainWindow::isAsusZipUpdateReference( const UpdateCandidate &candidate) const noexcept
+{
+	const auto *target = inspectionTargetFor( candidate) ;	// 同じ検索の現計画から検査対象を借ります
+	return target && target->resourceId == ASUS_MODEL_ZIP_INSPECTION_RESOURCE &&
+		   classifyPendingReferenceVersion( candidate, candidates_, controller_.scanSessionId(),
+										   target->identity) == PendingReferenceVersion::NEWER ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 更新・初回導入と、取得前の更新候補や初回確認を通常filterへ残します
  * @param[in] candidate 表示・件数・代表選択へ同じ分類を適用する元候補です
  * @return 現在の通常filterに表示する候補の場合trueです
  * @note 取得targetへの結合だけを更新推奨へ読み替えません
@@ -2242,13 +2263,25 @@ bool MainWindow::isInitialPreparationReference( const UpdateCandidate &candidate
 //------------------------------------------------------------------------------
 bool MainWindow::visibleInRecommendedFilter( const UpdateCandidate &candidate) const noexcept
 {
-	// 取得前情報は根拠ある初回または新版確認へ限定し、検証済み導入候補とは分けます
+	// 検証前の初回と更新確認を、検証済み導入候補から分けて表示します
 	if( !candidate.installable) {
+		// 署名行の機種別ZIPは、現用より新しい場合に閲覧の入口を表示します
+		if( isAsusZipUpdateReference( candidate)) {
+			return true ;
+		}
+
+		// 同scanの取得計画を失った場合は確認対象に含めません
+		if( !isSelectableCandidate( candidate)) {
+			return false ;
+		}
+
+		const auto relation = classifyPendingReferenceVersion( candidate, candidates_,
+															  // 現用と候補の申告版だけを比較します
+															  controller_.scanSessionId()) ;
 		return isInitialPreparationReference( candidate) ||
-			   (isSelectableCandidate( candidate) &&
-				classifyPendingReferenceVersion( candidate, candidates_,
-												controller_.scanSessionId()) ==
-					PendingReferenceVersion::NEWER) ;
+			   relation == PendingReferenceVersion::NEWER ||
+			   (relation == PendingReferenceVersion::OLDER &&
+				candidate.windowsInboxReplacement == WindowsInboxReplacementState::PENDING_REVIEW) ;
 	}
 
 	const bool indexedUpdate =
@@ -2316,11 +2349,9 @@ void MainWindow::updateScanSummaryStatus()
 
 	const auto updateReferences =
 		std::count_if( candidates_.begin(), candidates_.end(), [this]( const auto &candidate) {
-			return isSelectableCandidate( candidate) &&
-				   classifyPendingReferenceVersion( candidate, candidates_,
-												   controller_.scanSessionId()) ==
-					   PendingReferenceVersion::NEWER ;
-		}) ; // 元targetへ選択できる取得前の新版確認数です
+			return !candidate.installable && visibleInRecommendedFilter( candidate) &&
+				   !isInitialPreparationReference( candidate) ;
+		}) ; // 数値新版と順位未確認を含む取得前の確認数です
 	// 取得前を導入候補へ数えず、0件文言だけで新しい確認入口を隠しません
 	if( updateReferences != 0) {
 		const auto confirmation = formatResource( IDS_STATUS_UPDATE_CONFIRMATION_COUNT,
@@ -2330,6 +2361,21 @@ void MainWindow::updateScanSummaryStatus()
 					   initialReferences == 0
 				   ? confirmation
 				   : text + L" " + confirmation ;
+	}
+
+	const auto localUpdates =
+		std::count_if( treeRows_.begin(), treeRows_.end(), []( const auto &row) {
+			return row.showsLocalDriverStoreUpdate ;
+		}) ; // 格納版が見える機器数
+	// 格納版の確認件数を付記し、導入候補の件数には加えない
+	if( localUpdates != 0) {
+		// 一覧に表示した格納版の件数案内
+		const auto localStatus =
+			formatResource( IDS_STATUS_DRIVER_STORE_UPDATE_COUNT, std::to_wstring( localUpdates)) ;
+		text = showRecommendedOnly_ && recommendedCount == 0 && initialReferences == 0 &&
+					   updateReferences == 0
+				   ? localStatus
+				   : text + L" " + localStatus ;
 	}
 
 	// 件数やfilterにかかわらず、一部取得元の失敗を短く識別できるようにします
@@ -2351,9 +2397,10 @@ void MainWindow::updateScanSummaryStatus()
 			return visibleInRecommendedFilter( candidate) ;
 		}) ; // 初回未検査参照を含む元filterの表示候補数です
 	const auto pending =
-		std::count_if( candidates_.begin(), candidates_.end(), []( const auto &candidate) {
+		std::count_if( candidates_.begin(), candidates_.end(), [this]( const auto &candidate) {
 			return !candidate.current && !candidate.installable &&
-				   !candidate.preparationTargetIdentity.empty() ;
+				   (!candidate.preparationTargetIdentity.empty() ||
+					isAsusZipUpdateReference( candidate)) ;
 		}) ; // targetを持つ取得前参照の件数です
 	const auto visibleDevices =
 		std::count_if( treeRows_.begin(), treeRows_.end(), [this]( const auto &row) {
@@ -2424,7 +2471,7 @@ void MainWindow::handleRecommendedFilterChange()
 		return ;
 	}
 
-	// Checked時は元の検証済み候補と取得前の初回/新版確認だけへ表示を限定します
+	// Checked時は更新・初回候補と格納済み新版を持つ機器を表示します
 	showRecommendedOnly_ = SendMessageW( recommendedOnlyCheckbox_, BM_GETCHECK, 0, 0) == BST_CHECKED ;
 	populateCandidates( candidates_) ;
 	updateScanSummaryStatus() ;
@@ -4518,6 +4565,11 @@ void MainWindow::processInstallCompleted( const WorkerEvent &event)
 		}
 	}
 
+	// 結果や診断を示す本文に再起動が含まれない場合は、元の再起動要求を付記します
+	if( event.installResult.rebootRequired && feedbackResource != IDS_RESULT_SUCCESS_REBOOT) {
+		message += L"\r\n\r\n" + loadString( IDS_RESULT_REBOOT_REQUIRED) ;
+	}
+
 	// メモの診断は実導入結果と分けて付記します
 	if( event.installResult.restorePointProtection.memoError != 0) {
 		message += L"\r\n\r\n" + loadString( IDS_RESTORE_MEMO_WARNING) + L" " +
@@ -4684,8 +4736,9 @@ void MainWindow::initializeCandidateSelection()
 			chosen.insert( candidate.deviceIdentity) ;
 		}
 
-		// 単なるselectableや閲覧参照を自動checkへ補完しません
-		if( isSelectableCandidate( candidate) && visibleInRecommendedFilter( candidate) &&
+		// 同梱版からの切替は利用者が一台ずつ選び、検索と推奨全選択の自動checkから外します
+		if( candidate.windowsInboxReplacement != WindowsInboxReplacementState::PENDING_REVIEW &&
+		   isSelectableCandidate( candidate) && visibleInRecommendedFilter( candidate) &&
 		   isCandidateDetailsValid( candidate, controller_.scanSessionId())) {
 			eligible[candidate.deviceIdentity].push_back( index) ;
 		}
@@ -5028,9 +5081,11 @@ void MainWindow::applyCandidateSelectionToTree()
 			continue ;
 		}
 
-		std::size_t installableCount{} ;	// 当該deviceの導入可能候補数
-		std::size_t soleIndex{} ;			// 唯一の候補の場合だけcheckboxへ結合する位置
-		bool		hasResult{} ;			// 個別結果を通常候補の説明で上書きしない
+		std::size_t			   installableCount{} ;		// 当該deviceの導入可能候補数
+		std::size_t			   soleIndex{} ;			// 唯一の候補の場合だけcheckboxへ結合する位置
+		std::size_t			   zipReferenceCount{} ;	// チェックに使わない新版の機種別ZIPの数です
+		const UpdateCandidate *zipReference{} ;			// 一意な場合だけ候補版の表示に使います
+		bool				   hasResult{} ;			// 個別結果を通常候補の説明で上書きしない
 		// 同deviceの候補だけから選択済み一候補、件数、個別結果を集める
 		for( const auto index : row.candidateIndexes) {
 			// 表示集合と候補集合の不一致を暗黙の先頭採用へ補完しない
@@ -5039,7 +5094,13 @@ void MainWindow::applyCandidateSelectionToTree()
 			}
 
 			const auto &candidate = candidates_[index] ;	// 同sessionの元候補
-			hasResult			  = hasResult || (index < candidateResultTexts_.size() &&
+			// 機種別ZIPは表示だけの候補として別に保持します
+			if( isAsusZipUpdateReference( candidate)) {
+				zipReference = &candidate ;
+				++zipReferenceCount ;
+			}
+
+			hasResult = hasResult || (index < candidateResultTexts_.size() &&
 									  !candidateResultTexts_[index].empty()) ;
 			// 閲覧専用・現在構成をcheckboxへ結合しない
 			if( standard && controller_.state() == ApplicationState::SCAN_READY &&
@@ -5075,6 +5136,7 @@ void MainWindow::applyCandidateSelectionToTree()
 			row.hasCandidateChoice = true ;
 		}
 
+		row.showsLocalDriverStoreUpdate = false ;
 		// 結果確定後は候補版と結果要約を履歴として保持し、再選択させない
 		if( !hasResult) {
 			const auto &device = candidates_[row.deviceIndex] ;	// 現在観測を優先する表示元
@@ -5109,8 +5171,12 @@ void MainWindow::applyCandidateSelectionToTree()
 				// 参照の申告版を実取得後のdriver版と混同させません
 				if( !candidate.installable && !candidate.preparationTargetIdentity.empty() &&
 				   !candidate.version.empty()) {
-					row.candidateVersion =
-						formatResource( IDS_REFERENCE_VERSION_FORMAT, row.candidateVersion) ;
+					const UINT resource =
+						candidate.windowsInboxReplacement ==
+								WindowsInboxReplacementState::PENDING_REVIEW
+							? IDS_REFERENCE_INBOX_RANK_VERSION_FORMAT
+							: IDS_REFERENCE_VERSION_FORMAT ;	// 取得前に順位の未確認を見えるようにします
+					row.candidateVersion = formatResource( resource, row.candidateVersion) ;
 				}
 
 				row.status +=
@@ -5127,6 +5193,23 @@ void MainWindow::applyCandidateSelectionToTree()
 			else if( installableCount > 1U) {
 				row.candidateVersion = formatResource( IDS_DEVICE_MULTIPLE_CANDIDATES,
 													  std::to_wstring( installableCount)) ;
+				row.status += L" / " + loadString( IDS_DEVICE_CHOOSE_DETAILS) ;
+			}
+			// 機種別の新版が一件なら未検査の版、複数なら詳細への案内を出します
+			else if( zipReferenceCount != 0U) {
+				row.candidateVersion = zipReferenceCount == 1U
+										   ? formatResource( IDS_ASUS_ZIP_PENDING_VERSION,
+															makeSingleLine( zipReference->version))
+										   : formatResource( IDS_DEVICE_MULTIPLE_CANDIDATES,
+															std::to_wstring( zipReferenceCount)) ;
+				row.status += L" / " + loadString( IDS_DEVICE_CHOOSE_DETAILS) ;
+			}
+			// 通常の選択対象がない機器では、現在構成に結んだ格納版を閲覧用に表示する
+			else if( standard && device.current && !device.localDriverStoreUpdateVersion.empty() &&
+					isCandidateDetailsValid( device, controller_.scanSessionId())) {
+				row.candidateVersion			= formatResource( IDS_DRIVER_STORE_UPDATE_VERSION,
+																 device.localDriverStoreUpdateVersion) ;
+				row.showsLocalDriverStoreUpdate = true ;
 				row.status += L" / " + loadString( IDS_DEVICE_CHOOSE_DETAILS) ;
 			} else {
 				// 未取得情報や検証拒否はdriverなしへ補完せず、詳細へ残す
@@ -5159,9 +5242,10 @@ void MainWindow::applyCandidateSelectionToTree()
 			const auto display = preparationDisplayCandidate( row) ;	// 同scanの一意な元選択だけです
 			// 実行可能な新choiceが無い場合だけreadonlyの元版を表示します
 			if( display) {
-				const auto binding = std::ranges::find(
-					preparationDisplayBindings_, candidates_[*display].identity,
-					&PreparationDisplayBinding::candidateIdentity) ;	// helperが元結合を確認済みです
+				row.showsLocalDriverStoreUpdate = false ;
+				const auto binding				= std::ranges::find(
+					 preparationDisplayBindings_, candidates_[*display].identity,
+					 &PreparationDisplayBinding::candidateIdentity) ;	// helperが元結合を確認済みです
 				// 退避した元申告版を表示用の一行へ変換します
 				const auto version =
 					makeSingleLine( binding->version.empty() ? unknown : binding->version) ;
@@ -5272,8 +5356,10 @@ bool MainWindow::selectDeviceCandidate( const std::size_t candidateIndex,
 
 //------------------------------------------------------------------------------
 /**
- * @brief scan candidateを種類・deviceの二階層TreeTableへまとめて表示する。Filter有効時はinstall可能なrecommendedまたは初回導入候補を持つ
- *        deviceを表示する。同deviceの現在観測・全候補を詳細へ保持し、現在行優先の名前・分類を一行だけに示す
+ * @brief Scan候補を種類と機器の二階層で表示する
+ *
+ * 通常表示は更新・初回候補と、端末で確認した格納済み新版を持つ機器を表示する
+ * 同機器の現在構成と全候補は詳細へ保持する
  * @param[in] candidates 表示する immutable candidate 群
  */
 //------------------------------------------------------------------------------
@@ -5364,6 +5450,10 @@ void MainWindow::populateCandidates( const std::span<const UpdateCandidate> cand
 			std::any_of( indexes.begin(), indexes.end(), [this, &candidates]( const auto index) {
 				return visibleInRecommendedFilter( candidates[index]) ;
 			}) ; // Spanは同期構築中だけ借用し、filterはdevice単位で適用する
+		const bool localUpdate = device.current && !device.localDriverStoreUpdateVersion.empty() &&
+								 controller_.scanSessionId() != 0U &&
+								 // 同検索の格納版
+								 isCandidateDetailsValid( device, controller_.scanSessionId()) ;
 		const bool hasExecutionResult =
 			std::any_of( indexes.begin(), indexes.end(), [this]( const auto index) {
 				return index < candidateResultTexts_.size() &&
@@ -5372,7 +5462,7 @@ void MainWindow::populateCandidates( const std::span<const UpdateCandidate> cand
 		// Filterで除くdeviceの候補selectionは保持し、別deviceへ移さない
 		if( controller_.scanPurpose() == ScanPurpose::STANDARD && showRecommendedOnly_ &&
 		   (hideCompletedInstallDevice( device.deviceIdentity) ||
-			(!recommended && !hasExecutionResult))) {
+			(!recommended && !localUpdate && !hasExecutionResult))) {
 			continue ;
 		}
 
@@ -6718,10 +6808,22 @@ std::wstring MainWindow::formatCandidateState( const UpdateCandidate &candidate)
 	   candidate.providerId == SIGNED_INDEX_PROVIDER_ID) {
 		const auto relation = classifyPendingReferenceVersion(
 			candidate, candidates_, controller_.scanSessionId()) ;	// 同現在観測との比較だけです
+		// 同梱版は数値比較を保持しつつ取得後のWindows順位で判断します
+		if( relation == PendingReferenceVersion::OLDER &&
+		   candidate.windowsInboxReplacement == WindowsInboxReplacementState::PENDING_REVIEW) {
+			return loadString( IDS_REFERENCE_INBOX_RANK_REVIEW) ;
+		}
+
 		return loadString( relation == PendingReferenceVersion::NEWER   ? IDS_REFERENCE_NEWER
 						  : relation == PendingReferenceVersion::SAME  ? IDS_REFERENCE_SAME
 						  : relation == PendingReferenceVersion::OLDER ? IDS_REFERENCE_OLDER
 																	   : IDS_REFERENCE_UNKNOWN) ;
+	}
+
+	// 検査済みの同梱版置換を通常更新の中でも識別できるようにします
+	if( candidate.installable && candidate.action == DriverAction::UPDATE &&
+	   candidate.windowsInboxReplacement == WindowsInboxReplacementState::VERIFIED) {
+		return loadString( IDS_REFERENCE_INBOX_REPLACEMENT) ;
 	}
 
 	std::wstring state ;	// 操作分類、観測差分、同一版取得元情報を連結する表示値

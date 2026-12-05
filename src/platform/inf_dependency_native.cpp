@@ -2,7 +2,7 @@
 /**
  * @file inf_dependency_native.cpp
  * @brief 実path・署名・OSを固定する非実行INF依存adapterの実装
- * @version 01.51.01
+ * @version 01.58.00
  * @date 2026/10/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -81,6 +81,13 @@
  * Ver.01.50.00 Shunji Ogawa  2026/11/24  混在シリアルの元参照を同梱Serenumの実体へ照合
  * Ver.01.51.00 Shunji Ogawa  2026/11/24  同梱WinUSBの元文書と保護SYSと機器登録を照合
  * Ver.01.51.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
+ * Ver.01.52.00 Shunji Ogawa  2026/11/29  Net選択内KMDFの元サービスとSYSを検査
+ * Ver.01.53.00 Shunji Ogawa  2026/11/29  同じNet選択のPCI ASPMを仮想無線バスから区別
+ * Ver.01.54.00 Shunji Ogawa  2026/11/29  PCクライアントの同梱PCIブリッジと現用サービスを照合
+ * Ver.01.55.00 Shunji Ogawa  2026/11/29  PCIブリッジへ追記するメーカー側のINF作用と署名済みSYSを照合
+ * Ver.01.56.00 Shunji Ogawa  2026/11/29  新規PCIフィルターの同名サービスと配備先の競合を確認
+ * Ver.01.57.00 Shunji Ogawa  2026/11/29  元サービスの全照合結果をPCIフィルターの端末別計画に渡す
+ * Ver.01.58.00 Shunji Ogawa  2026/12/03  Windows標準音声INFを元署名と対応Storeへ固定して読み取る
  * </pre>
  *
  * @note 共通内容factoryの私有選択節へ接続します。旧引数経路のpackage由来は未検査を維持します
@@ -1337,15 +1344,19 @@ struct NativeDocument {
 /** @brief 一回の収集内容検査に限って借用する原閉包、全アーカイブ一覧と実選択です */
 struct CollectorDependencySource {
 	/// 抽出時に原size/hashと各INFのCAT・参照fileを固定した閉包です
-	const OfficialDriverClosure		 &closure ;
+	const OfficialDriverClosure		  &closure ;
 	/// 同じ容器に元から存在した全通常fileです。未展開のINFも含みます
-	std::span<const OfficialZipEntry> archiveEntries ;
+	std::span<const OfficialZipEntry>  archiveEntries ;
 	/// AMD64 Modelsから選択した正確な基本節名です
-	std::wstring_view				  selectedBase ;
+	std::wstring_view				   selectedBase ;
 	/// 公式Netの元Modelsが選んだ仮想Wi-Fiバスの依存だけを検査する場合trueです
-	bool							  scopedWifiBus{} ;
+	bool							   scopedNetworkInbox{} ;
 	/// 公式USB Bluetoothの空媒体と三つの元委譲節を検査した場合true
-	bool							  scopedBluetoothUsb{} ;
+	bool							   scopedBluetoothUsb{} ;
+	/// 署名済みModelsと照合した公式Netの元Basicと実装飾節。その他はnullptr
+	const OfficialInfInstallInventory *scopedNetSelection{} ;
+	/// 収集専用入口が独立したPCI ASPM証拠を求めたときだけtrue
+	bool							   allowNetPciAspm{} ;
 } ;
 
 /** @brief 一同期runのfile固定・OS根拠とcallbackを所有する */
@@ -1407,11 +1418,13 @@ public:
 	//------------------------------------------------------------------------------
 	NativeError inspectSerialPropertyPage( WindowsSystemFileTrust &proof) ;
 	/**
-	 * @brief 固定した正規の仮想無線バスINFの内容証明を同期で照会します
+	 * @brief 正規Windowsの同梱INFの内容を同期で読み取ります
+	 * @param[in] name 製品内で固定した単独INF名です
 	 * @param[in] inspect 署名済み同梱INFと対応Storeの絶対パス及び同元バイトを借用します
 	 * @return 元署名と内容検査の前後確認が成立した場合0です
 	 */
-	NativeError inspectProtectedWifiBusInf(
+	NativeError inspectProtectedInboxInf(
+		std::wstring_view											  name,
 		const std::function<NativeError( const std::wstring &, std::wstring_view,
 										std::span<const std::byte>)> &inspect) ;
 
@@ -1442,6 +1455,14 @@ private:
 	RequiredInfBindingDiagnostic			   *diagnostic_ ;
 	/// 既Common選択の元基本名です。旧read-only/Acquired入口は空です
 	std::wstring								selectedBase_ ;
+	/// 選択の四参照で確認した正規machine.inf。未確認なら0
+	std::uint64_t								netPciAspmMachineDocument_{} ;
+	/// 同じ四参照で確認した正規pci.inf。未確認なら0
+	std::uint64_t								netPciAspmPciDocument_{} ;
+	/// 元選択の三つの委譲が到達した正規WindowsのPCI文書です
+	std::uint64_t								pciBridgePciDocument_{} ;
+	/// 同じ元INFの機器相対追記、サービス、およびSYS名を結ぶ単一のサービス名です
+	std::wstring								pciBridgeFilterService_ ;
 	/// 同期中の同元選択から実readerが固定したstorage factsです
 	const SelectedStorageServiceFacts		   *storageFacts_{} ;
 	/// 元選択機器の現用登録を確定する同期操作。収集と機器未指定の読取ではnullptr
@@ -1660,6 +1681,13 @@ private:
 	 */
 	NativeError verifySerialPropertyPage() ;
 	/**
+	 * @brief 同一Net選択の元KMDFと関連SYSを閉包の終了再検査へ結び付ける
+	 * @return 元KMDFと同CATのコピーが成立した場合0、その他はHRESULT
+	 * @pre 公式Netの元Models・署名付き基本INF・同一CATの全メンバーを確認済み
+	 * @note Windows同梱INF、別の元サービス作用、導入可否の検査を代替しない
+	 */
+	NativeError verifyScopedNetworkKmdf() ;
+	/**
 	 * @brief 元SYSTEM選択Needsの全型を二相列挙/実体/関係へ接続します
 	 * @param[in] result 同原graphと全document証拠です
 	 * @param[in] seeds 元正規DDInstallと実在付随節です
@@ -1668,6 +1696,14 @@ private:
 	 */
 	NativeError verifyTypedEffects( const InfDependencyNativeResult &result,
 								   std::span<const std::wstring> seeds, std::size_t &rows) ;
+	/**
+	 * @brief 同じメーカーINFの三選択節、機器別追記とフィルターサービスの作用を確認します
+	 * @param[in] seeds Windowsが選択した未変更の基本節と実在する全付随節です
+	 * @param[in,out] rows 共通のレジストリ行数です。完全一致で一行を加えます
+	 * @return 宣言が成立した場合0、元文書、作用、予算の拒否はHRESULTです
+	 * @note SYSの原ハッシュ・CAT・配備位置と現在端末の非競合は後段で確認します
+	 */
+	NativeError verifyPciBridgeVendorFilter( std::span<const std::wstring> seeds, std::size_t &rows) ;
 	/**
 	 * @brief 全到達節とVersion／sourceのfile用途を非実行で観測する
 	 * @param[in,out] result 全体成功前のgraphと有限用途観測
@@ -2753,6 +2789,8 @@ NativeError NativeLoader::verifyInboxServiceModule( const NativeDocument &docume
 		(document.value.identity == storAhciInboxDocument_ && equalName( leaf, L"storahci.sys")) ||
 		(document.value.identity == winUsbInboxDocument_ && equalName( leaf, L"winusb.sys") &&
 		 equalName( path, windows_ + L"\\System32\\drivers\\winusb.sys")) ||
+		(document.value.identity == pciBridgePciDocument_ &&
+		 equalName( path, windows_ + L"\\System32\\drivers\\pci.sys")) ||
 		wifiBusModule || bluetoothUsbModule ;
 	// 他のWindows INFに属するファイルや別の提供役割と入れ替えません
 	if( document.storeIndex == MAX_FILES || !namedModule) {
@@ -2909,23 +2947,49 @@ NativeError NativeLoader::inspectSerialPropertyPage( WindowsSystemFileTrust &pro
 
 //------------------------------------------------------------------------------
 /**
- * @brief Windows同梱の仮想無線バスINFを既存のINF・CAT・Store照合で固定します
+ * @brief Windows同梱INFを既存のINF・CAT・Store照合で固定します
+ * @param[in] name 仮想無線バスまたは標準音声の固定INF名です
  * @param[in] inspect 生存するleaseの間だけ同梱INFと対応Storeの絶対パス及び全バイトを借用します
  * @return 由来と同一バイトの確認および内容確認が成立した場合0です。最初の失敗はHRESULTです
  */
 //------------------------------------------------------------------------------
-NativeError NativeLoader::inspectProtectedWifiBusInf(
+NativeError NativeLoader::inspectProtectedInboxInf(
+	const std::wstring_view										  name,
 	const std::function<NativeError( const std::wstring &, std::wstring_view,
 									std::span<const std::byte>)> &inspect)
 {
-	auto error = nativeWindowsDirectory( windows_) ;	// 現Windowsの元起点です
+	const bool audio = name == L"wdmaudio.inf" ;			// 音声では別の検索位置と現在のStore対応先も照合する
+	auto	   error = nativeWindowsDirectory( windows_) ;	// 現Windowsの元起点です
 	// 起点や読取り処理がない場合は同梱ファイルを推定しません
-	if( error != 0 || !inspect) {
+	if( error != 0 || !inspect || (!audio && name != L"netvwifibus.inf")) {
 		return error != 0 ? error : E_INVALIDARG ;
 	}
 
+	const auto checkAlternate = [this, audio, name]() -> NativeError {
+		// 仮想無線バスの固定位置を使う既存の照合はそのまま維持します
+		if( !audio) {
+			return 0U ;
+		}
+
+		std::size_t alternate{} ;	// 同名の別INFを検出した場合の固定位置です
+		bool		missing{} ;		// 明示openが返した同名INFの不在です
+		const auto	check = pin( windows_ + L"\\System32\\" + std::wstring( name), MAX_INF_BYTES,
+								alternate, &missing) ;	// 別の検索位置を照会します
+		// 署名や内容にかかわらず、同名が存在すれば参照先を一つに確定できません
+		if( check == 0U) {
+			return HRESULT_FROM_WIN32( ERROR_DUP_NAME) ;
+		}
+
+		return missing ? 0U : check ;
+	} ; // 読取りの前後で同じWindows起点を借用します
+	error = checkAlternate() ;
+	// 別位置の同名INFを読み取り後の正常結果で打ち消しません
+	if( error != 0U) {
+		return error ;
+	}
+
 	InfDependencyDocument info ;	// 同署名INFとStore一致の観測です
-	error = observe( windows_ + L"\\INF\\netvwifibus.inf", nullptr, info) ;
+	error = observe( windows_ + L"\\INF\\" + std::wstring( name), nullptr, info) ;
 	// 原署名・同Windows Store由来をすべて確認した場合だけ読取りを渡します
 	if( error != 0 || info.signature != InfDependencyEvidence::VERIFIED ||
 	   info.provenance != InfDependencyEvidence::VERIFIED) {
@@ -2957,8 +3021,28 @@ NativeError NativeLoader::inspectProtectedWifiBusInf(
 		return error != 0 ? error : static_cast<NativeError>( TRUST_E_BAD_DIGEST) ;
 	}
 
-	error =
-		inspect( original.path, files_[document->storeIndex]->path, std::as_bytes( std::span{bytes})) ;
+	const auto &store = files_[document->storeIndex]->path ;	// 正規INBOX分類時と同じ対応Storeです
+	// 標準音声の公開INF、StoreとCATについて、権限と逆引きも保持してから元バイトを借用します
+	if( audio) {
+		error = inspectVerifiedWindowsInboxInf(
+			name, [&]( std::wstring_view verifiedStore, const WindowsSystemFileTrust &verified,
+					  std::span<const std::uint8_t> verifiedBytes) {
+				// 元のSetupAPI INBOX照合と同じ位置・バイト・CAT以外へ証拠を引き継ぎません
+				if( !equalName( original.path, verified.filePath) ||
+				   !equalName( store, verifiedStore) || verified.fileSha256 != original.sha256 ||
+				   verified.fileBytes != original.bytes ||
+				   !equalName( files_[document->catalogIndex]->path, verified.catalogPath) ||
+				   files_[document->catalogIndex]->sha256 != verified.catalogSha256 ||
+				   files_[document->catalogIndex]->bytes != verified.catalogBytes) {
+					return static_cast<NativeError>( TRUST_E_BAD_DIGEST) ;
+				}
+
+				return inspect( original.path, store, std::as_bytes( verifiedBytes)) ;
+			}) ; // 同じ同期読取りの間だけ証拠と呼出し元を借用します
+	} else {
+		error = inspect( original.path, store, std::as_bytes( std::span{bytes})) ;
+	}
+
 	// 内容が確定しなければ元署名だけで合格を返しません
 	if( error != 0) {
 		return error ;
@@ -2973,7 +3057,23 @@ NativeError NativeLoader::inspectProtectedWifiBusInf(
 		}
 	}
 
-	return recheckTrust( *document) ;
+	error = recheckTrust( *document) ;
+	// 標準音声INFは終了時も同じStoreのINFへ解決できることを確認します
+	if( error == 0U && audio) {
+		std::wstring storePath ;	// 現在Windowsが返す同じINFの対応Storeです
+		error = nativeDriverStore( original.path, storePath) ;
+		// 別Storeを開始時の正しいバイト検査で補完しません
+		if( error == 0U && !equalName( storePath, files_[document->storeIndex]->path)) {
+			return HRESULT_FROM_WIN32( ERROR_FILE_INVALID) ;
+		}
+
+		// 借用中に出現した同名INFも参照先の競合として拒否します
+		if( error == 0U) {
+			error = checkAlternate() ;
+		}
+	}
+
+	return error ;
 }
 
 //------------------------------------------------------------------------------
@@ -3555,7 +3655,359 @@ NativeError NativeLoader::verifyWifiBusStoreCopy( const NativeDocument &document
 
 //------------------------------------------------------------------------------
 /**
- * @brief 元選択NeedsのSYSTEM全型とstorage PACKAGE全型を各由来のまま検査します
+ * @brief 同一Net選択の元KMDFと関連SYSを閉包の終了再検査へ結び付ける
+ * @return 元KMDFと同CATのコピーが成立した場合0、その他はHRESULT
+ * @pre 公式Netの元Models・署名付き基本INF・同一CATの全メンバーを確認済み
+ * @note Windows同梱INF、別の元サービス作用、導入可否の検査を代替しない
+ */
+//------------------------------------------------------------------------------
+NativeError NativeLoader::verifyScopedNetworkKmdf()
+{
+	const auto &selection = *collector_->scopedNetSelection ;	// 元Modelsから解決済みの実選択
+	auto		selected =
+		// 同原INF・CAT・参照ファイル閉包のスナップショット
+		collector_->closure.packages.front() ;
+	selected.selectedBasicSection	= selection.baseInstallSection ;
+	selected.selectedInstallSection = selection.selectedInstallSection ;
+
+	OfficialScopedNetworkSourceFile binary ;	// 同じ元CATの関連SYSを留める全バイトの証拠
+	auto error = verifyScopedNetKmdfService( workspace_, collector_->closure.entries, selected,
+											context_, binary) ;	// 元KMDFと関連サービスの照合結果
+	// 同じ元バイナリへ解決できなかった場合は既存の同梱宣言へ読み替えない
+	if( error != 0U) {
+		return error ;
+	}
+
+	std::size_t index{} ;	// 終了時に再読取りする同じSYSの固定位置
+	error = pin( workspace_.path( binary.relativePath), MAX_TOTAL_BYTES, index) ;
+	// 固定直前の元ハッシュを比較し、同じCATに含まれる別バイトにも切り替えない
+	if( error == 0U &&
+	   (files_[index]->bytes != binary.bytes || files_[index]->sha256 != binary.sha256)) {
+		return TRUST_E_BAD_DIGEST ;
+	}
+
+	return error ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 保護した基本INFが正式なWindows Systemクラスを宣言することを確認します
+ * @param[in] path この同期中に固定した署名済み基本INFの絶対位置です
+ * @return 元VersionにSystemの正式なクラス名とGUIDが各一度だけ宣言されている場合trueです
+ */
+//------------------------------------------------------------------------------
+bool hasPciBridgeSystemClass( const std::wstring &path)
+{
+	// 元INFだけを読取り専用で開き、Versionの値を同じハンドルで確認します
+	InfHandle inf{SetupOpenInfFileW( path.c_str(), nullptr, INF_STYLE_WIN4 | INF_STYLE_CACHE_DISABLE,
+									nullptr)} ;
+	// この同期中だけ元INFを借用し、Versionの元フィールドを一意な値に限定します
+	const auto matches = [&inf]( const wchar_t *key, std::wstring_view expected) {
+		INFCONTEXT	 line{} ;		// 元Versionの指示行です
+		INFCONTEXT	 duplicate{} ;	// 別の宣言を先頭行で隠さないための探索結果です
+		std::wstring value ;		// 署名済み原文から得た一つの値です
+		return SetupFindFirstLineW( inf.get(), L"Version", key, &line) &&
+			   SetupGetFieldCount( &line) == 1U &&
+			   !SetupFindNextMatchLineW( &line, key, &duplicate) && field( line, 1U, value) == 0U &&
+			   equalName( value, expected) ;
+	} ;
+	return inf.get() != INVALID_HANDLE_VALUE && matches( L"Class", L"System") &&
+		   matches( L"ClassGUID", L"{4d36e97d-e325-11ce-bfc1-08002be10318}") ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 選択基本節と二つの付随節からWindowsのPCIブリッジへの一意な全参照を確認します
+ * @param[in] edges 同じ選択の解決済み全参照です
+ * @param[in] root 保護済みメーカーINFの文書IDです
+ * @param[in] machine 同梱署名とStoreが一致したmachine.infのIDです
+ * @param[in] pci 同じように確認したpci.infのIDです
+ * @param[in] selected Windowsが選択した元の基本節です
+ * @return 各文脈が一意な正規二文書へ到達した場合trueです
+ */
+//------------------------------------------------------------------------------
+bool matchesPciBridgeReferences( std::span<const InfDependencyEdge> edges, std::uint64_t root,
+								std::uint64_t machine, std::uint64_t pci,
+								std::wstring_view selected)
+{
+	// 他文書・他用途の参照を元の三文脈へ混ぜません
+	if( edges.size() != 12U || root == 0U || machine == 0U || pci == 0U || root == machine ||
+	   root == pci || machine == pci || selected.empty()) {
+		return false ;
+	}
+
+	using Directive = InfDependencyDirective ;
+	const auto one	= [edges]( std::uint64_t source, std::wstring_view section, Directive directive,
+							  std::wstring_view target, std::uint64_t destination) {
+		 return std::ranges::count_if( edges, [&]( const auto &edge) {
+					return edge.sourceIdentity == source && edge.targetIdentity == destination &&
+						   edge.directive == directive && equalName( edge.sourceSection, section) &&
+						   equalName( edge.target, target) &&
+						   edge.state == InfDependencyState::RESOLVED_SYSTEM &&
+						   edge.reason == InfDependencyReason::NONE && edge.candidateCount == 1U ;
+				}) == 1 ;
+	} ; // この照合だけ元の辺を同期借用し、署名済みWindowsの同一文脈を確認します
+	// 基本・ハードウェア・サービスの三文脈をそれぞれ正しい委譲先へ結びます
+	for( const std::wstring_view suffix : {L"", L".HW", L".Services"}) {
+		const auto source =
+			std::wstring{selected} + std::wstring{suffix} ;	// 同じ元基本節の付随節です
+		const auto forward =
+			std::wstring{L"PCI_DRV"} + std::wstring{suffix} ;	// machineの元委譲節です
+		const auto terminal =
+			std::wstring{L"PCI_BRIDGE"} + std::wstring{suffix} ;	// PCIで処理する同文脈です
+		// 解決順や類似名を正規の同名節・同文書に読み替えません
+		if( !one( root, source, Directive::INCLUDE, L"machine.inf", machine) ||
+		   !one( root, source, Directive::NEEDS, forward, machine) ||
+		   !one( machine, forward, Directive::INCLUDE, L"pci.inf", pci) ||
+		   !one( machine, forward, Directive::NEEDS, terminal, pci)) {
+			return false ;
+		}
+	}
+
+	return true ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 既存Windows PCIサービスのSCM構成と同梱INFが与える共有値を読みます
+ * @param[out] evidence 保護された構成です。確認が成立しなければ空です
+ * @return 既存値を読み取れた場合0、元の失敗または不一致はHRESULTです
+ * @note 同じ標準サービスだけを読み取り、共有値を変更しません
+ */
+//------------------------------------------------------------------------------
+NativeError readPciBridgeService( SystemServiceEvidence &evidence)
+{
+	evidence = {} ;
+	SystemServiceEvidence observed ;	// 同期中だけSCMの元構成を保持します
+	const auto			  error =
+		// 起動型を含む保護されたSCM構成です
+		readStorageServiceEvidence( L"pci", observed) ;
+	// 元SCMを読めなければ設定を推測しません
+	if( error != 0U) {
+		return error ;
+	}
+
+	DWORD	   asyncValue{} ;					// pci.infの既存共有パラメーターです
+	DWORD	   bytes = sizeof( asyncValue) ;	// 各DWORDを正しい型・幅で受け取ります
+	const auto win32 =
+		RegGetValueW( HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\pci\\Parameters",
+					 L"PnpAsyncNewDevices", RRF_RT_REG_DWORD, nullptr, &asyncValue,
+					 &bytes) ;	// 同梱INFの元共有値です
+	// 現用の共有値が元INFと異なる場合は起動依存の変更を止めます
+	if( win32 != ERROR_SUCCESS || bytes != sizeof( asyncValue) || asyncValue != 1U) {
+		return win32 != ERROR_SUCCESS ? HRESULT_FROM_WIN32( win32) : HRESULT_FROM_WIN32( ERROR_RETRY) ;
+	}
+
+	evidence = std::move( observed) ;
+	return 0U ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 検査節に所定行数がありACLの付随宣言がないことを確認します
+ * @param[in] inf 同期中だけ借用する元INFです
+ * @param[in] section 元参照先の正確な節名です
+ * @param[in] expected 完全な元行数です
+ * @return 正常に読み取った元節が期待に合う場合trueです
+ */
+//------------------------------------------------------------------------------
+bool sectionHasExpectedRowsWithoutSecurity( HINF inf, const wchar_t *section, LONG expected)
+{
+	const auto security = std::wstring{section} + L".Security" ;	// 同じ元節のACL宣言です
+	SetLastError( ERROR_SUCCESS) ;
+	const auto securityRows = SetupGetLineCountW( inf, security.c_str()) ;	// 付随宣言の有無です
+	const auto error		= GetLastError() ;								// 一般の読み取り失敗と節不在を分ける元診断です
+	return securityRows < 0L && (error == ERROR_SUCCESS || error == ERROR_SECTION_NOT_FOUND) &&
+		   SetupGetLineCountW( inf, section) == expected ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元フィルターの実コピー先をWindowsのdrivers直下に限定します
+ * @param[in] inf 同じ署名付きメーカーINFです。同期中だけ借用します
+ * @param[in] list 元基本節の一つの名前付きコピー節です
+ * @return リスト固有または既定の一意な宛先がDIRID 12直下を示す場合trueです
+ */
+//------------------------------------------------------------------------------
+bool hasPciBridgeFilterCopyDestination( HINF inf, const std::wstring &list)
+{
+	INFCONTEXT	   destination{} ;		// 元の明示宛先です
+	const wchar_t *key = list.c_str() ;	// 固有宛先がない場合だけ既定を選びます
+	SetLastError( ERROR_SUCCESS) ;
+	// 固有宛先の読取り失敗は既定の有効な宛先で補いません
+	if( !SetupFindFirstLineW( inf, L"DestinationDirs", key, &destination)) {
+		const auto error = GetLastError() ;	// 直後のAPI結果です
+		key				 = L"DefaultDestDir" ;
+		// 正式な行の不在だけを既定の照会へ進めます
+		if( (error != ERROR_LINE_NOT_FOUND && error != ERROR_SUCCESS) ||
+		   !SetupFindFirstLineW( inf, L"DestinationDirs", key, &destination)) {
+			return false ;
+		}
+	}
+
+	INFCONTEXT duplicate{} ;	// 同名で別の宛先を指定する行を検出します
+	int		   dirId{} ;		// Windowsが読み取った実宛先です
+	return SetupGetFieldCount( &destination) == 1U &&
+		   !SetupFindNextMatchLineW( &destination, key, &duplicate) &&
+		   SetupGetIntField( &destination, 1U, &dirId) && dirId == 12 ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じメーカーINFの三選択節、機器別追記とフィルターサービスの作用を確認します
+ * @param[in] seeds Windowsが選択した未変更の基本節と実在する全付随節です
+ * @param[in,out] rows 共通のレジストリ行数です。完全一致で一行を加えます
+ * @return 宣言が成立した場合0、元文書、作用、予算の拒否はHRESULTです
+ * @note SYSの原ハッシュ・CAT・配備位置と現在端末の非競合は後段で確認します
+ */
+//------------------------------------------------------------------------------
+NativeError NativeLoader::verifyPciBridgeVendorFilter( std::span<const std::wstring> seeds,
+													  std::size_t				   &rows)
+{
+	constexpr NativeError UNSUPPORTED = HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;	// 未検証の作用です
+	const auto			 &document	  = documents_.front() ;						// 元選択の署名付き基本INFです
+	const auto &package = effectClosure_->packages.front() ;						// 同じ元CATと単一SYSを保持します
+	// 追加の付随節、未確認の文書、別パッケージのCATまたは複数の実行ファイルを含めません
+	if( seeds.size() != 3U || document.value.origin != InfDependencyOrigin::PACKAGE ||
+	   document.value.signature != InfDependencyEvidence::VERIFIED ||
+	   document.value.provenance != InfDependencyEvidence::VERIFIED ||
+	   document.catalogIndex == MAX_FILES || package.sourceFiles.size() != 1U ||
+	   !equalName( files_[document.catalogIndex]->path,
+				  workspace_.path( package.catalogRelativePath))) {
+		return UNSUPPORTED ;
+	}
+
+	// 同じ署名済み文書に固定したパスから作用を読み取るハンドルです
+	InfHandle inf{SetupOpenInfFileW( files_[document.fileIndex]->path.c_str(), nullptr,
+									INF_STYLE_WIN4 | INF_STYLE_CACHE_DISABLE, nullptr)} ;
+	// 同じ固定INFを開けなければ、名前や保存済みの構造で補いません
+	if( inf.get() == INVALID_HANDLE_VALUE) {
+		return winError( GetLastError()) ;
+	}
+
+	// 選択した元文書を同期中だけ借用し、元節の行数と付随ACLの不在を確認します
+	const auto exactRows = [&inf]( const std::wstring &section, LONG expected) {
+		return sectionHasExpectedRowsWithoutSecurity( inf.get(), section.c_str(), expected) ;
+	} ;
+	// 同じHINFの指定行を借用し、重複keyや後続fieldのある宣言を拒否します
+	const auto exactDirective = [&inf]( const std::wstring &section, const wchar_t *key,
+									   DWORD fields, INFCONTEXT &line) {
+		INFCONTEXT duplicate{} ;	// 同じkeyの後続宣言を検出します
+		return SetupFindFirstLineW( inf.get(), section.c_str(), key, &line) &&
+			   SetupGetFieldCount( &line) == fields &&
+			   !SetupFindNextMatchLineW( &line, key, &duplicate) ;
+	} ;
+	// 他文書や展開トークンを含まない一つの元節名だけを内部検索に渡します
+	const auto validSection = []( std::wstring_view name) {
+		return validInfDependencyPath( name, false) && name.front() != L'@' &&
+			   name.find( L'\\') == name.npos ;
+	} ;
+
+	const auto	 hardware = selectedBase_ + L".HW" ;		// 同じ基本節の機器側設定です
+	const auto	 services = selectedBase_ + L".Services" ;	// 同じ基本節のサービス設定です
+	INFCONTEXT	 copy{} ;									// 同じ基本節に属するSYSコピー参照です
+	INFCONTEXT	 append{} ;									// 上位フィルターの変更に属する相対レジストリ参照です
+	INFCONTEXT	 addService{} ;								// 関連サービスを変更しないAddServiceです
+	std::wstring copySection ;								// コピー元の名前付き節です
+	std::wstring registrySection ;							// 同じ元文書の機器相対データ節です
+	// 各節の二つの委譲はgraphで確認済みです。残る一行を検査対象の作用に限定します
+	if( !exactRows( selectedBase_, 3L) || !exactRows( hardware, 3L) || !exactRows( services, 3L) ||
+	   !exactDirective( selectedBase_, L"CopyFiles", 1U, copy) ||
+	   field( copy, 1U, copySection) != 0U || !validSection( copySection) ||
+	   !exactDirective( hardware, L"AddReg", 1U, append) ||
+	   field( append, 1U, registrySection) != 0U || !validSection( registrySection) ||
+	   !exactDirective( services, L"AddService", 3U, addService)) {
+		return UNSUPPORTED ;
+	}
+
+	std::wstring service ;			// HKRの追記値とSYS名に結ぶサービス名です
+	std::wstring serviceFlags ;		// 空又は数値の元flag表記です
+	std::wstring serviceSection ;	// 同じINFが所有するサービス定義節です
+	int			 flags{} ;			// Windowsが読み取った実flagです。関連付けや後続flagを認めません
+	// フィルターサービスの名前、非関連サービスのflag、正確な定義節を要求します
+	if( field( addService, 1U, service) != 0U || service.empty() || service.size() > 31U ||
+	   service.find_first_not_of(
+		   L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != service.npos ||
+	   equalName( service, L"pci") || field( addService, 2U, serviceFlags) != 0U ||
+	   (!serviceFlags.empty() && (!SetupGetIntField( &addService, 2U, &flags) || flags != 0)) ||
+	   field( addService, 3U, serviceSection) != 0U || !validSection( serviceSection)) {
+		return UNSUPPORTED ;
+	}
+
+	INFCONTEXT	 registry{} ;	// 同じ元HW節が参照した唯一の相対追記行です
+	std::wstring data ;			// 各fieldを順に読み、完全な値を比較します
+	// 絶対root、subkey、置換、削除、別サービスへの追記を許可しません
+	if( !exactRows( registrySection, 1L) ||
+	   !SetupGetLineByIndexW( inf.get(), registrySection.c_str(), 0U, &registry) ||
+	   SetupGetFieldCount( &registry) != 5U ||
+	   field( registry, 0U, data) != HRESULT_FROM_WIN32( ERROR_INVALID_PARAMETER) ||
+	   field( registry, 1U, data) != 0U || !equalName( data, L"HKR") ||
+	   field( registry, 2U, data) != 0U || !data.empty() || field( registry, 3U, data) != 0U ||
+	   !equalName( data, L"UpperFilters") || !SetupGetIntField( &registry, 4U, &flags) ||
+	   flags != (FLG_ADDREG_TYPE_MULTI_SZ | FLG_ADDREG_APPEND) || field( registry, 5U, data) != 0U ||
+	   !equalName( data, service)) {
+		return UNSUPPORTED ;
+	}
+
+	// 同じ元INFだけから、既知のサービスフィールドを一つずつ読みます
+	const auto exactNumber = [&]( const wchar_t *key, int expected) {
+		INFCONTEXT line{} ;		// 同じ選択サービスに属する数値の宣言です
+		int		   number{} ;	// 10進と16進のWindowsの解釈を比較します
+		return exactDirective( serviceSection, key, 1U, line) &&
+			   SetupGetIntField( &line, 1U, &number) && number == expected ;
+	} ;
+	const auto file = service + L".sys" ;	// 同じ新規サービスへ紐付ける非改名のSYSです
+	INFCONTEXT value{} ;					// そのサービスが使う元設定行です
+	// 起動・アクセス権・コマンドを一般化せず、要求時開始のPnPカーネルフィルターだけを扱います
+	if( !exactNumber( L"ServiceType", SERVICE_KERNEL_DRIVER) ||
+	   !exactNumber( L"StartType", SERVICE_DEMAND_START) ||
+	   !exactNumber( L"ErrorControl", SERVICE_ERROR_NORMAL) ||
+	   !exactDirective( serviceSection, L"LoadOrderGroup", 1U, value) ||
+	   field( value, 1U, data) != 0U || !equalName( data, L"PnP Filter") ||
+	   !exactDirective( serviceSection, L"ServiceBinary", 1U, value) ||
+	   field( value, 1U, data) != 0U ||
+	   (!equalName( data, L"%12%\\" + file) &&
+		!equalName( data, windows_ + L"\\System32\\drivers\\" + file))) {
+		return UNSUPPORTED ;
+	}
+
+	LONG matchedRows = 5L ;	// 照合できた必須宣言数です
+	// 任意の表示項目も同じサービスに属する単一の直接文字列に限定します
+	for( const auto key : {L"DisplayName", L"Description"}) {
+		// 同じ元文書の表示項目がなければ、必須の作用数だけを用います
+		if( !SetupFindFirstLineW( inf.get(), serviceSection.c_str(), key, &value)) {
+			continue ;
+		}
+
+		// 外部リソース、制御文字、部分読取りの結果を表示項目へ通しません
+		if( !exactDirective( serviceSection, key, 1U, value) || field( value, 1U, data) != 0U ||
+		   data.empty() || data.size() > 254U || data.front() == L'@' ||
+		   std::ranges::any_of( data,
+							   []( wchar_t c) { return c < L' ' || c == 0x7f || c == L'%' ; })) {
+			return UNSUPPORTED ;
+		}
+
+		++matchedRows ;
+	}
+
+	// 未知のサービス設定、追加レジストリ、ACL又は共同予算超過を許可しません
+	if( !exactRows( serviceSection, matchedRows) || rows >= 4096U) {
+		return UNSUPPORTED ;
+	}
+
+	pciBridgeFilterService_ = std::move( service) ;
+	++rows ;
+	typedEffects_.copySections.push_back( {document.value.identity,
+										  selectedBase_,
+										  SystemInfContext::DEVICE,
+										  SystemInfContext::DEVICE,
+										  {}}) ;
+	return 0U ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元選択NeedsのSYSTEM型とstorage・NetのPACKAGE型を各由来のまま検査します
  * @param[in] result 同原graphと全document証拠です
  * @param[in] seeds 元正規DDInstallと実在付随節です
  * @param[in,out] rows 全registryの共同累積行数です
@@ -3647,7 +4099,17 @@ NativeError NativeLoader::verifyTypedEffects( const InfDependencyNativeResult &r
 
 	std::vector<SystemInfSection> typed ;					// SYSTEM証拠が全成立したものだけです
 	std::uint64_t				  wifiBusInboxDocument{} ;	// 到達と署名を確認した正規の単一文書です
-	const bool					  sdHostCollector =
+	std::uint64_t				  aspmMachine{} ;			// 到達した署名済みWindowsの委譲元候補です
+	std::uint64_t				  aspmPci{} ;				// 到達した署名済みWindowsの末端候補です
+	std::uint64_t				  bridgeMachine{} ;			// 署名とStoreを確認した委譲元候補です
+	std::uint64_t				  bridgePci{} ;				// 署名とStoreを確認した委譲先候補です
+	// 標準ClassではDTOにGUIDを保持しない場合があるため、固定済みの元INFで正式GUIDを確認します
+	const bool					  bridgeCandidate =
+		content_ && !context_.windowsServer && !selectedBase_.empty() &&
+		effectClosure_->packages.size() == 1U &&
+		equalName( effectClosure_->packages.front().className, L"System") &&
+		hasPciBridgeSystemClass( files_[documents_.front().fileIndex]->path) ;
+	const bool sdHostCollector =
 		collector_ && equalName( collector_->closure.packages.front().className, L"SDHost") &&
 		equalName(
 			collector_->closure.packages.front().classGuid,
@@ -3745,6 +4207,37 @@ NativeError NativeLoader::verifyTypedEffects( const InfDependencyNativeResult &r
 				wifiBusInboxDocument = document->value.identity ;
 			}
 
+			// 元文書の署名・Store成立後に、PCIブリッジの到達候補二節を区別します
+			if( bridgeCandidate && section.context == SystemInfContext::DEVICE) {
+				const auto &path = files_[document->fileIndex]->path ;	// 確認済みの元Windows位置です
+				// 同様の名前を使う別配布や別文書をWindows標準として扱いません
+				if( equalName( section.name, L"PCI_DRV") &&
+				   equalName( path, windows_ + L"\\INF\\machine.inf")) {
+					bridgeMachine = document->value.identity ;
+				}
+				// Windows標準PCIブリッジの実装は正規pci.infだけです
+				else if( equalName( section.name, L"PCI_BRIDGE") &&
+						equalName( path, windows_ + L"\\INF\\pci.inf")) {
+					bridgePci = document->value.identity ;
+				}
+			}
+
+			// PCI ASPMは収集起点の正規二文書にあるハードウェア節からだけ選ぶ
+			if( collector_ && collector_->allowNetPciAspm &&
+			   section.context == SystemInfContext::HARDWARE &&
+			   equalName( section.name, L"PciASPMOptIn.HW")) {
+				const auto &path =
+					files_[document->fileIndex]->path ;	// 同梱署名とStore照合済みの位置
+				// 正規Windowsの元ファイル以外に同名節があっても証拠にしない
+				if( equalName( path, windows_ + L"\\INF\\machine.inf")) {
+					aspmMachine = document->value.identity ;
+				}
+				// 正規PCI文書だけを末端の候補にする
+				else if( equalName( path, windows_ + L"\\INF\\pci.inf")) {
+					aspmPci = document->value.identity ;
+				}
+			}
+
 			typed.push_back( section) ;
 		}
 	}
@@ -3769,22 +4262,51 @@ NativeError NativeLoader::verifyTypedEffects( const InfDependencyNativeResult &r
 		return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
 	}
 
-	// 型追加が無い既経路を別policyへ移しません
-	if( typed.empty() && !storageFacts_ && !collectorHdc_) {
+	const auto *scopedNet = collector_ ? collector_->scopedNetSelection : nullptr ;	// 公式元選択
+	// 元INF内のNet宣言は同梱の型が空でも確認し、ほかは従来の早期終了を維持する
+	if( typed.empty() && !storageFacts_ && !collectorHdc_ && !scopedNet) {
 		return 0U ;
 	}
 
+	// 一方の節だけが見つかった場合も、二文書の全参照を確認するまでPCI作用へ進まない
+	if( aspmMachine != 0U || aspmPci != 0U) {
+		// 同梱署名の有無だけで実選択との結び付きを補完しない
+		if( !scopedNet || !inf_dependency_native_detail::matchesScopedNetPciAspmReferences(
+							 result.dependency.edges, root, aspmMachine, aspmPci,
+							 scopedNet->selectedInstallSection)) {
+			return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
+		}
+
+		netPciAspmMachineDocument_ = aspmMachine ;
+		netPciAspmPciDocument_	   = aspmPci ;
+	}
+
+	// 到達候補が見つかった場合は、元の選択から二文書に向かう全参照を確認します
+	if( bridgeMachine != 0U || bridgePci != 0U) {
+		// 一部の参照が同じだけでは起動サービスの例外を使いません
+		if( !matchesPciBridgeReferences( result.dependency.edges, root, bridgeMachine, bridgePci,
+									   selectedBase_)) {
+			return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
+		}
+
+		pciBridgePciDocument_ = bridgePci ;
+	}
+
 	SystemInfEffectApi api ;	// 同同期の元NativeLoaderだけを借用します
-	api.registryRows		  = &rows ;
-	api.graphReferences		  = result.dependency.edges.size() ;
-	api.sdBusInboxDocument	  = sdBusInboxDocument_ ;
-	api.msPortsInboxDocument  = msPortsInboxDocument_ ;
-	api.serialEnumeratorOnly  = serialEnumeratorOnly ;
-	api.storNvmeInboxDocument = storNvmeInboxDocument_ ;
-	api.pciNvmeInboxDocument  = pciNvmeInboxDocument_ ;
-	api.storAhciInboxDocument = storAhciInboxDocument_ ;
-	api.winUsbInboxDocument	  = winUsbInboxDocument_ ;
-	api.wifiBusInboxDocument  = wifiBusInboxDocument ;
+	api.registryRows			  = &rows ;
+	api.graphReferences			  = result.dependency.edges.size() ;
+	api.sdBusInboxDocument		  = sdBusInboxDocument_ ;
+	api.msPortsInboxDocument	  = msPortsInboxDocument_ ;
+	api.serialEnumeratorOnly	  = serialEnumeratorOnly ;
+	api.storNvmeInboxDocument	  = storNvmeInboxDocument_ ;
+	api.pciNvmeInboxDocument	  = pciNvmeInboxDocument_ ;
+	api.storAhciInboxDocument	  = storAhciInboxDocument_ ;
+	api.winUsbInboxDocument		  = winUsbInboxDocument_ ;
+	api.wifiBusInboxDocument	  = wifiBusInboxDocument ;
+	api.netPciAspmMachineDocument = netPciAspmMachineDocument_ ;
+	api.netPciAspmPciDocument	  = netPciAspmPciDocument_ ;
+	api.pciBridgeMachineDocument  = bridgeMachine ;
+	api.pciBridgePciDocument	  = pciBridgePciDocument_ ;
 	// 同じ保護閉包の元Modelsから得た照合IDをAHCIの除外条件に渡す
 	if( ahciCollector) {
 		api.ahciHardwareIds = collector_->closure.packages.front().hardwareIds ;
@@ -3888,6 +4410,8 @@ NativeError NativeLoader::verifyTypedEffects( const InfDependencyNativeResult &r
 					 section.document == storAhciInboxDocument_ ||
 					 section.document == winUsbInboxDocument_ ||
 					 section.document == wifiBusInboxDocument ||
+					 section.document == netPciAspmPciDocument_ ||
+					 section.document == pciBridgePciDocument_ ||
 					 ((nativeHdc_ || autoStartStorage || singleBootStorage) &&
 					  document->value.origin == InfDependencyOrigin::PACKAGE))) {
 				const auto error =
@@ -3943,6 +4467,22 @@ NativeError NativeLoader::verifyTypedEffects( const InfDependencyNativeResult &r
 			  document->value.origin == InfDependencyOrigin::PACKAGE)) ||
 		   value.empty() || value.find( L'\0') != value.npos) {
 			return E_INVALIDARG ;
+		}
+
+		// 起動サービスを元PCI INFのCATに含まれる唯一の正規配置に照合します
+		if( identity == pciBridgePciDocument_) {
+			const auto module =
+				windows_ + L"\\System32\\drivers\\pci.sys" ;	// 同じWindowsの正規配置です
+			// OSの既知表記と元INFのDIRIDだけを同じ実ファイルに解決します
+			if( !equalName( value, module) && !equalName( value, L"%12%\\pci.sys") &&
+			   !equalName( value, L"System32\\drivers\\pci.sys") &&
+			   !equalName( value, L"\\SystemRoot\\System32\\drivers\\pci.sys") &&
+			   !equalName( value, L"%SystemRoot%\\System32\\drivers\\pci.sys")) {
+				return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
+			}
+
+			const auto error = verifySystemFile( module) ;	// 正規ファイルの保護とWindows署名です
+			return error != 0U ? error : verifyInboxServiceModule( *document, module) ;
 		}
 
 		// DIRID 13は正規の元INFが対応する一つのStoreパッケージにだけ解決します
@@ -4090,8 +4630,8 @@ NativeError NativeLoader::verifyTypedEffects( const InfDependencyNativeResult &r
 											  static_cast<DWORD>( effect.row.values.size()),
 											  diagnostic_) ;
 	} ;
-	api.service = [wifiBusInboxDocument]( std::wstring_view		name,
-										 SystemServiceEvidence &evidence) -> NativeError {
+	api.service = [wifiBusInboxDocument, bridgePci](
+					  std::wstring_view name, SystemServiceEvidence &evidence) -> NativeError {
 #ifdef DRIVERCRATE_INF_DEPENDENCY_TESTING
 		// 専用fixtureの不足操作は実SCMへfallbackしません
 		if( testApi) {
@@ -4106,6 +4646,11 @@ NativeError NativeLoader::verifyTypedEffects( const InfDependencyNativeResult &r
 		// 同じ署名文書の仮想Wi-Fiバスだけは表示文字列と元登録値も確認します
 		if( wifiBusInboxDocument != 0U && equalName( name, L"vwifibus")) {
 			return readWifiBusServiceEvidence( evidence) ;
+		}
+
+		// 正規PCIブリッジだけが共有の既存起動サービスを読み取れます
+		if( bridgePci != 0U && equalName( name, L"pci")) {
+			return readPciBridgeService( evidence) ;
 		}
 
 		return readSystemServiceEvidence( name, evidence) ;
@@ -4134,6 +4679,15 @@ NativeError NativeLoader::verifyTypedEffects( const InfDependencyNativeResult &r
 	// 下位検査の最初の診断を後続へ返す一時値です
 	NativeError error =
 		typed.empty() ? 0 : inspectSystemInfEffects( typed, api, typedEffects_, stage, observed) ;
+	// 同梱PCI側だけの成功で、元メーカーのサービスやフィルター追記を許可しません
+	if( error == 0U && pciBridgePciDocument_ != 0U) {
+		error = verifyPciBridgeVendorFilter( seeds, rows) ;
+		// 元メーカーのINF作用が成立しない場合は固定された診断だけを返します
+		if( error != 0U) {
+			stage = static_cast<std::uint32_t>( SystemInfDiagnosticStage::HARDWARE) ;
+		}
+	}
+
 	// 同じ原CABから固定したINFとSYSでHDCの全作用を確認する
 	if( error == 0U && collectorHdc_) {
 		constexpr std::wstring_view decoration = L".ntamd64" ;	// 今回検査する元AMD64の導入節の修飾
@@ -4264,7 +4818,7 @@ NativeError NativeLoader::verifyTypedEffects( const InfDependencyNativeResult &r
 	}
 
 	std::vector<SystemInfEffect> forwarders ;	// PACKAGE自身をSYSTEM許可へ昇格させない原tupleです
-	// 元rootのframework転送宣言だけを同到達SYSTEM作用へ完全一致させます
+	// 元選択の固有KMDFと同梱へ転送したFRAMEWORKを由来別に照合する
 	for( const auto &section : reached) {
 		const auto document = find( section.document) ;	// 同原文/操作へ結ぶ検査又は結果の所有値です
 		// 元の不正/不一致又は不足を成功へ補完しません
@@ -4277,6 +4831,32 @@ NativeError NativeLoader::verifyTypedEffects( const InfDependencyNativeResult &r
 
 		std::vector<SystemInfRow> rowsRead ;	// 実操作から得た観測値です。独立期待とは分けます
 		error = api.read( section, rowsRead) ;
+		// 署名済みNetの実選択にある単独KMDFだけを元INFの機能ドライバーへ結び付ける
+		if( error == 0U && scopedNet && section.document == root &&
+		   equalName( section.name, scopedNet->selectedInstallSection + L".Wdf") &&
+		   rowsRead.size() == 1U && equalName( rowsRead.front().key, L"KmdfService")) {
+			// 到達済みの同梱FRAMEWORKと同じ元選択に混在する場合は一方を先取りしない
+			if( std::ranges::any_of( typed, []( const auto &item) {
+				   return item.context == SystemInfContext::FRAMEWORK ;
+			   })) {
+				error = HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
+			}
+			// 元KMDFと版宣言の2行を既存の共同上限に加える
+			else if( typedEffects_.references > 4094U) {
+				error = HRESULT_FROM_WIN32( ERROR_BUFFER_OVERFLOW) ;
+			} else {
+				typedEffects_.references += 2U ;
+				error = verifyScopedNetworkKmdf() ;
+			}
+
+			// 公式Netの元宣言に対する最初の診断を保持して終了する
+			if( error != 0U && stage == 0U) {
+				stage = static_cast<std::uint32_t>( SystemInfDiagnosticStage::FRAMEWORK) ;
+			}
+
+			continue ;
+		}
+
 		// 同元文脈の全対象を有限な共同予算内で確認します
 		for( const auto &row : rowsRead) {	// 同原文の全対象を共有上限内で消費します
 			// 元の不正/不一致又は不足を成功へ補完しません
@@ -4466,26 +5046,6 @@ struct BluetoothUsbInboxDocuments {
 
 //------------------------------------------------------------------------------
 /**
- * @brief Bluetooth機器設定の検査節に所定行数があり、ACLの付随宣言がないことを確認する
- * @param[in] inf 同期中だけ借用する元INF
- * @param[in] section 元参照先の正確な節名
- * @param[in] expected 完全な元行数
- * @return 正常に読み取った元節が期待に合う場合true
- */
-//------------------------------------------------------------------------------
-[[nodiscard]] static bool bluetoothSectionHasExpectedRows( HINF inf, const wchar_t *section,
-														  LONG expected)
-{
-	const auto security = std::wstring{section} + L".Security" ;	// 同じ元節のACL宣言位置
-	SetLastError( ERROR_SUCCESS) ;
-	const auto securityRows = SetupGetLineCountW( inf, security.c_str()) ;	// ACLの付随宣言の有無
-	const auto error		= GetLastError() ;								// 一般の読み取り失敗と節不在を分ける元診断
-	return securityRows < 0L && (error == ERROR_SUCCESS || error == ERROR_SECTION_NOT_FOUND) &&
-		   SetupGetLineCountW( inf, section) == expected ;
-}
-
-//------------------------------------------------------------------------------
-/**
  * @brief 機器のHW節に一値の元参照が所定の順序で存在することを確認する
  * @param[in] inf 同じ署名済み元INF
  * @param[in] section 同じ選択から到達したHW節
@@ -4498,7 +5058,7 @@ struct BluetoothUsbInboxDocuments {
 	std::span<const std::pair<const wchar_t *, const wchar_t *>> rows)
 {
 	// 追加の設定や不明な権限操作を既知の元参照から除外しない
-	if( !bluetoothSectionHasExpectedRows( inf, section, static_cast<LONG>( rows.size()))) {
+	if( !sectionHasExpectedRowsWithoutSecurity( inf, section, static_cast<LONG>( rows.size()))) {
 		return false ;
 	}
 
@@ -4567,9 +5127,9 @@ struct BluetoothUsbInboxDocuments {
 	// 操作を宣言した側の文書と選択HW節を先に結び、同名の別節を参照しない
 	if( !verifyBluetoothHwDirectives( bluetooth, L"BthUsb.NT.HW", BLUETOOTH_REFS) ||
 	   !verifyBluetoothHwDirectives( pci, L"PciD3ColdSupported.HW", PCI_REFS) ||
-	   !bluetoothSectionHasExpectedRows( bluetooth, ADD, 3L) ||
-	   !bluetoothSectionHasExpectedRows( bluetooth, REMOVE, 4L) ||
-	   !bluetoothSectionHasExpectedRows( pci, PCI_REGISTRY, 1L)) {
+	   !sectionHasExpectedRowsWithoutSecurity( bluetooth, ADD, 3L) ||
+	   !sectionHasExpectedRowsWithoutSecurity( bluetooth, REMOVE, 4L) ||
+	   !sectionHasExpectedRowsWithoutSecurity( pci, PCI_REGISTRY, 1L)) {
 		return UNSUPPORTED ;
 	}
 
@@ -4842,7 +5402,7 @@ constexpr BluetoothSharedSectionRule BLUETOOTH_SHARED_SECTIONS[]{
 	constexpr NativeError UNSUPPORTED = HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;	// 未確認の共有宣言
 	// 照合対象外のACLが付随した節や、欠落・追加された行を拒否する
 	if( !(rule.hasSecurity ? SetupGetLineCountW( inf, rule.name) == rule.rows
-						  : bluetoothSectionHasExpectedRows( inf, rule.name, rule.rows))) {
+						  : sectionHasExpectedRowsWithoutSecurity( inf, rule.name, rule.rows))) {
 		return UNSUPPORTED ;
 	}
 
@@ -5109,8 +5669,8 @@ NativeError NativeLoader::verifyBluetoothUsbActions( const InfDependencyNativeRe
 NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&result,
 											 const std::span<const std::wstring> seeds)
 {
-	const bool scopedWifiBus =
-		collector_ && collector_->scopedWifiBus ;	// 公式Netの元依存に限る検査です
+	const bool scopedNetworkInbox =
+		collector_ && collector_->scopedNetworkInbox ;	// 公式Netの元依存に限る検査です
 	const bool serialEnumeratorOnly =
 		collector_ && collector_->closure.packages.front()
 						  .collectorSerialMedia.has_value() ;	// 自前媒体を保持する収集選択
@@ -5176,7 +5736,7 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 	}
 
 	// Windows同梱への委譲では各節が実際にWindows提供先の作用を必要とすることを確認する
-	if( collector_ && !collectorHdc_ && !scopedWifiBus && !serialEnumeratorOnly) {
+	if( collector_ && !collectorHdc_ && !scopedNetworkInbox && !serialEnumeratorOnly) {
 		// 一つの選択節の成功で他の節のpackage内参照やWindows側の不足を補いません
 		for( const auto &seed : seeds) {
 			bool systemNeeds{} ;	// この原節がWindowsの作用を一件以上参照する場合だけtrueです
@@ -5227,12 +5787,13 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 		return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
 	}
 
-	// 公式Netのこの接続は、同じ署名済みWindows文書へ実解決した元辺だけを検査します
-	if( scopedWifiBus && (typedEffects_.wifiBusFilterDocument == 0U ||
-						 std::ranges::any_of( result.dependency.edges, [this]( const auto &edge) {
-							 return edge.targetIdentity != typedEffects_.wifiBusFilterDocument ||
-									edge.state != InfDependencyState::RESOLVED_SYSTEM ;
-						 }))) {
+	// PCI ASPMの二段委譲は全行検査済み。仮想Wi-Fiバスには従来の単一文書を要求する
+	if( scopedNetworkInbox && netPciAspmPciDocument_ == 0U &&
+	   (typedEffects_.wifiBusFilterDocument == 0U ||
+		std::ranges::any_of( result.dependency.edges, [this]( const auto &edge) {
+			return edge.targetIdentity != typedEffects_.wifiBusFilterDocument ||
+				   edge.state != InfDependencyState::RESOLVED_SYSTEM ;
+		}))) {
 		return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
 	}
 
@@ -5277,13 +5838,19 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 			continue ;
 		}
 
+		// PCI ASPMの二文書は全到達節の完全一致と機器別DWORDを上で検査済み
+		if( netPciAspmPciDocument_ != 0U && (visited.identity == netPciAspmMachineDocument_ ||
+											visited.identity == netPciAspmPciDocument_)) {
+			continue ;
+		}
+
 		const bool needed = std::ranges::any_of( result.dependency.edges, [&]( const auto &edge) {
 			return edge.directive == InfDependencyDirective::NEEDS &&
 				   edge.targetIdentity == visited.identity &&
 				   equalName( edge.target, visited.section) ;
 		}) ; // 非選択節を混入しません
 		// 混在媒体の元選択側は同じ固定INFで全作用を検査済みで、ここでは同梱側を照合する
-		const bool collectorSeed = collector_ && !scopedWifiBus && !serialEnumeratorOnly &&
+		const bool collectorSeed = collector_ && !scopedNetworkInbox && !serialEnumeratorOnly &&
 								   visited.identity == documents_.front().value.identity &&
 								   std::ranges::any_of( seeds, [&]( const auto &seed) {
 									   return equalName( seed, visited.section) ;
@@ -5333,8 +5900,15 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 		const bool winUsbCopySection =
 			// 同梱WinUSBの選択コピーだけ
 			visited.identity == winUsbInboxDocument_ ;
-		const bool protectedInboxCopy = sdBusCopySection || portsCopySection || nvmeCopySection ||
-										ahciCopySection ||
+		const bool pciBridgeCopy =
+			// 元PCI実装のコピーだけです
+			visited.identity == pciBridgePciDocument_ ;
+		const bool pciFilterCopy = !pciBridgeFilterService_.empty() &&
+								   visited.identity == documents_.front().value.identity &&
+								   // 元フィルターのコピーです
+								   equalName( visited.section, selectedBase_) ;
+		const bool protectedInboxCopy = pciBridgeCopy || sdBusCopySection || portsCopySection ||
+										nvmeCopySection || ahciCopySection ||
 										winUsbCopySection ;	// 型付き標準作用の元保護コピーだけです
 		const HINF opened = SetupOpenInfFileW( files_[fileIndex]->path.c_str(), nullptr,
 											  INF_STYLE_WIN4 | INF_STYLE_CACHE_DISABLE,
@@ -5522,7 +6096,7 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 			}
 
 			// 空copyと過大を未検査のまま認定しません
-			if( fields == 0U || fields > 64U) {
+			if( fields == 0U || fields > 64U || (pciFilterCopy && fields != 1U)) {
 				return E_INVALIDARG ;
 			}
 
@@ -5602,6 +6176,17 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 						return E_INVALIDARG ;
 					}
 
+					// 元PCI配布は保護付きの正規PCI_COPYFILES一行だけを使います
+					if( pciBridgeCopy && (rows != 1 || !equalName( list, L"PCI_COPYFILES"))) {
+						return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
+					}
+
+					// フィルターのSYS一個だけをサービスが読むdrivers直下へ配置します
+					if( pciFilterCopy &&
+					   (rows != 1L || !hasPciBridgeFilterCopyDestination( inf.get(), list))) {
+						return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
+					}
+
 					// 補助EXEのコピーは同じ基本節から到達する一行を一度だけ照合する
 					if( auxiliaryCopy &&
 					   (auxiliaryCopySeen || rows != 1 || auxiliaryCopy->ordinal != 0U ||
@@ -5643,6 +6228,25 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 						// 読取失敗を空fileへ変換しません
 						if( error != 0) {
 							return error ;
+						}
+
+						// 同じWindowsのpci.sysだけをこの保護コピーの対象にします
+						if( (pciBridgeCopy && !equalName( name, L"pci.sys")) ||
+						   (pciFilterCopy && !equalName( name, pciBridgeFilterService_ + L".sys"))) {
+							return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
+						}
+
+						// SetupAPIが名前だけのコピー行をkeyとしても返す場合は同じ名前に限定します
+						if( pciFilterCopy) {
+							std::wstring keyName ;								// 元コピー行が返す任意のkeyです
+							const auto keyError = field( copy, 0U, keyName) ;	// 元keyの読取り結果です
+							// 一項目だけを許可し、別ファイル、追加flag、未知の読取失敗を認めません
+							if( values != 1U ||
+							   (keyError == 0U
+									? !equalName( keyName, name)
+									: keyError != HRESULT_FROM_WIN32( ERROR_INVALID_PARAMETER))) {
+								return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
+							}
 						}
 
 						// 型付き元行と現在読んだコピーのファイル名・欄数が一致することを要求する
@@ -5749,7 +6353,10 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 							effectClosure_->entries, relative) ;	// 元閉包にないpayloadを足しません
 						// 元size/hashの両方を一致させます
 						if( expected == nullptr || expected->sha256 != files_[payload]->sha256 ||
-						   expected->uncompressedSize != files_[payload]->bytes) {
+						   expected->uncompressedSize != files_[payload]->bytes ||
+						   (pciFilterCopy &&
+							!equalName( relative,
+									   effectClosure_->packages.front().sourceFiles.front()))) {
 							return TRUST_E_BAD_DIGEST ;
 						}
 
@@ -5785,7 +6392,9 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 						int dirId{} ;	// Windowsの明示DIRIDです
 						// 有限なWindows/System32とdrivers以外は未確認です
 						if( !SetupGetIntField( &destination, 1U, &dirId) ||
-						   (dirId != 11 && dirId != 12) || SetupGetFieldCount( &destination) > 2U) {
+						   (dirId != 11 && dirId != 12) || SetupGetFieldCount( &destination) > 2U ||
+						   (pciBridgeCopy &&
+							(dirId != 12 || SetupGetFieldCount( &destination) != 1U))) {
 							return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
 						}
 
@@ -6240,11 +6849,22 @@ NativeError NativeLoader::run( std::size_t rootIndex, std::span<const std::wstri
 				return readWifiBusServiceEvidence( fresh) ;
 			}
 
+			// 元PCIブリッジの起動構成と共有値を同じ方法で読み直します
+			if( pciBridgePciDocument_ != 0U && equalName( original.name, L"pci")) {
+				return readPciBridgeService( fresh) ;
+			}
+
 			return readSystemServiceEvidence( original.name, fresh) ;
 		} ; // 同元serviceだけのreadonly再観測です
 		error = read() ;
 		// 元の不正/不一致又は不足を成功へ補完しません
-		if( error != 0U || validateSystemServiceEvidence( fresh) != 0U ||
+		const bool pciBridge = pciBridgePciDocument_ != 0U &&
+							   // 元PCIサービスの型です
+							   equalName( original.name, L"pci") ;
+		// 読取り失敗や現在の構成の変化を、開始時の正常な証拠で打ち消しません
+		if( error != 0U ||
+		   (pciBridge ? validateStorageServiceEvidence( fresh)
+					  : validateSystemServiceEvidence( fresh)) != 0U ||
 		   original != fresh) {	// 不明/不一致の元値を成功や別scopeへ補完しません
 			return error != 0U ? error : HRESULT_FROM_WIN32( ERROR_RETRY) ;
 		}
@@ -6321,7 +6941,47 @@ NativeError NativeLoader::run( std::size_t rootIndex, std::span<const std::wstri
 	observed.systemEffects				 = typedEffects_.effects ;
 	observed.systemServices				 = typedEffects_.services ;
 	observed.replacesWifiBusUpperFilters = typedEffects_.wifiBusFilterDocument != 0U ;
+	observed.netPciAspmVerified			 = netPciAspmPciDocument_ != 0U ;
 	observed.delayedRegistration = delayedRegistration_ || typedEffects_.delayedRegistration ;
+	// 元配布が新規追加する共有のサービス名と配備先を、既存の別用途に重ねません
+	if( pciBridgePciDocument_ != 0U) {
+		// 同じ元選択の追記名を失った状態ではシステム上の名前を推測しません
+		if( pciBridgeFilterService_.empty()) {
+			return E_UNEXPECTED ;
+		}
+
+		SystemServiceEvidence existing ;	// 同名で存在する場合だけ得られる現在構成です
+		error = readStorageServiceConfiguration( pciBridgeFilterService_, existing) ;
+		// 既存サービスを他機器の作用から分離できない場合や正式不存在を読めない場合は変更しません
+		if( error != HRESULT_FROM_WIN32( ERROR_SERVICE_DOES_NOT_EXIST)) {
+			// 同名サービスの競合または照会失敗の段階です
+			if( diagnostic_) {
+				diagnostic_->stage =
+					static_cast<std::uint32_t>( SystemInfDiagnosticStage::SERVICE_SNAPSHOT) ;
+			}
+
+			return error == 0U ? HRESULT_FROM_WIN32( ERROR_ALREADY_EXISTS) : error ;
+		}
+
+		const auto destination = windows_ + L"\\System32\\drivers\\" + pciBridgeFilterService_ +
+								 L".sys" ;	// 元サービスと同じ配備先だけです
+		std::size_t found{} ;				// 同名が実在した場合の読取り位置です
+		bool		missing{} ;				// 開く時点の正式な不在だけがtrueです
+		error = pin( destination, MAX_TOTAL_BYTES, found, &missing) ;
+		// 配備先を上書きせず、アクセス失敗や親の不在を未使用ファイルと区別します
+		if( !missing || error != HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND)) {
+			// 同じファイル名の競合または保護された配備先への照会失敗です
+			if( diagnostic_) {
+				diagnostic_->stage =
+					static_cast<std::uint32_t>( SystemInfDiagnosticStage::COPY_REFERENCE) ;
+			}
+
+			return error == 0U ? HRESULT_FROM_WIN32( ERROR_ALREADY_EXISTS) : error ;
+		}
+
+		observed.pciBridgeFilterService = std::move( pciBridgeFilterService_) ;
+	}
+
 	// 非公開fixtureの資格観測は全検査後だけで、許可入力や製品fallbackを持ちません
 	if( const auto api = inf_dependency_native_detail::activeApi() ; api && api->observedResult) {
 		api->observedResult( observed) ;
@@ -6475,10 +7135,75 @@ NativeError inf_dependency_native_detail::inspectProtectedWifiBusInf(
 	try {
 		NativeLoader loader( workspace, {}, {}, nullptr, nullptr,
 							nullptr) ;	// 既署名と元ファイルを固定します
-		return loader.inspectProtectedWifiBusInf( inspect) ;
+		return loader.inspectProtectedInboxInf( L"netvwifibus.inf", inspect) ;
 	} catch( const std::bad_alloc &) {
 		return E_OUTOFMEMORY ;
 	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 正規Windows標準音声INFと対応Driver Store、CATを固定した状態で読み取ります
+ * @param[in] workspace 元パッケージを所有する保護領域です
+ * @param[in] inspect 元INFの位置、対応Storeの位置、署名済み元バイトを同期中に借用します
+ * @return 正規INBOXの署名、バイト、同名不在、Storeの再照合成功時は0、その他は元HRESULTです
+ * @note 参照検査だけを行います。機器やDriver Storeの内容を変更しません
+ */
+//------------------------------------------------------------------------------
+NativeError inf_dependency_native_detail::inspectProtectedAudioInf(
+	const OfficialDownloadWorkspace								 &workspace,
+	const std::function<NativeError( const std::wstring &, std::wstring_view,
+									std::span<const std::byte>)> &inspect)
+{
+	try {
+		NativeLoader loader( workspace, {}, {}, nullptr, nullptr,
+							nullptr) ;	// 原INFと署名を固定します
+		return loader.inspectProtectedInboxInf( L"wdmaudio.inf", inspect) ;
+	} catch( const std::bad_alloc &) {
+		return E_OUTOFMEMORY ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 一選択のPCI ASPMに必要な四つの元参照を全解決辺へ照合する
+ * @param[in] edges 元名・由来・解決状態を維持した同じ選択の全参照
+ * @param[in] root 公式配布の元基本INFの非零ID
+ * @param[in] machine 正規Windowsのmachine.infの非零ID
+ * @param[in] pci 正規Windowsのpci.infの非零ID
+ * @param[in] selectedInstallSection 同じ元基本INFから選択された実導入節
+ * @return 全四参照が一意に対応し他の参照がない場合true
+ * @note 文書資格と参照先の元行は別途検査する。機器の設定や導入権限は変更しない
+ */
+//------------------------------------------------------------------------------
+bool inf_dependency_native_detail::matchesScopedNetPciAspmReferences(
+	std::span<const InfDependencyEdge> edges, std::uint64_t root, std::uint64_t machine,
+	std::uint64_t pci, std::wstring_view selectedInstallSection)
+{
+	// 別文書・実選択・全原辺に一意に結合できないgraphを認定しない
+	if( edges.size() != 4U || root == 0U || machine == 0U || pci == 0U || root == machine ||
+	   root == pci || machine == pci || selectedInstallSection.empty()) {
+		return false ;
+	}
+
+	using Directive						= InfDependencyDirective ;
+	constexpr std::wstring_view ASPM_HW = L"PciASPMOptIn.HW" ;				// 同じ文脈を保つ委譲先
+	const auto hardware = std::wstring( selectedInstallSection) + L".HW" ;	// 同じ実選択の付随節
+	// この照合中だけ元辺を借用し、元節と先が一致する一意な同梱参照だけを数える
+	const auto has = [edges]( std::uint64_t source, std::wstring_view section, Directive directive,
+							 std::wstring_view target, std::uint64_t destination) {
+		return std::ranges::count_if( edges, [&]( const auto &edge) {
+				   return edge.sourceIdentity == source && edge.targetIdentity == destination &&
+						  edge.directive == directive && equalName( edge.sourceSection, section) &&
+						  equalName( edge.target, target) &&
+						  edge.state == InfDependencyState::RESOLVED_SYSTEM &&
+						  edge.reason == InfDependencyReason::NONE && edge.candidateCount == 1U ;
+			   }) == 1 ;
+	} ;
+	return has( root, selectedInstallSection, Directive::INCLUDE, L"machine.inf", machine) &&
+		   has( root, hardware, Directive::NEEDS, ASPM_HW, machine) &&
+		   has( machine, ASPM_HW, Directive::INCLUDE, L"pci.inf", pci) &&
+		   has( machine, ASPM_HW, Directive::NEEDS, ASPM_HW, pci) ;
 }
 
 //------------------------------------------------------------------------------
@@ -6565,6 +7290,52 @@ NativeError inf_dependency_native_detail::inspectProtectedWifiBusInf(
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 元Net選択の外部参照が機器別PCI ASPMの二宣言だけに対応することを確認する
+ * @param[in] selected 署名済み元INFと実選択に結合した参照の棚卸し
+ * @return 正規基本のIncludeと同じ選択の.HWのNeedsが各一件ならtrue
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] static bool matchesScopedNetPciAspmInventory(
+	const OfficialInfInstallInventory &selected)
+{
+	const auto hardware = selected.selectedInstallSection + L".HW" ;	// 同じ元選択の付随節
+	bool	   include{} ;												// 同梱machine.infの元Includeを一度確認した場合true
+	bool	   needs{} ;												// 機器別ASPMへの元Needsを一度確認した場合true
+	// 元INFの外に出る参照をすべて同じ四辺の収集graphへ対応させる
+	for( const auto &reference : selected.references) {
+		// 同じ元INF内のコピー先などは後段の作用検査で確認する
+		if( reference.kind != OfficialInfInstallReferenceKind::INCLUDE_INF &&
+		   (reference.kind != OfficialInfInstallReferenceKind::LOCAL_SECTION ||
+			reference.targetPresent)) {
+			continue ;
+		}
+
+		// 基本節の一つの同梱Includeのみ確認済み参照として数える
+		if( !include && reference.kind == OfficialInfInstallReferenceKind::INCLUDE_INF &&
+		   equalName( reference.section, selected.selectedInstallSection) &&
+		   equalName( reference.directive, L"Include") &&
+		   equalName( std::wstring_view( reference.target)
+						 .substr( reference.target.find_last_of( L'\\') + 1U),
+					 L"machine.inf")) {
+			include = true ;
+		}
+		// 同じ元選択の機器ハードウェア節にある一つの外部Needsだけを結ぶ
+		else if( !needs && reference.kind == OfficialInfInstallReferenceKind::LOCAL_SECTION &&
+				equalName( reference.section, hardware) &&
+				equalName( reference.directive, L"Needs") &&
+				equalName( reference.target, L"PciASPMOptIn.HW")) {
+			needs = true ;
+		} else {
+			// 重複・別節・同梱以外の参照を部分成功にしない
+			return false ;
+		}
+	}
+
+	return include && needs ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 収集原本の選択節からWindows同梱の依存またはHDCの元SYSと全作用を検査する
  * @param[in] workspace 収集した原閉包の実ファイルを同期呼出し中所有する領域
  * @param[in] closure 元アーカイブから抽出し、各INFと宣言CATの内容検査を終えた閉包
@@ -6576,6 +7347,7 @@ NativeError inf_dependency_native_detail::inspectProtectedWifiBusInf(
  * @param[out] evidence 公式Netの比較用証拠です。非nullの場合に全確認後だけ返します
  * @param[in] bluetoothSelection 同じ元INFのUSB Bluetooth棚卸しを検査する場合true
  * @param[out] serialObserved 混在シリアルの比較用証拠。両選択を検査する入口からだけ指定する
+ * @param[out] kind 収集のNet依存種別。nullの場合は従来の仮想バスだけを検査する
  * @return 全参照の所有元、署名、作用と同OSでの終了再検査が成立すれば0、失敗はHRESULT
  * @note 元アーカイブと現在状態の読取りです。端末の選択や導入許可を発行しません
  */
@@ -6585,14 +7357,15 @@ static NativeError inspectArchiveInfDependencies(
 	std::span<const OfficialZipEntry> archiveEntries, std::span<const std::wstring> seeds,
 	std::wstring_view selectedBase, std::uint64_t observationId,
 	const OfficialInfInstallInventory *scopedSelection, ScopedWifiBusDependencyEvidence *evidence,
-	bool bluetoothSelection = false, InfDependencyNativeResult *serialObserved = nullptr)
+	bool bluetoothSelection = false, InfDependencyNativeResult *serialObserved = nullptr,
+	ScopedNetInboxDependency *kind = nullptr)
 {
-	const bool scopedWifiBus =
+	const bool scopedNetworkInbox =
 		scopedSelection != nullptr && !bluetoothSelection ;	// 公式Netの同梱依存
 	// 原INFの選択、全一覧、有限の閉包を持たない引数から収集成功を発行しません
 	if( archiveEntries.empty() || closure.entries.empty() || closure.entries.size() > MAX_FILES ||
 	   closure.packages.empty() || closure.packages.size() > 64U || observationId == 0U ||
-	   seeds.empty() || seeds.size() > (scopedWifiBus ? 10U : 3U) ||
+	   seeds.empty() || seeds.size() > (scopedNetworkInbox ? 10U : 3U) ||
 	   !equalName( seeds.front(), selectedBase) ||
 	   (bluetoothSelection && (!scopedSelection || evidence))) {
 		return E_INVALIDARG ;
@@ -6658,7 +7431,7 @@ static NativeError inspectArchiveInfDependencies(
 
 		// 公式範囲の元Modelsから選択したNet基本だけに専用の同梱依存検査を使います
 		const bool selectedScopedRoot =
-			scopedWifiBus && closure.packages.size() == 1U && source.scopedModels &&
+			scopedNetworkInbox && closure.packages.size() == 1U && source.scopedModels &&
 			equalName( scopedSelection->infRelativePath, source.infRelativePath) &&
 			scopedSelection->infSha256 == source.scopedModels->infSha256 &&
 			equalName( scopedSelection->selectedInstallSection, selectedBase) &&
@@ -6671,10 +7444,10 @@ static NativeError inspectArchiveInfDependencies(
 			}) ;
 		// 異なる用途や別のModels選択の節を同じrootの署名で検査しません
 		if( source.inspectionPurpose != OfficialInfInspectionPurpose::COLLECTOR_CONTENT ||
-		   (scopedWifiBus ? !selectedScopedRoot
-						  : std::ranges::none_of( groups, [&]( const auto &group) {
-								return std::ranges::equal( group, seeds) ;
-							}))) {
+		   (scopedNetworkInbox ? !selectedScopedRoot
+							   : std::ranges::none_of( groups, [&]( const auto &group) {
+									 return std::ranges::equal( group, seeds) ;
+								 }))) {
 			return E_INVALIDARG ;
 		}
 
@@ -6707,21 +7480,41 @@ static NativeError inspectArchiveInfDependencies(
 			members.push_back( {inf->relativePath, inf->sha256, inf->uncompressedSize}) ;
 		}
 
-		const CollectorDependencySource collector{closure, archiveEntries, selectedBase,
-												  scopedWifiBus,
-												  scopedBluetoothUsb} ;	// 同期呼出し中だけ借用します
-		InfDependencyNativeResult		observed ;						// graph・原file・作用は外部に引き渡しません
-		const auto						error = inspectNativeInfDependenciesImpl(
-			 workspace, members, 0U, seeds, observationId, observed, nullptr, nullptr, nullptr,
-			 &collector) ;	// 同梱文書と参照の再観測結果です
+		const CollectorDependencySource collector{
+			closure,
+			archiveEntries,
+			selectedBase,
+			scopedNetworkInbox,
+			scopedBluetoothUsb,
+			scopedNetworkInbox ? scopedSelection : nullptr,
+			scopedNetworkInbox && kind && !evidence &&
+				workspace.protectionMode() ==
+					OfficialWorkspaceMode::CURRENT_USER_INSPECTION} ;	// 同期呼出し中だけ借用する
+		InfDependencyNativeResult observed ;							// graph・原file・作用は外部に引き渡しません
+		const auto				  error = inspectNativeInfDependenciesImpl(
+			   workspace, members, 0U, seeds, observationId, observed, nullptr, nullptr, nullptr,
+			   &collector) ;	// 同梱文書と参照の再観測結果です
 		// 比較用証拠は一選択の終端再確認まで成功した場合だけ取り出す
 		if( error == 0U && serialObserved != nullptr) {
 			*serialObserved = std::move( observed) ;
 		}
 
 		// 従来の収集型と元診断はそのまま呼出し元へ返します
-		if( error != 0U || !scopedWifiBus) {
+		if( error != 0U || !scopedNetworkInbox) {
 			return error ;
+		}
+
+		// PCI ASPMは同じ元選択の棚卸しと両方向に結合し、仮想バス用の端末証拠には使わない
+		if( observed.netPciAspmVerified) {
+			// 対応していない端末経路・混在する別作用・外部参照の不一致を拒否する
+			if( !kind || evidence || observed.replacesWifiBusUpperFilters ||
+			   observed.delayedRegistration ||
+			   !matchesScopedNetPciAspmInventory( *scopedSelection)) {
+				return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
+			}
+
+			*kind = ScopedNetInboxDependency::PCI_ASPM ;
+			return 0U ;
 		}
 
 		const auto &plan = observed.dependency.plan.entries ;	// 元基本INFを指す項目です
@@ -6743,6 +7536,11 @@ static NativeError inspectArchiveInfDependencies(
 		if( evidence) {
 			*evidence = {std::move( observed.fixedFiles), std::move( observed.systemFiles),
 						 std::move( observed.systemEffects), std::move( observed.systemServices)} ;
+		}
+
+		// 両方の証拠を同型に扱わず、既存の仮想バス専用作用を通知する
+		if( kind) {
+			*kind = ScopedNetInboxDependency::WIFI_BUS ;
 		}
 
 		return 0U ;
@@ -6919,28 +7717,35 @@ NativeError inspectScopedBluetoothUsbDependencies( const OfficialDownloadWorkspa
 
 //------------------------------------------------------------------------------
 /**
- * @brief 一つの公式Net選択から実解決した全仮想Wi-Fiバス参照と現状態を確認する
+ * @brief 公式Net選択が参照した同梱INFの作用を確認する
  * @param[in] workspace 同じ原アーカイブから展開した保護閉包の領域
  * @param[in] closure 原CATと全参照を確認した一つの公式Net基本INF
  * @param[in] archiveEntries 元CABの同じ容器内の全通常ファイル。部分展開一覧は不可
  * @param[in] selected 同じ元INFバイトから読んだ実導入節と付随節の棚卸し
  * @param[in] observationId 現workerの非零の観測世代
  * @param[out] evidence 非nullの場合、全確認後だけ元観測を返す。失敗時は空
- * @return 全元参照、同梱署名・Storeと現サービスが一致すれば0、失敗はHRESULT
+ * @param[out] kind 収集専用の検査依存種別。非nullかつevidenceがnullの現在ユーザー領域でPCI ASPMを検査する
+ * @return 全元参照、同梱署名・Storeと該当する作用が一致すれば0、失敗はHRESULT
  * @pre 端末側では呼出し側が公式レコードと現在の実選択を確定する
  * @note 読取り専用。元端末と導入資格は発行しない
  */
 //------------------------------------------------------------------------------
-NativeError inspectScopedWifiBusDependencies( const OfficialDownloadWorkspace   &workspace,
-											 const OfficialDriverClosure	   &closure,
-											 std::span<const OfficialZipEntry>	archiveEntries,
-											 const OfficialInfInstallInventory &selected,
-											 std::uint64_t						observationId,
-											 ScopedWifiBusDependencyEvidence   *evidence)
+NativeError inspectScopedNetInboxDependencies( const OfficialDownloadWorkspace	&workspace,
+											  const OfficialDriverClosure		&closure,
+											  std::span<const OfficialZipEntry>	 archiveEntries,
+											  const OfficialInfInstallInventory &selected,
+											  std::uint64_t						 observationId,
+											  ScopedWifiBusDependencyEvidence	*evidence,
+											  ScopedNetInboxDependency			*kind)
 {
 	// 先行観測を不成立の元アーカイブへ流用しません
 	if( evidence) {
 		*evidence = {} ;
+	}
+
+	// 成功するまで同梱作用の種別を返さない
+	if( kind) {
+		*kind = ScopedNetInboxDependency::NONE ;
 	}
 
 	// 一つの元アーカイブの全通常ファイルを有限な一覧で受け取ります
@@ -6964,7 +7769,7 @@ NativeError inspectScopedWifiBusDependencies( const OfficialDownloadWorkspace   
 
 		return inspectArchiveInfDependencies( workspace, closure, archiveEntries, seeds,
 											 selected.selectedInstallSection, observationId,
-											 &selected, evidence) ;
+											 &selected, evidence, false, nullptr, kind) ;
 	} catch( const std::bad_alloc &) {
 		return E_OUTOFMEMORY ;
 	}

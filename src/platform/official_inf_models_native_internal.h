@@ -2,7 +2,7 @@
 /**
  * @file official_inf_models_native_internal.h
  * @brief currentOS Models一SDKの非公開同thread観測境界です
- * @version 01.08.00
+ * @version 01.10.00
  * @date 2026/11/18
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -28,6 +28,8 @@
  * Ver.01.06.00 Shunji Ogawa  2026/11/24  USB無線の選択サービスを同じ元コピーで対照
  * Ver.01.07.00 Shunji Ogawa  2026/11/24  USB無線の表示用途を元の登録形式で対照
  * Ver.01.08.00 Shunji Ogawa  2026/11/24  USB無線の元登録と同梱効果を同じ選択で対照
+ * Ver.01.09.00 Shunji Ogawa  2026/11/29  PCI無線の元コピー群とクラシックログを対照
+ * Ver.01.10.00 Shunji Ogawa  2026/11/29  架空PCI無線のETW資源を本番と同じ方法で検査
  * </pre>
  *
  * @note 同threadで単独所有し、public DTO/取得/導入権限を発行しません
@@ -155,15 +157,25 @@ public:
 	/**
 	 * @brief 架空INFで既存の作用棚卸しと無線LANの媒体検査を行います
 	 * @param[in] workspace 架空の元INFと媒体位置を所有する試験領域です
-	 * @param[in] entries 架空の同梱元媒体一覧です。実ファイル検査を行いません
+	 * @param[in] entries 架空の同梱元媒体一覧です。ETWの元SYSは実ファイルも検査します
 	 * @param[in] inboxVerified 試験で同梱依存を確認した状態を指定します
 	 * @param[out] complete 元の全用途を照合した場合trueです。失敗時はfalseです
+	 * @param[in] pciAspmVerified 収集限定のPCI ASPMの確認結果を模す場合true
 	 * @return 作用とコピー構成が成立した場合0、最初の診断はHRESULTです
 	 * @note 署名、Windows側の同梱依存、端末適用、導入資格を返さない内部試験です
 	 */
 	[[nodiscard]] static NativeError inspectScopedWirelessProfile(
 		const OfficialDownloadWorkspace &workspace, std::span<const OfficialZipEntry> entries,
-		bool inboxVerified, bool &complete) ;
+		bool inboxVerified, bool &complete, bool pciAspmVerified = false) ;
+	/**
+	 * @brief 架空PCI無線INFの元コピー群と同じサービスのイベントログを検査する
+	 * @param[in] workspace 架空fixture.infとログ辞書の媒体を保持する保護領域
+	 * @param[in] entries 同じ選択の元媒体一覧
+	 * @return 元媒体とログ、存在する場合はETWの元INFとPE資源が一致すれば0、その他はHRESULT
+	 * @note 実CATと同梱文書は別の検査対象。完全な候補や導入資格を発行しない
+	 */
+	[[nodiscard]] static NativeError inspectScopedPciNetworkMedia(
+		const OfficialDownloadWorkspace &workspace, std::span<const OfficialZipEntry> entries) ;
 	/**
 	 * @brief 架空USB無線INFの同じ選択のコピー、サービスと作用を指定範囲で対照します
 	 * @param[in] workspace 架空fixture.infと媒体名を保持する試験領域です

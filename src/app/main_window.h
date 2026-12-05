@@ -2,7 +2,7 @@
 /**
  * @file main_window.h
  * @brief DriverCrateメインウィンドウ定義
- * @version 01.26.00
+ * @version 01.29.00
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -90,6 +90,10 @@
  * Ver.01.24.00 Shunji Ogawa  2026/11/23  選択行の検査用取得と同じ行への結果表示を追加
  * Ver.01.25.00 Shunji Ogawa  2026/11/23  元候補へ結ぶ検査済み規約の表示値を保持
  * Ver.01.26.00 Shunji Ogawa  2026/11/23  取得継続まで同じWiX規約を保持する契約を追加
+ * Ver.01.27.00 Shunji Ogawa  2026/11/29  一件の検査専用操作に選択ZIPを渡す契約を追加
+ * Ver.01.28.00 Shunji Ogawa  2026/11/29  機種別ZIPの新版を閲覧専用の確認候補として表示
+ * Ver.01.28.01 Shunji Ogawa  2026/12/02  通常取得した配置付きSFXの結果を元候補へ戻す契約を補足
+ * Ver.01.29.00 Shunji Ogawa  2026/12/03  格納版を表示した機器行の状態を追加
  * </pre>
  *
  * @note Top-level Win32 Window、TreeTable、およびUI stateを定義します。全member functionは、worker notificationを除き
@@ -273,6 +277,8 @@ private:
 		std::wstring			 currentVersion ;
 		/// Candidateが提示するdriver version
 		std::wstring			 candidateVersion ;
+		/// 現在の候補列に閲覧用の格納版を表示している場合trueです
+		bool					 showsLocalDriverStoreUpdate{} ;
 		/// 操作分類またはdownload/install結果
 		std::wstring			 status ;
 		/// 同じopaque deviceに属する全候補のscan結果内index。現在観測も保持する
@@ -725,7 +731,14 @@ private:
 	[[nodiscard]] bool isInitialPreparationReference(
 		const UpdateCandidate &candidate) const noexcept ;
 	/**
-	 * @brief 更新・検証済み初回と、未導入機器の初回確認だけを通常filterへ残します
+	 * @brief 元計画が生きている機種別ZIPの版を現用ドライバーと比較します
+	 * @param[in] candidate 同じ検索に属する閲覧用の元候補です
+	 * @return 現用より新しく詳細でZIPを検査できるときだけtrueです
+	 * @note 表示専用の条件です。チェックや導入を許可しません
+	 */
+	[[nodiscard]] bool isAsusZipUpdateReference( const UpdateCandidate &candidate) const noexcept ;
+	/**
+	 * @brief 更新・初回導入と、未検査の確認候補を通常filterへ残します
 	 * @param[in] candidate 表示・件数・代表選択へ同じ分類を適用する元候補です
 	 * @return 現在の通常filterに表示する候補の場合trueです
 	 * @note 取得targetへの結合だけを更新推奨へ読み替えません
@@ -779,13 +792,13 @@ private:
 	[[nodiscard]] const OfficialPreparationTarget *inspectionTargetFor(
 		const UpdateCandidate &candidate) const noexcept ;
 	/**
-	 * @brief 元候補で明示した検査専用取得を一件だけ既存workerに依頼します
+	 * @brief 元候補で明示した検査を一件だけ既存workerに依頼します
 	 * @param[in] candidate ダイアログ終了後に照合した現在一覧の一候補です
-	 * @note ここでは規約、従量回線又は導入の同意を発行しません
+	 * @note ASUS機種別ZIPはファイル選択後に元候補と計画を再照合します。規約、従量回線又は導入の同意を発行しません
 	 */
 	void beginInspectionPreparation( const UpdateCandidate &candidate) ;
 	/**
-	 * @brief 検査専用の結果は元候補だけへ戻し、使用できない取得対象を除きます
+	 * @brief 検査専用操作と通常取得の配置付きSFXの結果を元候補だけへ戻し、失効した検査対象を除きます
 	 * @param[in] result 同operationへ受理済みの終端です
 	 * @param[in] cancelled 終端受理前に利用者が取得を取り消した場合trueです
 	 * @note 受理した内容summaryを使い、現在のバージョンや導入選択は変更しません
@@ -796,8 +809,10 @@ private:
 	 * @brief 全snapshot照合を経て既存workerへ取得を一回だけ登録します
 	 * @param[in] approval 対象別判断と任意の元Install選択を持つ所有値です
 	 * @param[in] continueInstall 元選択を検査後の唯一候補へ解決して継続する場合trueです
+	 * @param[in] localArchivePath ASUS機種別検査用に利用者が選んだZIPの経路です。Workerの一操作だけへ渡し、他の取得では空です
 	 */
-	void startPreparation( OfficialPreparationApproval approval, bool continueInstall) ;
+	void startPreparation( OfficialPreparationApproval approval, bool continueInstall,
+						  std::wstring localArchivePath = {}) ;
 	/**
 	 * @brief 同operationのworker解決結果を元選択へ再照合して導入を継続します
 	 * @param[in] result 受理済みの元取得終端です
@@ -974,9 +989,10 @@ private:
 											 bool		 preserveDisplayIntent = false) ;
 
 	/**
-	 * @brief scan candidateを種類・deviceの二階層TreeTableへまとめて表示する
-	 * Filter有効時はinstall可能なrecommendedまたは初回導入候補を持つdeviceを表示する
-	 * 同deviceの現在観測・全候補を詳細へ保持し、現在行優先の名前・分類を一行だけに示す
+	 * @brief Scan候補を種類と機器の二階層で表示する
+	 *
+	 * 通常表示は更新・初回候補と、端末で確認した格納済み新版を持つ機器を表示する
+	 * 同機器の現在構成と全候補は詳細へ保持する
 	 * @param[in] candidates 表示する immutable candidate 群
 	 */
 	void			   populateCandidates( std::span<const UpdateCandidate> candidates) ;

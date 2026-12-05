@@ -2,7 +2,7 @@
 /**
  * @file official_preparation_audit.cpp
  * @brief 取得後監査と表示候補の照合
- * @version 01.07.01
+ * @version 01.08.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -40,6 +40,7 @@
  * Ver.01.06.00 Shunji Ogawa  2026/11/23  元署名索引の同梱INF委譲表示を監査報告で検証
  * Ver.01.07.00 Shunji Ogawa  2026/11/23  元検査行と同じ機器の未同意WiX候補だけを監査報告で受理
  * Ver.01.07.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
+ * Ver.01.08.00 Shunji Ogawa  2026/12/03  音声子の個別結果を一台の署名索引候補へ制限
  * </pre>
  *
  * @note 取得成功と独立した監査結果を扱い、全監査合格時だけ新規候補を検証します
@@ -388,6 +389,7 @@ bool validatePreparationAuditReports( const OfficialPreparationOperationResult &
 		}
 
 		std::unordered_set<std::wstring> reportDevices ;	// 元参照行数と作用device数を分離します
+		bool observedAudio{} ;								// 一つの署名付き元候補だけが個別音声状態を保持できます
 		// 各行は既存の表示専用候補に限り、監査以外のfieldを更新対象にしない
 		for( const OfficialPreparationCandidateAudit &row : report.candidates) {
 			const auto found = known.find( row.identity) ;	// 表示済みの候補を指す非所有参照
@@ -396,9 +398,39 @@ bool validatePreparationAuditReports( const OfficialPreparationOperationResult &
 				return false ;
 			}
 
-			UpdateCandidate candidate = *found->second ;	// 共通監査検証用の一時snapshot
+			UpdateCandidate candidate = *found->second ;		// 共通監査検証用の一時snapshot
+			const auto	   &audio = row.audit.audioComponent ;	// 元署名候補だけの非機密の補足です
+			// 音声子の実観測と保留理由を、同じ候補と実際の監査状態へ照合します
+			if( audio.stage != AudioComponentAuditStage::NONE) {
+				const bool observed =
+					audio.stage ==
+					AudioComponentAuditStage::OBSERVED ;	// 端末適合と所有の確認結果です
+				// 別providerや共有取得で個別の端末結果を発行せず、専用結果から導入候補を作りません
+				if( observedAudio || report.providerId != SIGNED_INDEX_PROVIDER_ID ||
+				   candidate.preparationTargetIdentity != report.targetIdentity ||
+				   candidate.discoveryBasis !=
+					   CandidateDiscoveryBasis::SIGNED_INDEX_COLLECTOR_ATTESTATION ||
+				   decision->target.deviceCount != 1U || report.installerHandoff ||
+				   report.publication.state !=
+					   OfficialPreparationCandidatePublicationState::NOT_STARTED ||
+				   audio.stage > AudioComponentAuditStage::OBSERVED ||
+				   (observed && (audio.diagnostic != 0U || row.audit.systemApplicability !=
+															   CandidateAuditGateState::PASSED)) ||
+				   (!observed &&
+					(audio.diagnostic >= 0 || audio.hasDependencies || audio.hasRecovery ||
+					 row.audit.systemApplicability == CandidateAuditGateState::PASSED))) {
+					return false ;
+				}
+
+				observedAudio = true ;
+			}
+			// 個別観測を実施していない行へ診断や現在設定を引き継ぎません
+			else if( audio.diagnostic != 0 || audio.hasDependencies || audio.hasRecovery) {
+				return false ;
+			}
+
 			// Windowsの標準構成へ委譲する候補に必要な監査状態を別に確認します
-			const bool		inboxDelegation =
+			const bool inboxDelegation =
 				row.audit.systemApplicability == CandidateAuditGateState::INBOX_NULL_DRIVER ;
 			// 現在版・選択候補の変更と、部分失敗からの非適用断定を禁止する
 			if( candidate.providerId != report.providerId || candidate.deviceIdentity.empty() ||

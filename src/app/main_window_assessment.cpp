@@ -2,7 +2,7 @@
 /**
  * @file main_window_assessment.cpp
  * @brief Device観測と全候補の詳細表示・一候補の明示選択
- * @version 01.23.00
+ * @version 01.27.00
  * @date 2026/09/15
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -48,6 +48,10 @@
  * Ver.01.22.00 Shunji Ogawa  2026/11/23  WiXの候補が発行された後も同じ元規約を表示
  * Ver.01.22.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
  * Ver.01.23.00 Shunji Ogawa  2026/11/27  付随INFの所見を候補詳細へ追加
+ * Ver.01.24.00 Shunji Ogawa  2026/11/29  同梱版の取得前順位と検査済み置換を候補詳細に表示
+ * Ver.01.25.00 Shunji Ogawa  2026/11/29  ASUS公式ZIPの内容検査を候補詳細から案内
+ * Ver.01.26.00 Shunji Ogawa  2026/11/29  端末適合性の検査結果を詳細の要約に表示
+ * Ver.01.27.00 Shunji Ogawa  2026/12/03  音声コンポーネントの確認状態と現用設定を候補詳細に表示
  * </pre>
  *
  * @note UI thread限定。固定理由と診断だけを表示し、取得・導入・同意を実行しない
@@ -60,12 +64,14 @@
 #include "core/candidate_audit.h"
 #include "core/device_observation.h"
 #include "core/pending_reference_version.h"
+#include "platform/signed_index_scan.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <commctrl.h>
+#include <format>
 #include <functional>
 #include <limits>
 #include <map>
@@ -166,6 +172,8 @@ struct DeviceDetailEntry {
 	std::wstring								inspectionCandidateIdentity ;
 	/// 同じ候補の元計画に結んだ検査専用IDです
 	std::wstring								inspectionTargetIdentity ;
+	/// 検査専用の元対象が利用者の選んだZIPを使う場合trueです
+	bool										inspectAsusZip{} ;
 	/// 同じ候補の内容検査で確認した閲覧用の全言語です
 	std::shared_ptr<const WixTermsPresentation> wixTerms ;
 	/// 規約の通知に結びついた元候補IDです
@@ -190,6 +198,8 @@ struct DeviceDetailDialog {
 	std::wstring				   selectLabel ;
 	/// 同じ場所で検査を選ぶ場合のボタン表示です
 	std::wstring				   inspectLabel ;
+	/// 同じ場所でASUS公式ZIPを選ぶ場合のボタン表示です
+	std::wstring				   inspectAsusZipLabel ;
 	/// 読み取り専用の標準editを初期化する同期callbackです
 	DLGPROC						   termsDialogProc{} ;
 	/// 閲覧直前に主画面の同じスキャンと元行を照合する同期callbackです
@@ -543,8 +553,11 @@ bool updateDeviceDetailPage( const HWND dialog, const DeviceDetailDialog &state)
 	const auto *entry  = selectedDeviceDetailEntry( dialog, state) ;	// 元順とparamを照合済みです
 	const auto	button = GetDlgItem( dialog, IDYES) ;					// 同じ通常選択ボタンで検査専用操作を案内します
 	const bool	inspect =
-		entry && !entry->inspectionTargetIdentity.empty() ;	// 元計画へ結んだ取得だけです
-	SetWindowTextW( button, inspect ? state.inspectLabel.c_str() : state.selectLabel.c_str()) ;
+		entry && !entry->inspectionTargetIdentity.empty() ;	// 元計画へ結んだ検査だけです
+	const auto &label =
+		inspect ? (entry->inspectAsusZip ? state.inspectAsusZipLabel : state.inspectLabel)
+				: state.selectLabel ;	// 当該行が使う明示操作の表示です
+	SetWindowTextW( button, label.c_str()) ;
 	EnableWindow( button, entry && (entry->selectable || inspect) ? TRUE : FALSE) ;
 	const auto termsButton = GetDlgItem( dialog, IDC_DEVICE_DETAIL_TERMS) ;	// 当該行の閲覧操作です
 	const bool viewTerms   = canViewWixTerms( entry) ;						// 元規約がある行でだけボタンを表示します
@@ -1294,10 +1307,11 @@ bool MainWindow::showSelectedCandidateDetails()
 	const auto deviceIdentity =
 		candidates_[row->deviceIndex].deviceIdentity ;	// 同deviceの不透明な結合値
 	DeviceDetailDialog state{} ;						// Modal中は元候補vectorを借用せず所有snapshotだけを参照する
-	state.title			  = row->primaryText + L" — " + loadString( IDS_ASSESSMENT_TITLE) ;
-	state.selectLabel	  = loadString( IDS_DETAIL_SELECT_CANDIDATE) ;
-	state.inspectLabel	  = loadString( IDS_DETAIL_ACQUIRE_INSPECTION) ;
-	state.termsDialogProc = installTermsDialogProc ;
+	state.title				  = row->primaryText + L" — " + loadString( IDS_ASSESSMENT_TITLE) ;
+	state.selectLabel		  = loadString( IDS_DETAIL_SELECT_CANDIDATE) ;
+	state.inspectLabel		  = loadString( IDS_DETAIL_ACQUIRE_INSPECTION) ;
+	state.inspectAsusZipLabel = loadString( IDS_ASUS_ZIP_INSPECTION_BUTTON) ;
+	state.termsDialogProc	  = installTermsDialogProc ;
 	// Modalで借用するMainWindowと機器IDは同期閲覧が閉じるまで生存します
 	state.validateTerms = [this, session, &deviceIdentity]( const DeviceDetailEntry &entry) {
 		// 行の再発行、別機器又はスキャンの変更後に以前の本文を開かない
@@ -1349,10 +1363,11 @@ bool MainWindow::showSelectedCandidateDetails()
 						   isSelectableCandidate( candidate) &&
 						   (!showRecommendedOnly_ || visibleInRecommendedFilter( candidate)) ;
 		const auto *inspection = inspectionTargetFor( candidate) ;	// 導入選択とは別の現計画です
-		// 検査専用の取得を許す行だけに、他候補への差替えを拒む元識別子を写します
+		// 検査を許す行だけに、他候補への差替えを拒む元識別子と方式を写します
 		if( inspection) {
 			entry.inspectionCandidateIdentity = candidate.identity ;
 			entry.inspectionTargetIdentity	  = inspection->identity ;
+			entry.inspectAsusZip = inspection->resourceId == ASUS_MODEL_ZIP_INSPECTION_RESOURCE ;
 		}
 
 		const auto unknown = loadString( IDS_VALUE_UNKNOWN) ;	// 欠損値を版や日付へ補完しない
@@ -1364,8 +1379,9 @@ bool MainWindow::showSelectedCandidateDetails()
 						  version.empty() ? unknown : version,
 						 candidate.driverDate.empty() ? unknown : candidate.driverDate,
 						 candidate.sourceName.empty() ? unknown : candidate.sourceName,
-						 inspection ? loadString( IDS_DETAIL_INSPECTION_AVAILABLE)
-									: formatCandidateState( candidate)} ;
+						 entry.inspectAsusZip ? loadString( IDS_ASUS_ZIP_INSPECTION_AVAILABLE)
+						 : inspection		  ? loadString( IDS_DETAIL_INSPECTION_AVAILABLE)
+											  : formatCandidateState( candidate)} ;
 		UINT stateResource = IDS_DETAIL_TIP_UNKNOWN ;	// 表示文字列ではなく元状態から説明を作ります
 		const bool pending =
 			!candidate.installable && candidate.providerId == SIGNED_INDEX_PROVIDER_ID &&
@@ -1384,7 +1400,8 @@ bool MainWindow::showSelectedCandidateDetails()
 		}
 		// 導入が選べない同じ行でも検査用の明示ボタンを案内します
 		else if( inspection) {
-			stateResource = IDS_DETAIL_INSPECTION_TIP ;
+			stateResource =
+				entry.inspectAsusZip ? IDS_ASUS_ZIP_INSPECTION_TIP : IDS_DETAIL_INSPECTION_TIP ;
 		}
 		// 明示的な不適合を未知と区別します
 		else if( candidate.audit.systemApplicability == CandidateAuditGateState::REJECTED) {
@@ -1404,19 +1421,81 @@ bool MainWindow::showSelectedCandidateDetails()
 			const auto relation = classifyPendingReferenceVersion(
 				candidate, candidates_, session) ;	// 元同device観測の比較です
 			stateResource =
-				relation == PendingReferenceVersion::NEWER	 ? IDS_DETAIL_TIP_PENDING_NEWER
+				relation == PendingReferenceVersion::OLDER &&
+						candidate.windowsInboxReplacement ==
+							WindowsInboxReplacementState::PENDING_REVIEW
+					? IDS_DETAIL_TIP_INBOX_RANK_REVIEW
+				: relation == PendingReferenceVersion::NEWER ? IDS_DETAIL_TIP_PENDING_NEWER
 				: relation == PendingReferenceVersion::SAME	 ? IDS_DETAIL_TIP_PENDING_SAME
 				: relation == PendingReferenceVersion::OLDER ? IDS_DETAIL_TIP_PENDING_OLDER
 															 : IDS_DETAIL_TIP_UNKNOWN ;
 		}
 		// 検査済み候補の元操作分類を使います
 		else if( candidate.installable) {
-			stateResource = candidate.action == DriverAction::DOWNGRADE	  ? IDS_DETAIL_TIP_OLDER
-							: candidate.action == DriverAction::REINSTALL ? IDS_DETAIL_TIP_SAME
-																		  : IDS_DETAIL_TIP_NEWER ;
+			stateResource =
+				candidate.windowsInboxReplacement == WindowsInboxReplacementState::VERIFIED
+					? IDS_REFERENCE_INBOX_REPLACEMENT
+				: candidate.action == DriverAction::DOWNGRADE ? IDS_DETAIL_TIP_OLDER
+				: candidate.action == DriverAction::REINSTALL ? IDS_DETAIL_TIP_SAME
+															  : IDS_DETAIL_TIP_NEWER ;
 		}
 
 		std::wstring explanation = loadString( stateResource) ;	// Snapshotの短い説明だけです
+		const auto	&audio = candidate.audit.audioComponent ;	// 元配布と一台に結ぶ個別の状態です
+		constexpr std::array<UINT, 9U> AUDIO_MESSAGES{
+			0U,
+			IDS_DETAIL_AUDIO_CONTENT,
+			IDS_DETAIL_AUDIO_CHILD,
+			IDS_DETAIL_AUDIO_PARENT,
+			IDS_DETAIL_AUDIO_REGISTERED,
+			IDS_DETAIL_AUDIO_SELECTION,
+			IDS_DETAIL_AUDIO_OWNERSHIP,
+			IDS_DETAIL_AUDIO_RECHECK,
+			IDS_DETAIL_AUDIO_OBSERVED} ;	// 個別段階の固定文言です
+		const auto audioIndex =
+			// 既知の表示状態だけを使います
+			static_cast<std::size_t>( audio.stage) ;
+		// 同じスキャンの元音声候補だけ、通常説明を具体的な検査結果へ差し替えます
+		if( !candidate.current && session != 0U &&
+		   controller_.state() == ApplicationState::SCAN_READY &&
+		   isCandidateDetailsValid( candidate, session) && audioIndex > 0U &&
+		   audioIndex < AUDIO_MESSAGES.size()) {
+			// 既に同じか新しい版の場合は旧署名の取得失敗と区別します
+			const UINT audioResource =
+				audio.stage == AudioComponentAuditStage::REGISTERED &&
+						audio.diagnostic ==
+							static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_REVISION_MISMATCH))
+					? IDS_DETAIL_AUDIO_NOT_NEWER
+					: AUDIO_MESSAGES[audioIndex] ;
+			explanation		 = loadString( audioResource) ;
+			entry.columns[4] = explanation ;
+			// 保持を確認できていない現在のサービス設定だけを案内します
+			if( audio.hasDependencies) {
+				explanation += L" " + loadString( IDS_DETAIL_AUDIO_DEPENDENCIES) ;
+			}
+
+			// 回復設定と依存設定は別の現在値です
+			if( audio.hasRecovery) {
+				explanation += L" " + loadString( IDS_DETAIL_AUDIO_RECOVERY) ;
+			}
+
+			// キーボードで確認する区分欄にも同じ設定の保留を短く表示します
+			if( audio.hasDependencies || audio.hasRecovery) {
+				const UINT settings =
+					audio.hasDependencies && audio.hasRecovery ? IDS_DETAIL_AUDIO_PENDING_BOTH
+					: audio.hasDependencies
+						? IDS_DETAIL_AUDIO_PENDING_DEPENDENCIES
+						: IDS_DETAIL_AUDIO_PENDING_RECOVERY ;	// 現在値に対応する短い案内です
+				entry.columns[4] = loadString( settings) ;
+			}
+
+			// 候補詳細へは元診断の数値だけを付記します
+			if( audio.diagnostic != 0U) {
+				explanation +=
+					std::format( L" 0x{:08X}", static_cast<std::uint32_t>( audio.diagnostic)) ;
+			}
+		}
+
 		// 付随INFの所見は状態のセルを指したときにも表示する
 		if( candidate.unresolvedCopyInfCount != 0U) {
 			explanation += L" " + loadString( IDS_INDEX_COPYINF_UNRESOLVED) ;
@@ -1594,7 +1673,7 @@ bool MainWindow::showSelectedCandidateDetails()
 		const auto	 approvalPrefix =
 			// 対象名とは区別します
 			approvalPattern.substr( 0U, approvalPattern.find( L"%1")) ;
-		constexpr std::array<UINT, 15> resultResources{
+		constexpr std::array<UINT, 20> resultResources{
 			IDS_PREPARATION_FAILED,
 			IDS_PREPARATION_ACQUIRED,
 			IDS_PREPARATION_NOT_SELECTED,
@@ -1609,7 +1688,12 @@ bool MainWindow::showSelectedCandidateDetails()
 			IDS_INDEX_CONTENT_FAILED,
 			IDS_INDEX_CONTENT_COMPLETED,
 			IDS_INDEX_SCAN_PARTIAL,
-			IDS_INDEX_SCAN_UNAVAILABLE} ;	// 本文/対象名を採用しない有限allowlistです
+			IDS_INDEX_SCAN_UNAVAILABLE,
+			IDS_ASUS_ZIP_RANK_APPLICABLE,
+			IDS_ASUS_ZIP_RANK_MISMATCH,
+			IDS_ASUS_ZIP_RANK_REGRESSION,
+			IDS_ASUS_ZIP_RANK_UNDETERMINED,
+			IDS_DETAIL_INSPECTION_FAILED} ;	// 本文/対象名を採用しない有限allowlistです
 		std::size_t start{} ;				// 元reportの読取りだけを行います
 		// 固定状態の重複を除き、巨大な全対象reportを移植しません
 		while( start < preparationResultText_.size()) {

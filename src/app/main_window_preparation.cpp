@@ -2,7 +2,7 @@
 /**
  * @file main_window_preparation.cpp
  * @brief 公式配布物の取得確認と結果表示
- * @version 01.17.00
+ * @version 01.20.02
  * @date 2026/09/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -57,6 +57,11 @@
  * Ver.01.15.00 Shunji Ogawa  2026/11/23  同じ検査用取得と候補へ表示用規約を結ぶ
  * Ver.01.16.00 Shunji Ogawa  2026/11/23  元規約を同じ選択と取得後の導入確認へ引き継ぐ
  * Ver.01.17.00 Shunji Ogawa  2026/11/27  選択した配布物のHTTP失敗に応じた案内を追加
+ * Ver.01.18.00 Shunji Ogawa  2026/11/29  元候補に結ぶASUS公式ZIPの選択と内容検査結果を接続
+ * Ver.01.19.00 Shunji Ogawa  2026/11/29  元選択にWindows順位の結果を対応付けて表示
+ * Ver.01.20.00 Shunji Ogawa  2026/12/02  配置付きSFXの順位確認と導入保留を表示
+ * Ver.01.20.01 Shunji Ogawa  2026/12/02  通常取得した配置付きSFXの保留を元候補の詳細に反映
+ * Ver.01.20.02 Shunji Ogawa  2026/12/02  集約前の索引診断件数を取得と検査の詳細へ反映
  * </pre>
  *
  * @note UI thread専用です。Payload URL・端末識別子は非表示で、EULA内のURLは文字列に限ります
@@ -73,6 +78,7 @@
 #include "core/provider_registry.h"
 #include "platform/windows_error.h"
 #include "platform/local_scan_diagnostics.h"
+#include "platform/signed_index_scan.h"
 
 #include <CommCtrl.h>
 #include <Windows.h>
@@ -83,6 +89,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <optional>
 #include <stdexcept>
@@ -94,6 +101,109 @@
 
 namespace drivercrate {
 namespace {
+//------------------------------------------------------------------------------
+/**
+ * @brief 利用者が選んだASUS機種別の検査対象を共通計画の他の項目と区別します
+ * @param[in] decision 元計画の対象と利用者の選択です
+ * @return 署名索引のASUS機種別検査を選択した場合trueです
+ */
+//------------------------------------------------------------------------------
+bool isAsusLocalArchiveSelection( const OfficialPreparationDecision &decision) noexcept
+{
+	return decision.acquire && decision.target.providerId == SIGNED_INDEX_PROVIDER_ID &&
+		   decision.target.resourceId == ASUS_MODEL_ZIP_INSPECTION_RESOURCE ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 利用者が選んだZIPの検査結果の表示を選びます
+ * @param[in] state 同じ操作について状態機械が受理した終端です
+ * @param[in] rank 検査と同じ対象のWindows順位です。未確認の場合はnullptrです
+ * @return 内容・適合の確認、取消し、失敗を区別するresource IDです
+ */
+//------------------------------------------------------------------------------
+UINT asusZipInspectionResultResource( const OfficialPreparationItemState state,
+									 const AsusModelZipRankSummary	   *rank) noexcept
+{
+	// 署名行に結ぶローカル検査の完了と、それ以外の終端を区別します
+	switch( state) {
+		// 元タスクのローカル検査が成功しました
+		case OfficialPreparationItemState::LOCAL_INSPECTION_COMPLETED:
+			break ;
+
+		// 利用者の取消しを独立して表示します
+		case OfficialPreparationItemState::CANCELLED:
+			return IDS_PREPARATION_CANCELLED ;
+		// 失敗、拒否又は想定外の終端では検査完了を表示しません
+		default:
+			return IDS_DETAIL_INSPECTION_FAILED ;
+	}
+
+	// WindowsのAPI失敗や順位の不足を、非適用の確定として表示しません
+	if( !rank || rank->error != 0U) {
+		return IDS_ASUS_ZIP_RANK_UNDETERMINED ;
+	}
+
+	// 同じ端末で成立した判定だけから適合と非適合を表示します
+	switch( rank->decision) {
+		// 互換一覧と現用ドライバーとの順位比較に合格しました
+		case OfficialDriverRankDecision::APPLICABLE:
+			return IDS_ASUS_ZIP_RANK_APPLICABLE ;
+		// クラス又はPnPの照合が一致しません
+		case OfficialDriverRankDecision::CLASS_MISMATCH:
+		// 候補INFが元端末のIDに一致しません
+		case OfficialDriverRankDecision::CANDIDATE_NOT_MATCHED:
+			return IDS_ASUS_ZIP_RANK_MISMATCH ;
+		// 端末への一致の具体性又はWindows順位が現用より低い結果です
+		case OfficialDriverRankDecision::IDENTIFIER_POSITION_REGRESSION:
+		// Windowsが返した識別子順位が現用より低い結果です
+		case OfficialDriverRankDecision::IDENTIFIER_SCORE_REGRESSION:
+		// 署名等を含めた順位が現用より低い結果です
+		case OfficialDriverRankDecision::OVERALL_RANK_REGRESSION:
+			return IDS_ASUS_ZIP_RANK_REGRESSION ;
+		// 両方の順位を比較できない結果は未確認のまま示します
+		default:
+			return IDS_ASUS_ZIP_RANK_UNDETERMINED ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Windows順位の通知を同じ一件の受理済みローカル検査へ照合します
+ * @param[in] rank 元端末のWindows順位の通知です
+ * @param[in] approval 同じ操作を開始した時点の元承認です
+ * @param[in] result 同じ操作について状態機械が受理した結果です
+ * @return 形式と元選択と同じ検査証拠が一致したときだけtrueです
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool validAsusZipRankSummary( const AsusModelZipRankSummary			&rank,
+										   const OfficialPreparationApproval		&approval,
+										   const OfficialPreparationOperationResult &result)
+{
+	const auto selected =
+		std::ranges::find_if( approval.decisions,
+							 isAsusLocalArchiveSelection) ;	// 元承認の一件だけを借ります
+	const auto item =
+		std::ranges::find( result.items, rank.targetIdentity,
+						  &OfficialPreparationItem::identity) ;	// 同じ検査対象の終端です
+	// 取消し・別対象・破損通知には適合性の判定を適用しません
+	if( rank.targetIdentity.empty() || selected == approval.decisions.end() ||
+	   std::ranges::count( approval.decisions, true, &OfficialPreparationDecision::acquire) != 1 ||
+	   selected->target.identity != rank.targetIdentity || item == result.items.end() ||
+	   result.approvalError != OfficialPreparationError::NONE || result.controlError != 0U ||
+	   item->result.state != OfficialPreparationItemState::LOCAL_INSPECTION_COMPLETED ||
+	   item->result.error != 0U || item->result.byteCount != 0U || !item->result.localInspection ||
+	   rank.error > 0 || rank.decision < OfficialDriverRankDecision::NOT_EVALUATED ||
+	   rank.decision > OfficialDriverRankDecision::OVERALL_RANK_REGRESSION ||
+	   (rank.error != 0U && rank.decision != OfficialDriverRankDecision::NOT_EVALUATED)) {
+		return false ;
+	}
+
+	return item->result.localInspection->matches( {approval.operationId, approval.scanSessionId,
+												  approval.planId, selected->target,
+												  selected->restrictedNetworkApproved}) ;
+}
+
 //------------------------------------------------------------------------------
 /**
  * @brief 取得の元診断に応じて利用者が取れる操作を選ぶ
@@ -1313,32 +1423,73 @@ const OfficialPreparationTarget *MainWindow::inspectionTargetFor(
 
 //------------------------------------------------------------------------------
 /**
- * @brief 元候補で明示した検査専用取得を一件だけ既存workerに依頼します
+ * @brief 元候補で明示した検査を一件だけ既存workerに依頼します
  * @param[in] candidate ダイアログ終了後に照合した現在一覧の一候補です
- * @note ここでは規約、従量回線又は導入の同意を発行しません
+ * @note ASUS機種別ZIPはファイル選択後に元候補と計画を再照合します。規約、従量回線又は導入の同意を発行しません
  */
 //------------------------------------------------------------------------------
 void MainWindow::beginInspectionPreparation( const UpdateCandidate &candidate)
 {
-	const auto *target = inspectionTargetFor( candidate) ;	// 押された一候補の現在の取得対象です
-	const auto *plan   = controller_.preparationPlan() ;	// 取消しまで保持する承認へ内容を複写します
-	// 処理開始前に同じ候補・計画を再照合し、他の対象を自動選択しません
-	if( closing_ || !target || !plan) {
-		setStatus( loadString( IDS_DETAIL_TIP_STALE), false) ;
-		return ;
+	OfficialPreparationApproval approval ;	// 一件選択と元計画の全対象を所有します
+	// ファイル選択に入る前に計画と対象の借用を終えます
+	{
+		const auto *target = inspectionTargetFor( candidate) ;	// 一候補の現在の検査対象です
+		const auto *plan   = controller_.preparationPlan() ;	// 検査対象を発行した元計画です
+		// 処理開始前に同じ候補と計画を再照合します
+		if( closing_ || !target || !plan) {
+			setStatus( loadString( IDS_DETAIL_TIP_STALE), false) ;
+			return ;
+		}
+
+		approval.scanSessionId = plan->scanSessionId ;
+		approval.planId		   = plan->planId ;
+		approval.limits		   = plan->limits ;
+		approval.decisions.reserve( plan->targets.size()) ;
+		// 他の元対象は未選択とし、次の操作へ引き継ぐ元条件を保持します
+		for( const auto &entry : plan->targets) {
+			approval.decisions.push_back( {.target = entry, .acquire = &entry == target}) ;
+		}
 	}
 
-	OfficialPreparationApproval approval ;	// 既存の元計画全体への一件だけの取得選択です
-	approval.scanSessionId = plan->scanSessionId ;
-	approval.planId		   = plan->planId ;
-	approval.limits		   = plan->limits ;
-	approval.decisions.reserve( plan->targets.size()) ;
-	// 他の元対象は明示的に未選択とし、次の操作に必要な元条件を保持します
-	for( const auto &entry : plan->targets) {
-		approval.decisions.push_back( {.target = entry, .acquire = &entry == target}) ;
+	std::wstring localArchivePath ;	// 今回のworker commandだけが受け取る選択経路です
+	const auto	 asusSelection =
+		std::ranges::find_if( approval.decisions,
+							 isAsusLocalArchiveSelection) ;	// 所有した元選択です
+	// ASUS機種別だけは本人が用意したZIPを一件選びます
+	if( asusSelection != approval.decisions.end()) {
+		const auto candidateIdentity = candidate.identity ;			// ダイアログへ入る前の元候補です
+		const auto deviceIdentity	 = candidate.deviceIdentity ;	// 同じ候補を持つ元機器です
+		// 選択の取消しや画面の終了では元計画を消費しません
+		if( !selectUserPackage( IDS_ASUS_ZIP_SELECTION_NOTICE, IDS_ASUS_ZIP_DIALOG_TITLE,
+							  IDS_ASUS_ZIP_FILTER_NAME, localArchivePath) ||
+		   closing_) {
+			return ;
+		}
+
+		const auto *currentPlan = controller_.preparationPlan() ;	// 選択後の現計画だけを借用します
+		// 変更されたscan、計画、上限、元対象に選択ZIPを結び直しません
+		if( !currentPlan || controller_.scanSessionId() != approval.scanSessionId ||
+		   currentPlan->scanSessionId != approval.scanSessionId ||
+		   currentPlan->planId != approval.planId || currentPlan->limits != approval.limits ||
+		   !std::ranges::equal( currentPlan->targets, approval.decisions, std::ranges::equal_to{},
+							   std::identity{}, &OfficialPreparationDecision::target)) {
+			setStatus( loadString( IDS_DETAIL_TIP_STALE), false) ;
+			return ;
+		}
+
+		const auto currentCandidate = std::ranges::find(
+			candidates_, candidateIdentity, &UpdateCandidate::identity) ;	// 選択後の同じ匿名候補です
+		// 失効した機器や対象の候補にはファイル選択を適用しません
+		if( currentCandidate == candidates_.end() ||
+		   currentCandidate->deviceIdentity != deviceIdentity ||
+		   currentCandidate->inspectionTargetIdentity != asusSelection->target.identity ||
+		   !inspectionTargetFor( *currentCandidate)) {
+			setStatus( loadString( IDS_DETAIL_TIP_STALE), false) ;
+			return ;
+		}
 	}
 
-	startPreparation( std::move( approval), false) ;
+	startPreparation( std::move( approval), false, std::move( localArchivePath)) ;
 }
 
 //------------------------------------------------------------------------------
@@ -1346,9 +1497,11 @@ void MainWindow::beginInspectionPreparation( const UpdateCandidate &candidate)
  * @brief 全snapshot照合を経て既存workerへ取得を一回だけ登録します
  * @param[in] approval 対象別判断と任意の元Install選択を持つ所有値です
  * @param[in] continueInstall 元選択を検査後の唯一候補へ解決して継続する場合trueです
+ * @param[in] localArchivePath ASUS機種別検査用に利用者が選んだZIPの経路です。Workerの一操作だけへ渡し、他の取得では空です
  */
 //------------------------------------------------------------------------------
-void MainWindow::startPreparation( OfficialPreparationApproval approval, const bool continueInstall)
+void MainWindow::startPreparation( OfficialPreparationApproval approval, const bool continueInstall,
+								  std::wstring localArchivePath)
 {
 	const auto selected = static_cast<std::uint32_t>(
 		std::ranges::count_if( approval.decisions, []( const auto &decision) {
@@ -1395,13 +1548,16 @@ void MainWindow::startPreparation( OfficialPreparationApproval approval, const b
 	preparationTotal_	  = selected ;
 	preparationCompleted_ = 0 ;
 	preparationResultText_.clear() ;
-	setStatus(
-		formatResource( IDS_PREPARATION_PROGRESS, L"0 / " + std::to_wstring( selected) + L" (0%)"),
-		true) ;
+	const UINT progressResource = localArchivePath.empty()
+									  ? IDS_PREPARATION_PROGRESS
+									  : IDS_ASUS_ZIP_INSPECTION_PROGRESS ;	// 元操作の進捗です
+	setStatus( formatResource( progressResource, L"0 / " + std::to_wstring( selected) + L" (0%)"),
+			  true) ;
 	updateCommandState() ;
 	bool queued{} ;	// 有限queueが取得commandを受理した場合true
 	try {
-		queued = worker_ != nullptr && worker_->requestPreparation( approval) ;
+		queued = worker_ != nullptr &&
+				 worker_->requestPreparation( approval, std::move( localArchivePath)) ;
 	} catch( ...) {
 		// Queue用copyの例外も未実行の制御エラーとして完了し、同意を自動再送しない
 		queued = false ;
@@ -1442,7 +1598,11 @@ void MainWindow::processPreparationProgress( const WorkerEvent &event)
 								std::to_wstring( preparationTotal_) + L" (" +
 								// 確定件数
 								std::to_wstring( percent) + L"%)" ;
-	setStatus( formatResource( IDS_PREPARATION_PROGRESS, counts) +
+	const UINT progressResource = std::ranges::any_of( preparationApproval_.decisions,
+													  isAsusLocalArchiveSelection)
+									  ? IDS_ASUS_ZIP_INSPECTION_PROGRESS
+									  : IDS_PREPARATION_PROGRESS ;	// 元承認が示す進捗の用途です
+	setStatus( formatResource( progressResource, counts) +
 				  (controller_.state() == ApplicationState::CANCELLING_PREPARATION
 					   ? L" / " + loadString( IDS_PREPARATION_CANCELLING)
 					   : L""),
@@ -1484,27 +1644,22 @@ void MainWindow::processPreparationCompleted( const OfficialPreparationOperation
 
 	const bool continueInstall = std::exchange( continueInstallAfterPreparation_, false) &&
 								 !cancelled ;	// 同操作だけ一回消費します
-	// 取得したtargetだけを消費し、未選択の原参照metadataは初めから保持します
-	for( auto &candidate : candidates_) {
-		const auto decision = std::ranges::find(
-			preparationApproval_.decisions, candidate.preparationTargetIdentity,
-			[]( const auto &entry) { return entry.target.identity ; }) ;	// 原承認です
-		// 使用済み/不明targetを再選択させず、未選択Bの権限は残plan検証まで作りません
-		if( controller_.state() == ApplicationState::FAILURE ||
-		   decision == preparationApproval_.decisions.end() || decision->acquire) {
-			candidate.preparationTargetIdentity.clear() ;
-		}
-	}
-
 	const auto indexTargetCount	  = static_cast<std::size_t>( std::ranges::count_if(
 		  preparationApproval_.decisions, []( const OfficialPreparationDecision &value) {
 			  return value.target.providerId == SIGNED_INDEX_PROVIDER_ID ;
 		  })) ; // 未選択も含む元計画の索引対象数
 	const auto selectedIndexCount = static_cast<std::size_t>( std::ranges::count_if(
 		preparationApproval_.decisions, []( const OfficialPreparationDecision &value) {
-			return value.target.providerId == SIGNED_INDEX_PROVIDER_ID && value.acquire ;
-		})) ; // 確定内容通知を持ち得る元選択数
-	bool	   indexBound =
+			return value.target.providerId == SIGNED_INDEX_PROVIDER_ID && value.acquire &&
+				   !isAsusLocalArchiveSelection( value) ;
+		})) ; // 取得と別に索引summaryを受け取る元選択数です
+	const bool inspectAsusZip	  = std::ranges::any_of(
+		preparationApproval_.decisions, isAsusLocalArchiveSelection) ;	// 今回の検査専用操作です
+	// 各保持関係と追加の公開IDに、独立したASUS専用索引の行を加えた表示集計の上限です
+	constexpr auto MAXIMUM_INDEX_SUMMARY_RELATIONS = index_capacity::RETAINED_RELATIONS +
+													 index_capacity::WHOLE_PUBLIC_IDS +
+													 index_capacity::RECORDS ;
+	bool indexBound =
 		controller_.state() != ApplicationState::FAILURE &&
 		result.approvalError == OfficialPreparationError::NONE &&
 		indexSummary.operationId == result.operationId &&
@@ -1512,13 +1667,12 @@ void MainWindow::processPreparationCompleted( const OfficialPreparationOperation
 		indexSummary.planId == result.planId && indexSummary.items.size() <= 256U &&
 		indexSummary.items.size() <= selectedIndexCount && indexSummary.plannedTargets <= 256U &&
 		indexSummary.plannedTargets == indexTargetCount && indexSummary.authorityError <= 0 &&
-		indexSummary.unavailableRelations <= index_capacity::RETAINED_RELATIONS &&
-		indexSummary.capacityRejectedRelations <= index_capacity::RETAINED_RELATIONS &&
+		indexSummary.unavailableRelations <= MAXIMUM_INDEX_SUMMARY_RELATIONS &&
 		indexSummary.plannedTargets <=
-			index_capacity::RETAINED_RELATIONS - indexSummary.unavailableRelations &&
+			MAXIMUM_INDEX_SUMMARY_RELATIONS - indexSummary.unavailableRelations &&
 		indexSummary.capacityRejectedRelations <=
-			index_capacity::RETAINED_RELATIONS - indexSummary.unavailableRelations -
-				indexSummary.plannedTargets ;			// 原計画と同じ有限な全lookup件数
+			MAXIMUM_INDEX_SUMMARY_RELATIONS - indexSummary.unavailableRelations -
+				indexSummary.plannedTargets ;			// 全lookupの診断件数と元計画対象数の合計
 	std::vector<std::wstring_view> indexIdentities ;	// 画面へ適用する一意opaqueだけを借用します
 	// 全有限結果を元承認・取得結果へ照合し、一件不正なら索引表示全体を拒否します
 	for( const auto &item : indexSummary.items) {
@@ -1600,21 +1754,48 @@ void MainWindow::processPreparationCompleted( const OfficialPreparationOperation
 	// 同planの未変更有限summaryだけを次scanまで表示所有します
 	if( indexBound) {
 		indexPreparationSummary_ = indexSummary ;
+		// 順位の通知は他の共通取得結果と分け、同じ保護検査の終端へ照合します
+		if( indexPreparationSummary_.asusRank &&
+		   (cancelled || !validAsusZipRankSummary( *indexPreparationSummary_.asusRank,
+												  preparationApproval_, result))) {
+			indexPreparationSummary_.asusRank.reset() ;
+		}
 	} else {
 		indexPreparationSummary_ = {} ;
 	}
 
 	finishInspectionPreparation( result, cancelled) ;
+	// 結果を元候補へ戻した後で取得したtargetだけを消費します
+	for( auto &candidate : candidates_) {
+		const auto decision = std::ranges::find(
+			preparationApproval_.decisions, candidate.preparationTargetIdentity,
+			[]( const auto &entry) { return entry.target.identity ; }) ;	// 原承認です
+		// 使用済み/不明targetを再選択させず、未選択の権限は残plan検証まで作りません
+		if( controller_.state() == ApplicationState::FAILURE ||
+		   decision == preparationApproval_.decisions.end() || decision->acquire) {
+			candidate.preparationTargetIdentity.clear() ;
+		}
+	}
+
+	const auto *asusRank = indexPreparationSummary_.asusRank
+							   ? &*indexPreparationSummary_.asusRank
+							   : nullptr ;	// 同じ元検査として受理した順位です
 
 	recordPreparationResultDiagnostics( preparationApproval_, result,
 									   indexBound ? &indexPreparationSummary_ : nullptr) ;
 
+	const bool controlFailed = controller_.state() == ApplicationState::FAILURE ||
+							   result.approvalError != OfficialPreparationError::NONE ||
+							   result.controlError != 0 ;	// 操作全体の終端を確認します
+	UINT asusResultResource =
+		IDS_DETAIL_INSPECTION_FAILED ;	// 同じローカル検査の終端だけで確定します
 	// 完了結果を状態機械が失敗とした場合は正常完了の説明を使用しない
 	if( controller_.state() == ApplicationState::FAILURE) {
 		preparationResultText_ = loadString( IDS_PREPARATION_FAILED) + L"\r\n" +
 								 formatNativeError( static_cast<NativeError>( E_UNEXPECTED)) ;
 	} else {
-		preparationResultText_ = loadString( IDS_PREPARATION_INTRO) + L"\r\n\r\n" ;
+		preparationResultText_ =
+			inspectAsusZip ? std::wstring{} : loadString( IDS_PREPARATION_INTRO) + L"\r\n\r\n" ;
 		// 承認検証または処理制御のerrorを対象別結果と併せて表示する
 		if( result.approvalError != OfficialPreparationError::NONE || result.controlError != 0) {
 			preparationResultText_ +=
@@ -1628,6 +1809,11 @@ void MainWindow::processPreparationCompleted( const OfficialPreparationOperation
 		for( std::size_t index = 0; index < preparationApproval_.decisions.size(); ++index) {
 			// 結果の表示名と上限を取得する開始時の固定対象
 			const OfficialPreparationDecision &decision = preparationApproval_.decisions[index] ;
+			// ローカル検査の説明には本人が選択した一件の結果だけを表示します
+			if( inspectAsusZip && !isAsusLocalArchiveSelection( decision)) {
+				continue ;
+			}
+
 			// 対象snapshotに対応する一意の結果
 			const auto item = std::find_if( result.items.begin(), result.items.end(),
 										   [&]( const OfficialPreparationItem &entry) {
@@ -1635,6 +1821,22 @@ void MainWindow::processPreparationCompleted( const OfficialPreparationOperation
 										   }) ;
 			// 承認／制御エラーの結果欠落を成功で補わない
 			if( item == result.items.end()) {
+				continue ;
+			}
+
+			// ASUS機種別の検査は、元タスクの終端と数値だけを表示します
+			if( inspectAsusZip) {
+				asusResultResource =
+					controlFailed ? IDS_DETAIL_INSPECTION_FAILED
+								  : asusZipInspectionResultResource( item->result.state, asusRank) ;
+				const auto error =
+					asusRank ? asusRank->error : item->result.error ;	// 元の診断値です
+				preparationResultText_ +=
+					loadString( asusResultResource) +
+					(error != 0 && asusResultResource != IDS_PREPARATION_CANCELLED
+						 ? L"\r\n" + formatNativeError( error)
+						 : L"") +
+					L"\r\n\r\n" ;
 				continue ;
 			}
 
@@ -1800,7 +2002,7 @@ void MainWindow::processPreparationCompleted( const OfficialPreparationOperation
 							indexSummary.unavailableRelations != 0U ||
 							indexSummary.capacityRejectedRelations != 0U) ;	// 未確認も保持します
 	// 同じ取得結果を保持しても、不正summaryの破棄を内容検査成功へ昇格しません
-	if( indexTargetCount != 0U && !indexBound) {
+	if( !inspectAsusZip && indexTargetCount != 0U && !indexBound) {
 		preparationResultText_ +=
 			loadString( IDS_INDEX_CONTENT_FAILED) + L"\r\n" + loadString( IDS_INDEX_ROUTING_PENDING) +
 			L"\r\n" + formatNativeError( static_cast<NativeError>( E_UNEXPECTED)) + L"\r\n\r\n" ;
@@ -1848,13 +2050,11 @@ void MainWindow::processPreparationCompleted( const OfficialPreparationOperation
 		preparationResultText_ += loadString( IDS_INDEX_ROUTING_PENDING) + L"\r\n\r\n" ;
 	}
 
-	setStatus( loadString( controller_.state() == ApplicationState::FAILURE ||
-								 result.approvalError != OfficialPreparationError::NONE ||
-								 result.controlError != 0
-							 ? IDS_PREPARATION_FAILED
-						 : indexIncomplete ? IDS_INDEX_CONTENT_PARTIAL
-										   : IDS_PREPARATION_DONE),
-			  false) ;
+	const UINT statusResource = inspectAsusZip ? asusResultResource
+								: indexIncomplete
+									? IDS_INDEX_CONTENT_PARTIAL
+									: IDS_PREPARATION_DONE ;	// 確定した操作別の状態です
+	setStatus( loadString( controlFailed ? IDS_PREPARATION_FAILED : statusResource), false) ;
 	updateCommandState() ;
 	// 準備完了待ちの終了要求がある場合は通常のwindow終了処理へ戻す
 	if( closeAfterPreparation_) {
@@ -1887,7 +2087,7 @@ void MainWindow::processPreparationCompleted( const OfficialPreparationOperation
 
 //------------------------------------------------------------------------------
 /**
- * @brief 検査専用の結果は元候補だけへ戻し、使用できない取得対象を除きます
+ * @brief 検査専用操作と通常取得の配置付きSFXの結果を元候補だけへ戻し、失効した検査対象を除きます
  * @param[in] result 同operationへ受理済みの終端です
  * @param[in] cancelled 終端受理前に利用者が取得を取り消した場合trueです
  * @note 受理した内容summaryを使い、現在のバージョンや導入選択は変更しません
@@ -1898,26 +2098,37 @@ void MainWindow::finishInspectionPreparation( const OfficialPreparationOperation
 {
 	// 元候補と全結果は同じ走査の識別子で結び、表示名から結果を推測しません
 	for( std::size_t index = 0U; index < candidates_.size(); ++index) {
-		auto &candidate = candidates_[index] ;	// 第三者へ渡さない元候補です
-		// 通常の導入候補・現在構成の実行結果を変更しません
-		if( candidate.inspectionTargetIdentity.empty()) {
+		auto	  &candidate = candidates_[index] ;	// 第三者へ渡さない元候補です
+		const bool dedicated =
+			!candidate.inspectionTargetIdentity.empty() ;	// 詳細からの検査専用操作です
+		const auto &targetIdentity =
+			dedicated ? candidate.inspectionTargetIdentity
+					  : candidate.preparationTargetIdentity ;	// 通常取得と別の元識別子です
+		// 同じスキャンで検査対象に結ばれた元索引候補だけを調べます
+		if( targetIdentity.empty() ||
+		   (!dedicated && candidate.providerId != SIGNED_INDEX_PROVIDER_ID)) {
 			continue ;
 		}
 
-		const auto decision =
-			std::ranges::find( preparationApproval_.decisions, candidate.inspectionTargetIdentity,
-							  []( const auto &entry) {
-								  return entry.target.identity ;
-							  }) ; // 元承認にあるときだけ照合します
+		const auto decision = std::ranges::find( preparationApproval_.decisions, targetIdentity,
+												[]( const auto &entry) {
+													return entry.target.identity ;
+												}) ; // 元承認にあるときだけ照合します
 		// 選択されていた検査対象だけに受理した結果を戻します
 		if( decision != preparationApproval_.decisions.end() && decision->acquire &&
-		   decision->target.terms == OfficialPreparationTerms::INSPECTION_ONLY) {
+		   (!dedicated || decision->target.terms == OfficialPreparationTerms::INSPECTION_ONLY)) {
 			const auto transfer =
 				std::ranges::find( result.items, decision->target.identity,
 								  &OfficialPreparationItem::identity) ;	// 受理済みの元操作結果です
 			const auto item = std::ranges::find(
 				indexPreparationSummary_.items, decision->target.identity,
 				&IndexPreparationItemSummary::targetIdentity) ;	// 取得とは別に確認した内容状態です
+			// 通常の取得結果は、配置付きSFXの受理済み内容通知がある場合だけ個別の詳細に反映します
+			if( !dedicated &&
+			   (item == indexPreparationSummary_.items.end() || !item->copyInfInspection)) {
+				continue ;
+			}
+
 			UINT resource =
 				transfer == result.items.end()
 					? IDS_PREPARATION_FAILED
@@ -1925,9 +2136,23 @@ void MainWindow::finishInspectionPreparation( const OfficialPreparationOperation
 			NativeError error = transfer == result.items.end()
 									? result.controlError
 									: transfer->result.error ;	// 元数値のみです
+			// ASUS機種別では元タスクのローカル検査結果を直接表示します
+			if( isAsusLocalArchiveSelection( *decision)) {
+				const auto *rank = indexPreparationSummary_.asusRank
+									   ? &*indexPreparationSummary_.asusRank
+									   : nullptr ;	// 同じ対象の受理済み順位です
+				resource		 = transfer != result.items.end() &&
+								   controller_.state() != ApplicationState::FAILURE &&
+								   result.approvalError == OfficialPreparationError::NONE &&
+								   result.controlError == 0
+									   ? asusZipInspectionResultResource( transfer->result.state, rank)
+									   : IDS_DETAIL_INSPECTION_FAILED ;
+				error			 = rank ? rank->error : error ;
+			}
 			// 完全受信後は内容未確認・内容拒否・検査完了を別々に表示します
-			if( transfer != result.items.end() &&
-			   transfer->result.state == OfficialPreparationItemState::ACQUIRED_FOR_INSPECTION) {
+			else if( transfer != result.items.end() &&
+					transfer->result.state ==
+						OfficialPreparationItemState::ACQUIRED_FOR_INSPECTION) {
 				const bool observed =
 					item != indexPreparationSummary_.items.end() ;	// 受理した内容通知だけを使います
 				resource = !observed ? IDS_DETAIL_INSPECTION_PENDING
@@ -1937,6 +2162,16 @@ void MainWindow::finishInspectionPreparation( const OfficialPreparationOperation
 							   ? IDS_PREPARATION_CANCELLED
 							   : IDS_DETAIL_INSPECTION_FAILED ;
 				error	 = observed ? item->contentError : 0U ;
+				// 配置付きSFXは同端末の順位と導入保留を内容検査の結果として表示する
+				if( observed && item->copyInfInspection &&
+				   resource == IDS_DETAIL_INSPECTION_VERIFIED) {
+					resource = item->copyInfRank == OfficialDriverRankDecision::APPLICABLE &&
+									   item->copyInfRankError == 0U
+								   ? IDS_DETAIL_COPY_INF_RANK_APPLICABLE
+								   : IDS_DETAIL_COPY_INF_RANK_UNCONFIRMED ;
+					error	 = item->copyInfRankError ;
+				}
+
 				// 全言語の照合を通過した同候補の閲覧値だけを、新たな取得の結果から独立に残します
 				if( !cancelled && observed && item->wixTerms &&
 				   resource == IDS_DETAIL_INSPECTION_VERIFIED &&
@@ -1958,7 +2193,7 @@ void MainWindow::finishInspectionPreparation( const OfficialPreparationOperation
 		}
 
 		// 終端操作で消費済み又は失効した取得用IDを、候補を残したまま破棄します
-		if( !inspectionTargetFor( candidate)) {
+		if( dedicated && !inspectionTargetFor( candidate)) {
 			candidate.inspectionTargetIdentity.clear() ;
 		}
 	}

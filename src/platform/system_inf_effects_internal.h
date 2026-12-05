@@ -2,7 +2,7 @@
 /**
  * @file system_inf_effects_internal.h
  * @brief 同選択SYSTEM原文の型付き作用と不変tupleの内部契約です
- * @version 01.14.00
+ * @version 01.16.00
  * @date 2026/11/13
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -35,6 +35,8 @@
  * Ver.01.12.00 Shunji Ogawa  2026/11/24  自前媒体を使う収集選択のSerenumの型を追加
  * Ver.01.13.00 Shunji Ogawa  2026/11/24  収集で同一性を確認した正規WinUSB文書の識別を追加
  * Ver.01.14.00 Shunji Ogawa  2026/11/27  Display補助サービスの有効名とSCM保護の読取を追加
+ * Ver.01.15.00 Shunji Ogawa  2026/11/29  NetのPCI ASPMに必要な同梱二文書を区別
+ * Ver.01.16.00 Shunji Ogawa  2026/11/29  PCIブリッジの委譲元と末端の文書を区別
  * </pre>
  *
  * @note NativeLoaderが検証済みSYSTEM/INBOX/Storeの正確な選択だけを渡します。公開許可DTOではありません
@@ -366,6 +368,14 @@ struct SystemInfEffectApi {
 	std::span<const std::wstring>							  ahciHardwareIds{} ;
 	/// 到達後にINBOX署名とStoreの同一性を確認したnetvwifibus.infのIDです。該当しないときは0です
 	std::uint64_t											  wifiBusInboxDocument{} ;
+	/// 四参照と正規署名・Storeを確認したmachine.inf。PCI ASPM非選択では0
+	std::uint64_t											  netPciAspmMachineDocument{} ;
+	/// 同じPCI ASPM参照の末端を所有する正規pci.inf。machineと同時に指定する
+	std::uint64_t											  netPciAspmPciDocument{} ;
+	/// 選択機器の三つのPCI_DRV参照を所有する署名済みWindows machine.infです
+	std::uint64_t											  pciBridgeMachineDocument{} ;
+	/// 三つの委譲先を所有する署名済みWindows pci.infです。machineと同時に指定します
+	std::uint64_t											  pciBridgePciDocument{} ;
 	/// 収集で署名とStoreの同一性を確認した正規winusb.infのIDです。該当しないときは0です
 	std::uint64_t											  winUsbInboxDocument{} ;
 } ;

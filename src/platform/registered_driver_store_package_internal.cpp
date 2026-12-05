@@ -2,7 +2,7 @@
 /**
  * @file registered_driver_store_package_internal.cpp
  * @brief 現用INFに対応するDriver Store内の元パッケージを固定する
- * @version 01.16.00
+ * @version 01.19.00
  * @date 2026/11/19
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -36,6 +36,9 @@
  * Ver.01.14.00 Shunji Ogawa  2026/11/27  現用SoftwareComponentの署名と主IDの実節を照合
  * Ver.01.15.00 Shunji Ogawa  2026/11/27  元の複数INFから指定した登録の実ファイルを確認
  * Ver.01.16.00 Shunji Ogawa  2026/11/27  同じStore元INFの保持済みファイル位置を照合
+ * Ver.01.17.00 Shunji Ogawa  2026/12/03  音声子の実節・全コピーを保持した旧CATに照合
+ * Ver.01.18.00 Shunji Ogawa  2026/12/03  音声子の旧署名で確認した基本節を観測結果へ保持
+ * Ver.01.19.00 Shunji Ogawa  2026/12/04  Store関連付け専用経路で登録済みINFとCATを固定
  * </pre>
  * @note 保持中の登録INFとファイルだけを同期照合し、対応先の変更を検出した場合は証拠を返さない
  */
@@ -2065,12 +2068,14 @@ namespace {
  * @param[in,out] directories 内容照合終了まで保持する全親
  * @param[in,out] files 内容照合終了まで保持する各元ファイル
  * @param[out] snapshot 同じ元ファイルの現在保護とハッシュ
+ * @param[in] componentBinary trueは元署名付き子機器のDLL・EXE読取りを指定します
  * @return 読取り成功0、位置、保護、又は元読取り失敗はHRESULT
  */
 //------------------------------------------------------------------------------
 NativeError inspectPinnedOemFile( const std::wstring &windows, const std::wstring &path, bool store,
 								 std::vector<StoreFile> &directories, std::vector<StoreFile> &files,
-								 ProtectedExecutableSnapshot &snapshot)
+								 ProtectedExecutableSnapshot &snapshot,
+								 bool						  componentBinary = false)
 {
 	auto error = pinStoreAncestors( windows, path, directories) ;	// 元位置を保持するまでの親の確認
 	// 元位置と先行親を正しく保持できた場合だけ同じファイルを固定する
@@ -2078,7 +2083,9 @@ NativeError inspectPinnedOemFile( const std::wstring &windows, const std::wstrin
 		error = pinStoreFile( path, false, files.emplace_back()) ;
 	}
 
-	return error == 0U ? readProtectedRegisteredPackageSnapshot( path, store, snapshot) : error ;
+	return error == 0U
+			   ? readProtectedRegisteredPackageSnapshot( path, store, snapshot, componentBinary)
+			   : error ;
 }
 
 //------------------------------------------------------------------------------
@@ -2900,12 +2907,105 @@ NativeError readRegisteredDisplayAuxiliaryPackage( const std::wstring_view publi
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 固定した旧Store元INFの実作用と全コピーを同じ元CATへ結びます
+ * @param[in] workspace 同じWindows標準音声INFを評価する管理者保護領域です
+ * @param[in,out] source 公開とStoreの元INFを保持し、同じStoreの媒体を追加で固定します
+ * @param[in] catalogPath 同じ旧INFが指定し、呼出し側が固定したCATの位置です
+ * @param[in] basicSection 同じ実機の主Hardware IDが選んだ旧Modelsの基本節です
+ * @param[in,out] made 同じ装飾済み実節を持つ作業値です。失敗時は呼出し側で破棄します
+ * @return 署名済み旧作用と全媒体を同じStoreに確認した場合0、その他はHRESULTです
+ */
+//------------------------------------------------------------------------------
+static NativeError readPinnedRegisteredComponentEffects( const OfficialDownloadWorkspace &workspace,
+														PinnedRegisteredInfPair			&source,
+														const std::wstring &catalogPath,
+														std::wstring_view	basicSection,
+														RegisteredSoftwareComponentPackage &made)
+{
+	const auto split = source.storeInf.rfind( L'\\') ;	// 固定した元INFの親と葉の境界です
+	// 元登録との一致を証明できない位置や空のファイルを解析しません
+	if( split == source.storeInf.npos || !source.storeFile.existing) {
+		return HRESULT_FROM_WIN32( ERROR_INVALID_DATA) ;
+	}
+
+	const auto parent = source.storeInf.substr( 0U, split + 1U) ;	// 旧CATの全コピーを解決する直下です
+	const auto shadow = parent + L"wdmaudio.inf" ;					// 標準INFの同名隣接ファイルを拒否します
+	// 同期検査の前後で同じ固定親を借り、明示的な不存在だけを許します
+	const auto requireNoShadow = [&shadow]() -> NativeError {
+		// ファイル、ディレクトリまたは再解析点のどの同名も標準INFとして使いません
+		if( GetFileAttributesW( shadow.c_str()) != INVALID_FILE_ATTRIBUTES) {
+			return HRESULT_FROM_WIN32( ERROR_DUP_NAME) ;
+		}
+
+		const auto last = GetLastError() ;	// 親不明や権限失敗を不存在と区別します
+		return last == ERROR_FILE_NOT_FOUND ? 0U : storeError( last) ;
+	} ;
+	auto			   error = requireNoShadow() ;	// 連結する標準INFに別の所有元がないか確認します
+	OfficialMappedFile pinned ;						// 旧INF原バイトを全作用の読取りが終わるまで借用します
+	// 同名がなく、同じStore元のINFを開ける場合だけ解析します
+	if( error == 0U) {
+		error = pinned.open( source.storeInf, 4U * 1024U * 1024U) ;
+	}
+
+	// 固定済みの同じ長さで照合し、短い読取りや別ファイルへ切り替えません
+	if( error != 0U || pinned.bytes().size() != source.storeFile.existing->bytes) {
+		return error != 0U ? error : static_cast<NativeError>( TRUST_E_BAD_DIGEST) ;
+	}
+
+	OfficialInfPackage selected ;	// 元Modelsの一実選択だけを同じ作用解析へ渡します
+	selected.role					= DriverPlanRole::DRIVER_COMPONENT ;
+	selected.infRelativePath		= source.storeInf.substr( split + 1U) ;
+	selected.selectedBasicSection	= basicSection ;
+	selected.selectedInstallSection = made.installedSection ;
+	const auto bytes				= pinned.bytes() ;	// マッピングの元バイトを一時コピーに使います
+	// 既存の一時INF APIに合わせるため、保持中のバイト列を符号なしのバイト型へ渡します
+	const std::span<const std::uint8_t> data{reinterpret_cast<const std::uint8_t *>( bytes.data()),
+											 bytes.size()} ;
+	SelectedComponentInfEffects			effects ;	// 完全な元CAT所属の前は公開しない旧作用です
+	error = readProtectedRegisteredComponentInfEffects(
+		workspace, data, source.storeFile.existing->sha256, selected, effects) ;
+	// 元作用が読めない場合は一部の推定媒体を旧CATへ照合しません
+	if( error != 0U) {
+		return error ;
+	}
+
+	std::vector<std::wstring> members{source.storeInf} ;	// 同じ旧CATに照合するINFと全実媒体です
+	members.reserve( effects.sourceFiles.size() + 1U) ;
+	made.copiedFiles.reserve( effects.sourceFiles.size()) ;
+	// 選択済みの全同名コピーを同じStore直下で固定し、照合順を保持します
+	for( const auto &leaf : effects.sourceFiles) {
+		members.push_back( parent + leaf) ;
+		error = inspectPinnedOemFile( source.windows, members.back(), true, source.directories,
+									 source.files, made.copiedFiles.emplace_back(), true) ;
+		// 保護・同一性を確認できないファイルを元署名つき媒体として扱いません
+		if( error != 0U || !made.copiedFiles.back().existing) {
+			return error != 0U ? error : storeError( ERROR_FILE_NOT_FOUND) ;
+		}
+	}
+
+	error = verifyOfficialCatalogMembersCachedOnly( catalogPath, members) ;
+	// 旧INFと全媒体のCAT所属が成立した場合だけ、標準名の不存在も再確認します
+	if( error == 0U) {
+		error = requireNoShadow() ;
+	}
+
+	// 呼出し側で元登録の正逆対応を再照合できる状態で、作用を保持します
+	if( error == 0U) {
+		made.selectedEffects = std::move( effects) ;
+	}
+
+	return error ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 現用SWCの主ID・実DDInstall・署名配布をWindows登録から照合する
  * @param[in] publishedInf 当該present子の公開OEM INF名
  * @param[in] basicSection 当該present子のDriverInfSection。記録によっては装飾込み
  * @param[in] extension 当該現用の装飾。未指定は空
  * @param[in] hardwareId 現用子から観測した唯一の主Hardware ID
  * @param[out] evidence 全照合に成功した元署名・実節。失敗時は空
+ * @param[in] audioWorkspace 音声作用と媒体を検査する管理者保護領域。従来の読取りはnullptr
  * @return 公開名の正逆、同じバイト、現在Modelsと署名の照合成功で0、その他HRESULT
  * @note 読取専用。候補との共用判定、ソフトウェア実行、導入は行わない
  */
@@ -2914,7 +3014,8 @@ NativeError readRegisteredSoftwareComponentPackage( std::wstring_view				   publ
 												   std::wstring_view				   basicSection,
 												   std::wstring_view				   extension,
 												   std::wstring_view				   hardwareId,
-												   RegisteredSoftwareComponentPackage &evidence)
+												   RegisteredSoftwareComponentPackage &evidence,
+												   const OfficialDownloadWorkspace *audioWorkspace)
 {
 	evidence = {} ;
 	// 現用子の一意な公開名と基本節、実装飾が確定している場合にだけ照合する
@@ -2938,7 +3039,7 @@ NativeError readRegisteredSoftwareComponentPackage( std::wstring_view				   publ
 		}
 
 		error = verifyRegisteredSoftwareComponentModel( source.storeInf, hardwareId, basicSection,
-													   made.installedSection) ;
+													   made.installedSection, &made.basicSection) ;
 		// 現用子の主Modelsと実選択に結合しない元INFは署名だけで採用しない
 		if( error != 0U) {
 			return error ;
@@ -2965,8 +3066,13 @@ NativeError readRegisteredSoftwareComponentPackage( std::wstring_view				   publ
 								 catalog ;	// 同じ元パッケージのCAT完全位置
 		error = inspectPinnedOemFile( source.windows, catalogPath, true, source.directories,
 									 source.files, made.catalogFile) ;
-		// 所有と保護が確認された元CATだけで現用子のINFを照合する
-		if( error == 0U) {
+		// 指定した旧作用では、同じファイルを保持中に元CATで全参照を照合する
+		if( error == 0U && audioWorkspace) {
+			error = readPinnedRegisteredComponentEffects( *audioWorkspace, source, catalogPath,
+														 made.basicSection, made) ;
+		}
+		// 従来の読取りでは現用子の元INFだけを照合する
+		else if( error == 0U) {
 			error = verifyOfficialCatalogMembersCachedOnly( catalogPath,
 														   std::span{&source.storeInf, 1U}) ;
 		}
@@ -3382,17 +3488,26 @@ RegisteredDriverStorePackage::~RegisteredDriverStorePackage() noexcept = default
  * @param[in] original 署名確認済みの選択元INFとCAT、必要ファイルの元位置
  * @param[in] entries 同じ閉包の展開済みファイルの長さとSHA-256
  * @param[in] lookup 登録先を照会する完全なAPI表
+ * @param[in] allowFilelessStoreComponent 同じStore関連付けの専用導入資格を保持する場合だけtrue
  * @return すべての原ファイルと配置先が同じ場合0、未知や不一致はHRESULT
  */
 //------------------------------------------------------------------------------
 NativeError RegisteredDriverStorePackage::pin( const std::wstring			   &registeredInf,
 											  const OfficialInfPackage		   &original,
 											  std::span<const OfficialZipEntry> entries,
-											  const DriverStorePackageLookup   &lookup)
+											  const DriverStorePackageLookup   &lookup,
+											  bool allowFilelessStoreComponent)
 {
 	state_.reset() ;
 	// Windows照会と選択元INF・CAT・必要ファイルが全てある場合だけ読む
-	if( !lookup.windowsDirectory || !lookup.storeLocation || original.sourceFiles.empty() ||
+	const bool fileless =
+		allowFilelessStoreComponent && original.filelessStoreAssociation &&
+		original.inspectionPurpose == OfficialInfInspectionPurpose::COLLECTOR_CONTENT &&
+		// 専用資格のINFとCATだけを受ける場合です
+		original.role == DriverPlanRole::DRIVER_COMPONENT ;
+	// 元の役割が異なる場合や媒体を欠いた他の方式は従来どおり拒否します
+	if( !lookup.windowsDirectory || !lookup.storeLocation ||
+	   (original.sourceFiles.empty() != fileless) || (allowFilelessStoreComponent != fileless) ||
 	   entries.size() != original.sourceFiles.size() + 2U ||
 	   !isSafeOfficialArchiveMember( original.infRelativePath, L'\\')) {
 		return storeError( ERROR_INVALID_PARAMETER) ;

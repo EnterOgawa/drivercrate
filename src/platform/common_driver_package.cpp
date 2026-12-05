@@ -2,7 +2,7 @@
 /**
  * @file common_driver_package.cpp
  * @brief 由来と独立したdriver packageの保護取込みと個別検査
- * @version 01.53.00
+ * @version 01.60.00
  * @date 2026/09/15
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -78,6 +78,14 @@
  * Ver.01.51.00 Shunji Ogawa  2026/11/27  Windows登録元の付随INFと圧縮名の不在を再確認
  * Ver.01.52.00 Shunji Ogawa  2026/11/27  元Display補助宣言を同じ現用機器の所有と照合
  * Ver.01.53.00 Shunji Ogawa  2026/11/27  現用所有から同じ必須子の元宣言を選択範囲の再照合へ接続
+ * Ver.01.54.00 Shunji Ogawa  2026/11/29  選択ZIPの元実長と取消しをcopyの各境界で確認
+ * Ver.01.55.00 Shunji Ogawa  2026/11/29  収集NetのPCI ASPMの証拠を仮想バスと区別
+ * Ver.01.56.00 Shunji Ogawa  2026/11/29  メーカーのPCIフィルター追記を単独の基本INF計画へ結ぶ
+ * Ver.01.57.00 Shunji Ogawa  2026/11/30  機種別ZIPの指定SFXを固定した原署名と内容検査へ結ぶ
+ * Ver.01.58.00 Shunji Ogawa  2026/12/02  単一INFの候補評価で現存SoftwareComponentの元役割を保持
+ * Ver.01.59.00 Shunji Ogawa  2026/12/03  収集CABの一覧から一意なINF名の元位置を解決
+ * Ver.01.59.01 Shunji Ogawa  2026/12/03  CAB一覧の検査結果を保持する変数の説明を補足
+ * Ver.01.60.00 Shunji Ogawa  2026/12/04  Store関連付けの閉包を通常収集候補から分離
  * </pre>
  *
  * @note 入力と閉包をworker内だけで保持し、取得元証明や導入許可を発行しません
@@ -367,12 +375,16 @@ private:
  * @param[in] path 検証済み絶対local path
  * @param[in,out] workspace 初期化済みのcopy所有領域
  * @param[out] byteCount 成功時だけcopy byte数
+ * @param[in] expectedBytes 正の場合は開いた入力の完全な期待実長です。0なら従来上限です
+ * @param[in] cancellation 空または同期で確認する協調取消しです
  * @return 完全copy時0、それ以外はHRESULT
  */
 //------------------------------------------------------------------------------
-[[nodiscard]] NativeError copyArchiveBytes( const std::wstring		 &path,
-										   OfficialDownloadWorkspace &workspace,
-										   std::uint64_t			 &byteCount)
+[[nodiscard]] NativeError copyArchiveBytes( const std::wstring		   &path,
+										   OfficialDownloadWorkspace   &workspace,
+										   std::uint64_t			   &byteCount,
+										   const std::uint64_t			expectedBytes,
+										   const std::function<bool()> &cancellation)
 {
 	byteCount = 0 ;
 	ArchiveFile input( CreateFileW( path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
@@ -407,6 +419,11 @@ private:
 		return fromWin32( ERROR_FILE_TOO_LARGE) ;
 	}
 
+	// 元索引と実長が一致しない選択ファイルは内容を読まずに拒否します
+	if( expectedBytes != 0U && static_cast<std::uint64_t>( size.QuadPart) != expectedBytes) {
+		return fromWin32( ERROR_REVISION_MISMATCH) ;
+	}
+
 	std::uint64_t freeBytes{} ;											// Workspace volumeの実空き容量
 	NativeError	  error = workspace.queryAvailableBytes( freeBytes) ;	// 容量観測の診断値
 	// 容量不足または観測失敗時はcopyを開始しない
@@ -426,6 +443,11 @@ private:
 	std::uint64_t		   remaining = static_cast<std::uint64_t>( size.QuadPart) ;	// 残りbyte数
 	// 固定sizeを上限に1 MiBずつcopyし、短い読取りと部分書込みを拒否する
 	while( remaining != 0) {
+		// 取消し後の部分copyは呼出し元へ渡しません
+		if( cancellation && cancellation()) {
+			return fromWin32( ERROR_CANCELLED) ;
+		}
+
 		const DWORD requested = static_cast<DWORD>(
 			std::min<std::uint64_t>( remaining, buffer.size())) ;	// 今回の有限要求量
 		DWORD read{} ;												// 実際に読んだbyte数
@@ -668,7 +690,12 @@ void inspectOneInf( const DriverArchiveInput &input, const OfficialDriverArchive
 	// 内容型だけに全作用/不足の非許可findingを保持し、通常導入型へ流用しません
 	if constexpr( std::is_same_v<Inspection, CollectorInfContentInspection>) {
 		const auto &root = closure.packages.front() ;	// この同期操作の署名済み基本INF
-		const bool	scopedBluetooth =
+		// 元の署名付き閉包は保持し、通常の取得・導入候補の正常値から分けます
+		if( root.filelessStoreAssociation) {
+			inspected.state = CommonInfInspectionState::STORE_ASSOCIATION_VERIFIED ;
+		}
+
+		const bool scopedBluetooth =
 			root.scopedModels && root.className == L"Bluetooth" &&
 			!root.collectorInboxInstallGroups.empty() ;	// 公式USBの空媒体形式
 		bool	   bluetoothInboxVerified{} ;			// 元棚卸しと終端照合がこの呼出しで成立した場合だけtrue
@@ -676,7 +703,8 @@ void inspectOneInf( const DriverArchiveInput &input, const OfficialDriverArchive
 			!root.collectorInboxWinUsbRegistrySection.empty() ;	// 検査済みの公式USB委譲
 		bool winUsbInboxVerified{} ;							// 同じ元ハッシュと実選択に閉包を結合できた場合true
 		const ScopedInboxNeedsVerifier verifyInboxNeeds =
-			[&]( const OfficialInfInstallInventory &inventory) -> NativeError {
+			[&]( const OfficialInfInstallInventory &inventory,
+				ScopedNetInboxDependency		  &kind) -> NativeError {
 			// 先に確認した元署名、保護コピー、機器登録は同じ元選択の棚卸しだけに使う
 			if( scopedWinUsb) {
 				winUsbInboxVerified = root.scopedModels &&
@@ -698,8 +726,8 @@ void inspectOneInf( const DriverArchiveInput &input, const OfficialDriverArchive
 				return error ;
 			}
 
-			return inspectScopedWifiBusDependencies( *workspace, closure, archiveEntries, inventory,
-													input.scanSessionId) ;
+			return inspectScopedNetInboxDependencies( *workspace, closure, archiveEntries, inventory,
+													 input.scanSessionId, nullptr, &kind) ;
 		} ; // 同期中の同じ元アーカイブの一覧と閉包を借用します
 		// rootと全importの元byteで棚卸しし、未対応作用を導入成功へ縮約しません
 		for( const auto &package : closure.packages) {
@@ -777,8 +805,9 @@ void inspectOneInf( const DriverArchiveInput &input, const OfficialDriverArchive
 
 			// 同梱依存を確認した候補の端末では、元CAB内の同名INFとの競合も再検査します
 			if( error == 0 && inboxNeeds &&
-			   std::ranges::any_of( effects.installs,
-								   &MaintenanceInfInstallStructure::wifiBusNeedsVerified)) {
+			   std::ranges::any_of( effects.installs, []( const auto &install) {
+				   return install.wifiBusNeedsVerified || install.netPciAspmNeedsVerified ;
+			   })) {
 				inspected.scopedDependencyArchiveEntries.assign( archiveEntries.begin(),
 																archiveEntries.end()) ;
 			}
@@ -923,6 +952,8 @@ NativeError failMaintenance( MaintenanceDriverPackageInspection &result, const N
  * @param[in,out] workspace 未初期化領域。複製fileをscope終了まで所有する
  * @param[out] input 成功時の固定内容identity。失敗時は空
  * @param[out] format 成功時の形式。失敗時は使用しない
+ * @param[in] expectedBytes 元索引に結ぶ場合の完全な実長です。0なら従来上限を使用します
+ * @param[in] cancellation 空またはcopy中に同期で呼ぶ協調取消しです
  * @return 通常file、有限copy、実size／hash固定に成功した場合0、それ以外はHRESULT
  * @note 2 GiB上限、1 MiB以下のchunkでcopyする。Networkも入力fileの実行も行わない
  */
@@ -930,7 +961,9 @@ NativeError failMaintenance( MaintenanceDriverPackageInspection &result, const N
 NativeError copyLocalDriverArchive( const std::wstring_view	  selectedPath,
 								   const ScanSessionId		  scanSessionId,
 								   OfficialDownloadWorkspace &workspace, DriverArchiveInput &input,
-								   OfficialDriverArchiveFormat &format)
+								   OfficialDriverArchiveFormat &format,
+								   const std::uint64_t			expectedBytes,
+								   const std::function<bool()> &cancellation)
 {
 	input = {} ;
 	// Network path、device path、ADS、埋込NUL、相対pathをlocal入力へ混入させない
@@ -945,6 +978,11 @@ NativeError copyLocalDriverArchive( const std::wstring_view	  selectedPath,
 
 	try {
 		const std::wstring extension = extensionOf( selectedPath) ;	// 実行しない形式の選択
+		// 取消し済みの要求から保護領域を確保しません
+		if( cancellation && cancellation()) {
+			return fromWin32( ERROR_CANCELLED) ;
+		}
+
 		// 明示対応していない形式を起動や外部展開へfallbackしない
 		if( extension != L".zip" && extension != L".cab" && extension != L".exe") {
 			return fromWin32( ERROR_NOT_SUPPORTED) ;
@@ -959,10 +997,16 @@ NativeError copyLocalDriverArchive( const std::wstring_view	  selectedPath,
 		}
 
 		DriverArchiveInput copied ;	// 全copyとhash成功後だけ公開する内容identity
-		error = copyArchiveBytes( std::wstring( selectedPath), workspace, copied.byteCount) ;
+		error = copyArchiveBytes( std::wstring( selectedPath), workspace, copied.byteCount,
+								 expectedBytes, cancellation) ;
 		// Copy失敗をhash処理で上書きしない
 		if( error != 0) {
 			return error ;
+		}
+
+		// 部分copyや停止済み入力をhash検査へ流しません
+		if( cancellation && cancellation()) {
+			return fromWin32( ERROR_CANCELLED) ;
 		}
 
 		copied.scanSessionId  = scanSessionId ;
@@ -1208,6 +1252,134 @@ static NativeError inspectSelectedDriverPackages(
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 機種別ZIPの通常検査と、大きな指定SFX一件の検査を共通の用途に結びます
+ * @tparam Inspection 収集用又は端末用の内容結果です
+ * @param[in] input 呼出し側が同じ公式配布に照合した、保護済みの元ZIPです
+ * @param[in] selectors 元配布に結んだ内包位置とINF相対位置の集合です
+ * @param[out] inspection 完了した全体と個別検査の結果です。全体失敗では診断だけです
+ * @param[in] cancellation 同期中の協調停止を照会します
+ * @param[in] inspectionPolicy 収集又は端末の既存内容条件です
+ * @return 元検査完了0、入力・署名・展開・停止の失敗時は元HRESULTです
+ * @note 一時SFXを所有し、公開する結果の来歴を元ZIPへ戻します。内包EXEは実行しません
+ */
+//------------------------------------------------------------------------------
+template <typename Inspection>
+static NativeError inspectSelectedAsusModelZipPackages(
+	const DriverArchiveInput										&input,
+	std::span<const std::pair<std::wstring_view, std::wstring_view>> selectors,
+	Inspection &inspection, const std::function<bool()> &cancellation,
+	const OfficialDriverClosurePolicy &inspectionPolicy)
+{
+	const auto regularError = inspectSelectedDriverPackages(
+		input, OfficialDriverArchiveFormat::ZIP, selectors, inspection, cancellation,
+		inspectionPolicy) ;	// 従来の範囲と結果を先に確認します
+	// 元ZIPの通常検査が容量で止まった場合だけ指定SFXの容量経路を調べます
+	if( regularError != fromWin32( ERROR_FILE_TOO_LARGE) || selectors.empty()) {
+		return regularError ;
+	}
+
+	try {
+		const auto nested = selectors.front().first ;	// 元配布から渡された一意の内包位置です
+		// 同一のEXEを選んだ場合だけ、対象ごとに外側の容量条件を変えずに検査します
+		if( extensionOf( nested) != L".exe" ||
+		   !std::ranges::all_of(
+			   selectors, [nested]( const auto &selector) { return selector.first == nested ; })) {
+			return regularError ;
+		}
+
+		// 協調停止時は保護入力や一時領域を開きません
+		if( cancellation && cancellation()) {
+			return failInspection( inspection, fromWin32( ERROR_CANCELLED)) ;
+		}
+
+		OfficialMappedFile outer ;										// 内容検査が終わるまで元ZIPを差し替えから固定します
+		auto error = outer.open( input.inspectionPath, INPUT_BYTES) ;	// 読取り専用の元ZIPです
+		// 同じ固定ファイルの全バイトを照合し、記録のSHA-256だけで展開を始めません
+		if( error == 0) {
+			error =
+				verifyOfficialFileMetadata( input.inspectionPath, {input.byteCount, input.sha256}) ;
+		}
+
+		// 固定関係が成立しない入力から一時ファイルを作りません
+		if( error != 0) {
+			return failInspection( inspection, error) ;
+		}
+
+		OfficialDownloadWorkspace memberWorkspace ;	// 内包EXE専用の保護出力と回収を所有します
+		error =
+			memberWorkspace.initialize( L"asus-zip-sfx", input.scanSessionId, input.workspaceMode) ;
+		OfficialZipEntry member ;	// 全項目の検査・指定一件のCRCとhashが成立した場合だけ有効です
+		// 保護領域を作れた場合だけ元ZIPから指定の一件を展開します
+		if( error == 0) {
+			error =
+				extractOfficialZipSelectedExecutable( outer.bytes(), inspectionPolicy.zipPolicy,
+													 nested, memberWorkspace, member, cancellation) ;
+		}
+
+		// 途中の展開を内包EXEとして利用しません
+		if( error != 0) {
+			return failInspection( inspection, error) ;
+		}
+
+		const DriverArchiveInput inner{input.scanSessionId,
+									   memberWorkspace.path( member.relativePath),
+									   member.uncompressedSize,
+									   member.sha256,
+									   {},
+									   input.workspaceMode} ;	// 元ZIPから取得した内包EXEの同一性です
+		OfficialMappedFile		 executable ;					// 署名と内容検査が同じファイルを参照する間保持します
+		error = executable.open( inner.inspectionPath, INPUT_BYTES) ;
+		// 外側ZIPのCRCだけに頼らず、署名に渡す実ファイルを展開結果へ照合します
+		if( error == 0) {
+			error =
+				verifyOfficialFileMetadata( inner.inspectionPath, {inner.byteCount, inner.sha256}) ;
+		}
+
+		// 固定に失敗した入力と停止済みの操作では署名検証を始めません
+		if( error != 0 || (cancellation && cancellation())) {
+			return failInspection( inspection, error != 0 ? error : fromWin32( ERROR_CANCELLED)) ;
+		}
+
+		// ASUSの元配布で確認した内包EXEの完全な証明書表示名です
+		constexpr std::array PUBLISHERS{std::wstring_view{L"Advanced Micro Devices"}} ;
+		error = verifyAuthenticodePublisherCachedOnly( inner.inspectionPath, PUBLISHERS) ;
+		// 未認証EXEと停止後のEXEをSFX展開へ渡しません
+		if( error != 0 || (cancellation && cancellation())) {
+			return failInspection( inspection, error != 0 ? error : fromWin32( ERROR_CANCELLED)) ;
+		}
+
+		std::vector<std::pair<std::wstring_view, std::wstring_view>>
+			innerSelectors ;	// 元のINF位置だけを借用します
+		innerSelectors.reserve( selectors.size()) ;
+		// 一段内包の各INFを固定したSFX内の直下選択に変換します
+		for( const auto &selector : selectors) {
+			innerSelectors.emplace_back( std::wstring_view{}, selector.second) ;
+		}
+
+		error = inspectSelectedDriverPackages( inner, OfficialDriverArchiveFormat::SEVEN_ZIP_SFX,
+											  innerSelectors, inspection, cancellation,
+											  inspectionPolicy) ;
+		// 失敗・終了操作では内包検査の結果を元ZIPの証拠にしません
+		if( error != 0 || (cancellation && cancellation())) {
+			return failInspection( inspection, error != 0 ? error : fromWin32( ERROR_CANCELLED)) ;
+		}
+
+		inspection.archiveBytes	 = input.byteCount ;
+		inspection.archiveSha256 = input.sha256 ;
+		// 選んだINFの元位置と外側ZIPからの内包位置を、利用者の選択時の表記へ戻します
+		for( auto &inf : inspection.infs) {
+			inf.nestedArchivePath	 = member.relativePath ;
+			inf.closure.archiveDepth = 1U ;
+		}
+
+		return 0 ;
+	} catch( const std::bad_alloc &) {
+		return failInspection( inspection, E_OUTOFMEMORY) ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 同じ原payloadの明示selectorを通常policyと一度の実保持で検査する
  * @param[in] input 同操作中固定する原archive identity
  * @param[in] format 明示ZIP/CAB/SFX形式。EXEは非実行解析だけを行う
@@ -1229,6 +1401,104 @@ NativeError inspectSelectedCommonDriverPackages(
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 収集CABで指定できる一つのINFファイル名を検査する
+ * @param[in] infName 呼出し中だけ借用する名前
+ * @return 有限長でパス区切り、予約記号、制御文字を含まないINF名ならtrue
+ */
+//------------------------------------------------------------------------------
+bool validCollectorCabinetInfName( const std::wstring_view infName) noexcept
+{
+	return infName.size() > 4U && infName.size() <= 260U &&
+		   infName.find_first_of( L"/\\:*?\"<>|") == infName.npos &&
+		   std::ranges::none_of(
+			   infName,
+			   []( const wchar_t character) { return character < 32 || character == 127 ; }) &&
+		   CompareStringOrdinal( infName.data() + infName.size() - 4U, 4, L".inf", 4, TRUE) ==
+			   CSTR_EQUAL ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 収集CABの元一覧から一意なINFファイル名の完全相対位置を解決する
+ * @param[in] input 呼出し中に借用する、原実長とSHA-256を持つ外側CAB
+ * @param[in] infName 同期中だけ借用するINFファイル名
+ * @param[out] resolvedPath 成功時だけ元の大小文字と区切りを保った完全相対位置。失敗時は空
+ * @param[in] cancellation 一覧の読取り前後に確認する協調停止。空なら停止なし
+ * @return 成功0。不在・重複・不正入力・元一覧の失敗は対応するHRESULT
+ * @pre infNameとinputはresolvedPathの記憶域を参照していない
+ * @note 同期ファイルI/O。一覧だけを読む。署名・内容・適合性は後続の検査で確認する
+ */
+//------------------------------------------------------------------------------
+NativeError resolveCollectorCabinetInfName( const DriverArchiveInput	   &input,
+										   const std::wstring_view		infName,
+										   std::wstring				   &resolvedPath,
+										   const std::function<bool()> &cancellation)
+{
+	resolvedPath.clear() ;
+	// 明示された有限の名前と元CABだけを一覧へ渡す
+	if( !validCollectorCabinetInfName( infName) || input.byteCount == 0U ||
+	   input.byteCount > INPUT_BYTES) {
+		return E_INVALIDARG ;
+	}
+
+	// 取消し済みの処理から元パスを発行しない
+	if( cancellation && cancellation()) {
+		return fromWin32( ERROR_CANCELLED) ;
+	}
+
+	OfficialDriverArchiveInventory inventory ;	// 元CABのhashと展開上限を検証した通常file一覧
+	// 元CAB一覧の検査で返った診断値を保持します
+	const auto					   error = inspectDriverArchiveInventory(
+		{&input, OfficialDriverArchiveFormat::CABINET, {}}, COLLECTOR_CONTENT_POLICY, inventory) ;
+	// CABの異常と元一覧の上限超過を収集時の元診断で返す
+	if( error != 0 || inventory.entries.size() > 4096U) {
+		return error != 0 ? error : fromWin32( ERROR_BUFFER_OVERFLOW) ;
+	}
+
+	// 元一覧を読んでいる間の取消しも、選択より先に適用する
+	if( cancellation && cancellation()) {
+		return fromWin32( ERROR_CANCELLED) ;
+	}
+
+	std::wstring_view matched ;	// CAB一覧に所有される唯一の完全相対位置
+	// 異なるフォルダーの同名を含め、一意性を全一覧で確認する
+	for( const auto &entry : inventory.entries) {
+		const std::wstring_view path	  = entry.relativePath ;		// 検査済みの元位置
+		const auto				separator = path.find_last_of( L'\\') ;	// 元ファイル名の開始境界
+		const auto				name =
+			// CAB内のファイル名
+			path.substr( separator == path.npos ? 0U : separator + 1U) ;
+		// 元の大文字小文字を保持し、同じファイル名だけを比較する
+		if( name.size() != infName.size() ||
+		   CompareStringOrdinal( name.data(), static_cast<int>( name.size()), infName.data(),
+								static_cast<int>( infName.size()), TRUE) != CSTR_EQUAL) {
+			continue ;
+		}
+
+		// 順序やフォルダー階層で同名のどちらかを選ばない
+		if( !matched.empty()) {
+			return fromWin32( ERROR_DUP_NAME) ;
+		}
+
+		matched = path ;
+	}
+
+	// 不在から別のINFを選ばない
+	if( matched.empty()) {
+		return fromWin32( ERROR_NOT_FOUND) ;
+	}
+
+	try {
+		resolvedPath.assign( matched) ;
+	} catch( const std::bad_alloc &) {
+		return E_OUTOFMEMORY ;
+	}
+
+	return 0 ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 明示したcollector rootを全CAT/参照付きの非実行内容だけへ検査します
  * @param[in] input 同操作中固定する原archive identityです
  * @param[in] format 実行しないZIP/CAB/SFX/resource形式です
@@ -1237,7 +1507,7 @@ NativeError inspectSelectedCommonDriverPackages(
  * @param[in] cancellation 同workerの非blocking取消し照会です
  * @param[in] scopedModels 同じ公式明細から得た一件の選択INFだけの対象です。通常はnullです
  * @return 全体検査完了0、原byte/容量/取消し等の全体失敗はHRESULTです
- * @note TapeDriveは通常共通Classに従います。追加のSCSIAdapter/MTDと必須System null importは導入資格を発行しません
+ * @note 無媒体のStore関連付けは専用の内容結果を返します。SCSIAdapter/MTDと必須System null importも導入資格を発行しません
  */
 //------------------------------------------------------------------------------
 NativeError inspectCollectorDriverPackageContent(
@@ -1248,6 +1518,46 @@ NativeError inspectCollectorDriverPackageContent(
 {
 	return inspectSelectedDriverPackages( input, format, selectors, content, cancellation,
 										 COLLECTOR_CONTENT_POLICY, scopedModels) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 収集が照合した機種別ZIPの指定INFを共通の非実行内容検査へ渡します
+ * @param[in] input 元配布の実長と原hashを持つ保護済みZIPです
+ * @param[in] selectors 同じ元配布の内包位置とINF相対位置です
+ * @param[out] content 完了時の元ZIPと各内容結果です。全体失敗では診断だけです
+ * @param[in] cancellation 同期中に協調停止を照会します
+ * @return 全体検査が完了した場合0、入力・署名・展開・停止の失敗は原HRESULTです
+ * @note 収集用の検査条件だけを使用します。取得や導入の許可は返しません
+ */
+//------------------------------------------------------------------------------
+NativeError inspectAsusModelZipDriverPackages(
+	const DriverArchiveInput										&input,
+	std::span<const std::pair<std::wstring_view, std::wstring_view>> selectors,
+	CollectorDriverPackageContent &content, const std::function<bool()> &cancellation)
+{
+	return inspectSelectedAsusModelZipPackages( input, selectors, content, cancellation,
+											   COLLECTOR_CONTENT_POLICY) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 端末が照合した機種別ZIPの指定INFを共通の署名・内容検査へ渡します
+ * @param[in] input 認証済み元行の実長と原hashへ照合した保護ZIPです
+ * @param[in] selectors 同じ認証済み元行にある内包位置とINF相対位置です
+ * @param[out] inspection 完了時の元ZIPと各内容結果です。全体失敗では診断だけです
+ * @param[in] cancellation 同期中に協調停止を照会します
+ * @return 全体検査が完了した場合0、入力・署名・展開・停止の失敗は原HRESULTです
+ * @note 端末の既存検査条件だけを使用します。適用性や導入の許可は返しません
+ */
+//------------------------------------------------------------------------------
+NativeError inspectAsusModelZipDriverPackages(
+	const DriverArchiveInput										&input,
+	std::span<const std::pair<std::wstring_view, std::wstring_view>> selectors,
+	CommonDriverPackageInspection &inspection, const std::function<bool()> &cancellation)
+{
+	return inspectSelectedAsusModelZipPackages( input, selectors, inspection, cancellation,
+											   DEVICE_STORAGE_POLICY) ;
 }
 
 //------------------------------------------------------------------------------
@@ -2947,6 +3257,21 @@ NativeError makeRequiredDriverComponentPlan(
 					made->replacesWifiBusUpperFilters_ = true ;
 				}
 
+				// 単独のSystem基本INFだけが、この端末への上位フィルター追記を持ちます
+				if( !dependency.pciBridgeFilterService.empty()) {
+					// 他の必要INF、ストレージや別方式の同梱作用へ個別の追記を転用しません
+					if( index != 0U || selectedPackages.size() != 1U || storage ||
+					   dependency.replacesWifiBusUpperFilters ||
+					   package.role != DriverPlanRole::BASE_DRIVER ||
+					   CompareStringOrdinal( package.className.c_str(), -1, L"System", -1, TRUE) !=
+						   CSTR_EQUAL) {
+						return rejected( fromWin32( ERROR_NOT_SUPPORTED),
+										InfBindingReject::FUNCTIONAL_ROLE) ;
+					}
+
+					made->pciBridgeFilterService_ = std::move( dependency.pciBridgeFilterService) ;
+				}
+
 				made->delayedRegistration_ =
 					made->delayedRegistration_ || dependency.delayedRegistration ;
 				// 同元storage全作用を通常SYSTEM結果と別の非権限値へ保持します
@@ -3130,7 +3455,11 @@ bool makeCommonInfCandidateAssessment(
 	result.deviceIdentity	 = candidate.deviceIdentity ;
 	result.packageIdentity	 = candidate.packageIdentity ;
 	result.origin			 = origin ;
-	result.componentRole	 = CandidateComponentRole::BASE_DRIVER ;
+	// 既に検査した元INFの役割を候補の評価でも保持します
+	result.componentRole =
+		package.role == DriverPlanRole::DRIVER_COMPONENT ? CandidateComponentRole::COMPONENT
+		: package.role == DriverPlanRole::EXTENSION		 ? CandidateComponentRole::EXTENSION_INF
+														 : CandidateComponentRole::BASE_DRIVER ;
 	result.acquisition	= {CandidateAssessmentState::PASSED, CandidateAssessmentReason::VALIDATED,
 						   CandidateEvidenceKind::PACKAGE_INSPECTION, evidenceId} ;
 	result.signature	= {CandidateAssessmentState::PASSED, CandidateAssessmentReason::VALIDATED,

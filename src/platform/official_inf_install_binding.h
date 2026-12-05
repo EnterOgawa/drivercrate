@@ -2,7 +2,7 @@
 /**
  * @file official_inf_install_binding.h
  * @brief 公式INFとDriver Storeの一scan限定binding契約
- * @version 01.01.00
+ * @version 01.02.00
  * @date 2026/09/07
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -30,6 +30,7 @@
  * Ver.01.00.00 Shunji Ogawa  2026/09/11  新規作成
  * Ver.01.00.01 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.01.00 Shunji Ogawa  2026/11/19  初回クラス登録の確認用情報を追加
+ * Ver.01.02.00 Shunji Ogawa  2026/11/29  Windows同梱ドライバーの置換順位を公開候補へ伝達
  * </pre>
  *
  * @note 生のPnP ID、device instance ID、INF pathおよびsectionはDriver Store内で所有し、本契約からUI、log、networkまたは永続保存
@@ -44,6 +45,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -55,7 +57,7 @@ struct OfficialInfPackage ;
 /**
  * @brief 一scan限定の公式INF導入bindingを非機密metadataで表す
  *
- * @note Tokenと表示可能な版、日付、rankだけをProvider workerへ返す。UI、log、network、
+ * @note Tokenと版、日付、順位、同梱置換の判定をProvider workerへ返す。UI、log、network、
  *       永続保存へ渡してはならない
  */
 struct OfficialInfInstallBinding {
@@ -77,6 +79,8 @@ struct OfficialInfInstallBinding {
 	OfficialDriverRankAudit						 rankAudit ;
 	/// 初回クラス登録に関する同意画面の表示値
 	std::optional<SetupClassRegistrationSummary> setupClassRegistration ;
+	/// 現用Windows同梱ノードから別提供者へWindows順位が厳密に改善する場合trueです
+	bool										 replacesWindowsInboxDriver{} ;
 } ;
 
 /**

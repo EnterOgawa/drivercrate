@@ -2,7 +2,7 @@
 /**
  * @file driver_store_provider.cpp
  * @brief Driver Store provider実装
- * @version 01.94.01
+ * @version 02.04.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -155,6 +155,20 @@
  * Ver.01.93.00 Shunji Ogawa  2026/11/27  同じ子の実行完了後に共有コピー全件の反映を再確認
  * Ver.01.94.00 Shunji Ogawa  2026/11/27  同じPnPデバイスに結び付く物理GPU種別を読取り
  * Ver.01.94.01 Shunji Ogawa  2026/11/28  必須子の新しい選択節検査をDisplayの親に限定
+ * Ver.01.94.02 Shunji Ogawa  2026/11/28  互換ID未設定時に検証済みHardware ID一致を保持
+ * Ver.01.95.00 Shunji Ogawa  2026/11/29  既登録端末に対するCatalogの互換ID個別証拠を発行
+ * Ver.01.96.00 Shunji Ogawa  2026/11/29  Catalog互換属性と実Models行をWindows変更直前まで照合
+ * Ver.01.97.00 Shunji Ogawa  2026/11/29  Windows同梱の現用ノードと順位改善を指定導入直前まで照合
+ * Ver.01.98.00 Shunji Ogawa  2026/11/29  同じ端末の現在ClassGUIDと完全Hardware IDの再観測を追加
+ * Ver.01.98.01 Shunji Ogawa  2026/11/29  端末の仮想無線バス照合で同梱依存の種別を受け渡す
+ * Ver.01.98.02 Shunji Ogawa  2026/11/29  Windowsの現用フラグで同梱ドライバーの実ノードを特定
+ * Ver.01.99.00 Shunji Ogawa  2026/11/29  メーカーの元Modelsと厳密な順位改善で同梱置換を検証
+ * Ver.02.00.00 Shunji Ogawa  2026/11/29  PCIフィルター追記を同じ端末と登録済みの元配布へ結ぶ
+ * Ver.02.01.00 Shunji Ogawa  2026/12/03  公式音声子の機器・現用順位・署名元を読取り照合
+ * Ver.02.02.00 Shunji Ogawa  2026/12/03  音声親子の前後読取りと現用順位を模擬表で検証
+ * Ver.02.02.01 Shunji Ogawa  2026/12/03  音声子の現用順位と再確認を元の日時へ結合
+ * Ver.02.03.00 Shunji Ogawa  2026/12/03  互換一覧で確認した格納済み新版を現在構成に付記
+ * Ver.02.04.00 Shunji Ogawa  2026/12/04  同じStore関連付けを維持する子の指定導入を追加
  * </pre>
  *
  * @note SetupAPIによるPnP deviceとDriver Store履歴の列挙を実装します。選択された指定版は実行直前に再照合します。Native device identityと
@@ -183,6 +197,7 @@
 #include "platform/signed_index_codec_internal.h"
 #include "platform/signed_index_records.h"
 #include "platform/official_file_verifier.h"
+#include "platform/official_mapped_file.h"
 #include "platform/inf_dependency_native.h"
 #include "platform/mtd_handler_internal.h"
 #include "platform/system_inf_effects_internal.h"
@@ -705,6 +720,8 @@ struct CurrentDriverMetadata {
 	std::wstring				 date ;
 	/// 解釈できたpacked version
 	std::optional<std::uint64_t> packedVersion ;
+	/// 現用日付propertyの正式なFILETIME値です
+	std::uint64_t				 dateTicks{} ;
 	/// INF属性の読取り結果。生file名はこのworker内だけに保持する
 	DevicePropertyReadStatus	 infRead ;
 	/// Provider属性の読取り結果
@@ -725,6 +742,29 @@ struct DriverDetail {
 	std::wstring			  sectionName ;
 	/// 明示的に要求した場合だけ取得するnodeの元Hardware IDとCompatible ID
 	std::vector<std::wstring> modelIds ;
+} ;
+
+/** @brief SetupAPIがWindows同梱と報告した一意の現用ノードです */
+struct WindowsInboxDriverNode {
+	/// 格納場所を除く正規化済み現用INF名です
+	std::wstring  infName ;
+	/// 現用INFの正規化済み提供者名です
+	std::wstring  provider ;
+	/// Windowsが選んだ正規化済み導入節です
+	std::wstring  section ;
+	/// 現用ノードのpacked versionです
+	std::uint64_t version{} ;
+	/// 現用ノードの日付のFILETIME値です
+	std::uint64_t dateTicks{} ;
+	/// SetupAPIの現用ノードの順位です
+	std::uint32_t rank{} ;
+
+	/**
+	 * @brief Windows同梱と確認できた二つの現用ノードを照合します
+	 * @param[in] other 同じ端末の再観測です
+	 * @return 識別情報と順位が一致した場合trueです
+	 */
+	bool		  operator==( const WindowsInboxDriverNode &other) const = default ;
 } ;
 
 /**
@@ -753,14 +793,16 @@ struct DeviceRankSnapshot {
 	DevicePropertyReadStatus		   matchingRead ;
 	/// 現在driver nodeの再照合metadata
 	CurrentDriverMetadata			   currentDriver ;
+	/// 明示要求時にだけ確認する現在のWindows同梱ノードです
+	std::optional<WindowsInboxDriverNode> currentInboxNode ;
 	/// NativeでPresent/Code28/全属性欠損/installed-node不在を確認した場合だけtrueです
-	bool							   noDriver{} ;
+	bool								  noDriver{} ;
 	/// 同一照会のdevnode statusとproblem。直前変化を検出するためworker内で保持します
-	DeviceNodeObservation			   node ;
+	DeviceNodeObservation				  node ;
 	/// 生driver keyの読取り状態。欠損をAPI失敗から区別します
-	DevicePropertyReadStatus		   driverKeyRead ;
+	DevicePropertyReadStatus			  driverKeyRead ;
 	/// 現在driver keyのworker内限定値
-	std::wstring					   driverKey ;
+	std::wstring						  driverKey ;
 } ;
 
 /**
@@ -787,6 +829,16 @@ struct CandidateDriverNodeSnapshot {
 	std::uint64_t			  dateTicks{} ;
 	/// SetupAPIが算出したfull Windows rank
 	std::uint32_t			  rank{} ;
+} ;
+
+/** @brief Windowsの現用ノードを旧署名付き元選択へ結ぶ借用値です */
+struct InstalledDriverRankTarget {
+	/// 元署名のModelsが持つ正式な基本節です
+	std::wstring_view basicSection ;
+	/// 同じ基本節からWindowsが選んだ旧導入節です
+	std::wstring_view installedSection ;
+	/// 現用の型付き日付です。表示文字列と同時に照合します
+	std::uint64_t	  dateTicks{} ;
 } ;
 
 //------------------------------------------------------------------------------
@@ -1431,20 +1483,38 @@ DevicePropertyReadStatus readObservedDeviceString( const HDEVINFO set, SP_DEVINF
 
 //------------------------------------------------------------------------------
 /**
+ * @brief FILETIME の bit pattern を比較・再照合用整数へ変換する
+ *
+ * @param[in] value 変換元 FILETIME
+ * @return 64-bit tick 値
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::uint64_t fileTimeTicks( const FILETIME &value) noexcept
+{
+	ULARGE_INTEGER ticks{} ;	// FILETIMEのlow/highを連結する共用体
+	ticks.LowPart  = value.dwLowDateTime ;
+	ticks.HighPart = value.dwHighDateTime ;
+	return ticks.QuadPart ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief installed driver の FILETIME property を日付表示へ変換する
  *
  * @param[in] set device information set
  * @param[in] device 対象 device
  * @param[out] date 成功時のYYYY/MM/DD。失敗時は空
+ * @param[out] dateTicks 変換成功時の元FILETIME値です。失敗時は0です
  * @param[in] transport 同じ情報集合を生成したAPI表。本呼出し中だけ借用する
  * @return 日付の読取り・変換結果
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] DevicePropertyReadStatus readObservedDriverDate(
-	const HDEVINFO set, SP_DEVINFO_DATA &device, std::wstring &date,
+	const HDEVINFO set, SP_DEVINFO_DATA &device, std::wstring &date, std::uint64_t &dateTicks,
 	const DriverStoreInventoryTransport &transport = driver_store_inf_detail::transport().inventory)
 {
 	date.clear() ;
+	dateTicks = 0U ;
 	std::vector<std::byte> bytes ;	// 検証済みFILETIMEのbyte列
 	const auto			   status =
 		readObservedProperty( set, device, DEVPKEY_Device_DriverDate, DEVPROP_TYPE_FILETIME, bytes,
@@ -1475,6 +1545,7 @@ DevicePropertyReadStatus readObservedDeviceString( const HDEVINFO set, SP_DEVINF
 	}
 
 	date.assign( formatted.data(), static_cast<std::size_t>( written)) ;
+	dateTicks = fileTimeTicks( value) ;
 	return {DevicePropertyReadState::VALUE, {}} ;
 }
 
@@ -1692,22 +1763,6 @@ DeviceNodeObservation readObservedNode( const SP_DEVINFO_DATA			   &device,
 
 //------------------------------------------------------------------------------
 /**
- * @brief FILETIME の bit pattern を比較・再照合用整数へ変換する
- *
- * @param[in] value 変換元 FILETIME
- * @return 64-bit tick 値
- */
-//------------------------------------------------------------------------------
-[[nodiscard]] std::uint64_t fileTimeTicks( const FILETIME &value) noexcept
-{
-	ULARGE_INTEGER ticks{} ;	// FILETIMEのlow/highを連結する共用体
-	ticks.LowPart  = value.dwLowDateTime ;
-	ticks.HighPart = value.dwHighDateTime ;
-	return ticks.QuadPart ;
-}
-
-//------------------------------------------------------------------------------
-/**
  * @brief driver node の INF と section metadata を上限付きで取得する
  *
  * driver node の INF と section metadataを上限付きで取得する
@@ -1850,13 +1905,14 @@ DeviceNodeObservation readObservedNode( const SP_DEVINFO_DATA			   &device,
 	const DriverStoreInventoryTransport &transport = driver_store_inf_detail::transport().inventory)
 {
 	CurrentDriverMetadata current ;	// Property欠損を空値で保持する現在driver metadata
-	current.infRead		  = readObservedDeviceString( set, device, DEVPKEY_Device_DriverInfPath,
-													 current.infFileName, transport) ;
-	current.providerRead  = readObservedDeviceString( set, device, DEVPKEY_Device_DriverProvider,
-													 current.provider, transport) ;
-	current.versionRead	  = readObservedDeviceString( set, device, DEVPKEY_Device_DriverVersion,
-													 current.version, transport) ;
-	current.dateRead	  = readObservedDriverDate( set, device, current.date, transport) ;
+	current.infRead		 = readObservedDeviceString( set, device, DEVPKEY_Device_DriverInfPath,
+													current.infFileName, transport) ;
+	current.providerRead = readObservedDeviceString( set, device, DEVPKEY_Device_DriverProvider,
+													current.provider, transport) ;
+	current.versionRead	 = readObservedDeviceString( set, device, DEVPKEY_Device_DriverVersion,
+													current.version, transport) ;
+	current.dateRead =
+		readObservedDriverDate( set, device, current.date, current.dateTicks, transport) ;
 	current.packedVersion = parseDriverVersion( current.version) ;
 	return current ;
 }
@@ -2707,12 +2763,14 @@ NativeError readVerifiedInstalledStorageOwner( HDEVINFO devices, SP_DEVINFO_DATA
  * @param[in] driver 列挙済みdriver node
  * @param[out] rank Windowsが算出したfull rank
  * @param[out] diagnostic 任意の元失敗leafです。null可、実行判定には使いません
+ * @param[out] nodeFlags 任意のWindowsノード属性です。成功時だけ更新します
  * @return 取得成功時は0、SetupAPI失敗時はHRESULT
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] NativeError readDriverRank( const HDEVINFO set, SP_DEVINFO_DATA &device,
 										 SP_DRVINFO_DATA_W &driver, std::uint32_t &rank,
-										 InfFailureDiagnostic *diagnostic = nullptr)
+										 InfFailureDiagnostic *diagnostic = nullptr,
+										 DWORD				  *nodeFlags  = nullptr)
 {
 	SP_DRVINSTALL_PARAMS parameters{} ;	// Driver node固有のinstall parameter
 	parameters.cbSize = sizeof( parameters) ;
@@ -2728,7 +2786,80 @@ NativeError readVerifiedInstalledStorageOwner( HDEVINFO devices, SP_DEVINFO_DATA
 	}
 
 	rank = parameters.Rank ;
+	// 成功した同じノードの値を要求した場合だけ呼出し元へ返します
+	if( nodeFlags) {
+		*nodeFlags = parameters.Flags ;
+	}
+
 	return 0 ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 現用属性をSetupAPIの一ノードに結ぶ完全な情報を保持します
+ * @param[in] detail 同ノードのINFと選択節です
+ * @param[in] driver 同ノードの提供者と版・日付です
+ * @param[in] rank 同ノードからWindows同梱のフラグと同時に取得したWindows順位です
+ * @return 同梱ノードを再検索するための私有情報です
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] WindowsInboxDriverNode makeWindowsInboxDriverNode( const DriverDetail		&detail,
+																const SP_DRVINFO_DATA_W &driver,
+																const std::uint32_t		 rank)
+{
+	return {normalizedFileName( detail.infFileName),	 normalizeIdentifier( driver.ProviderName),
+			normalizeIdentifier( detail.sectionName), driver.DriverVersion,
+			fileTimeTicks( driver.DriverDate),		 rank} ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 現用と同じ属性の互換ノードからWindowsが指定した同梱ノードを一意に保持します
+ * @param[in] detail 現用INFと版に一致した同ノードのINFと選択節です
+ * @param[in] driver 現用提供者と日付にも一致した同ノードです
+ * @param[in] rank 同じWindowsノードの順位です
+ * @param[in] nodeFlags 同じAPI応答が返したノード属性です
+ * @param[in,out] installedCount 同じ列挙で現用フラグを確認したノードの数です
+ * @param[in,out] observedInbox 一意なWindows同梱かつ現用ノードです。現用が複数なら破棄します
+ * @pre 同じ端末で正常に読み取ったノードだけを、重複排除せず列挙順に渡します
+ * @note 呼出し元は列挙と必要な読取りがすべて正常終了した場合だけ観測を使用します
+ */
+//------------------------------------------------------------------------------
+void observeWindowsInboxDriverNode( const DriverDetail &detail, const SP_DRVINFO_DATA_W &driver,
+								   const std::uint32_t rank, const DWORD nodeFlags,
+								   std::size_t							 &installedCount,
+								   std::optional<WindowsInboxDriverNode> &observedInbox)
+{
+	// 同じINFの別行をWindowsが現用と示さなければ、現用の一意性に影響させません
+	if( (nodeFlags & DNF_INSTALLEDDRIVER) == 0U) {
+		return ;
+	}
+
+	++installedCount ;
+	// 曖昧な現用や根拠が欠けた現用行を同梱置換の条件にしません
+	if( installedCount != 1U || (nodeFlags & DNF_INBOX_DRIVER) == 0U || detail.sectionName.empty() ||
+	   rank == std::numeric_limits<std::uint32_t>::max()) {
+		observedInbox.reset() ;
+		return ;
+	}
+
+	observedInbox = makeWindowsInboxDriverNode( detail, driver, rank) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 現用INFの同梱判定に必要な正式な端末属性を確認します
+ * @param[in] current 同端末から読み取った現在のドライバー属性です
+ * @return INF・提供者・版・日付がすべて確定している場合trueです
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool hasExactCurrentDriverTuple( const CurrentDriverMetadata &current) noexcept
+{
+	return current.infRead.state == DevicePropertyReadState::VALUE &&
+		   current.providerRead.state == DevicePropertyReadState::VALUE &&
+		   current.versionRead.state == DevicePropertyReadState::VALUE &&
+		   current.dateRead.state == DevicePropertyReadState::VALUE &&
+		   current.packedVersion.value_or( 0U) != 0U && current.dateTicks != 0U ;
 }
 
 //------------------------------------------------------------------------------
@@ -2748,6 +2879,8 @@ NativeError readVerifiedInstalledStorageOwner( HDEVINFO devices, SP_DEVINFO_DATA
  * @param[out] infClassGuid 両GUID出力が非nullの候補検索でだけ更新します。失敗値を権限へ使用しません
  * @param[out] nativeClassGuid infClassGuidと対で指定する返却候補GUIDです。null可、外へ保持しません
  * @param[out] diagnostic 任意の元失敗leafです。null可、実行判定には使いません
+ * @param[out] inboxNode 任意の同梱観測です。一致が一意で同梱と確認した場合だけ正常列挙後に設定します
+ * @param[in] installedTarget 元署名の旧選択へ一意な現用順位を固定する指定です。nullなら従来の比較です
  * @return 列挙完了時は0、入力またはSetupAPI失敗時はHRESULT
  */
 //------------------------------------------------------------------------------
@@ -2757,11 +2890,21 @@ NativeError readVerifiedInstalledStorageOwner( HDEVINFO devices, SP_DEVINFO_DATA
 	const std::uint64_t expectedVersion, const std::optional<std::wstring_view> expectedDate,
 	std::optional<std::uint32_t> &rank, const std::wstring_view expectedClass = {},
 	std::wstring *infClassGuid = nullptr, std::wstring *nativeClassGuid = nullptr,
-	InfFailureDiagnostic *diagnostic = nullptr)
+	InfFailureDiagnostic				  *diagnostic	   = nullptr,
+	std::optional<WindowsInboxDriverNode> *inboxNode	   = nullptr,
+	const InstalledDriverRankTarget		  *installedTarget = nullptr)
 {
 	rank.reset() ;
+	// 列挙失敗時に以前の同梱観測を残しません
+	if( inboxNode) {
+		inboxNode->reset() ;
+	}
+
 	// device・期待INF・publisherが揃わない要求ではrankを照合しない
-	if( instanceId.empty() || expectedInf.empty() || expectedProvider.empty()) {
+	if( instanceId.empty() || expectedInf.empty() || expectedProvider.empty() ||
+	   (installedTarget &&
+		(singleInfPath || inboxNode || installedTarget->basicSection.empty() ||
+		 installedTarget->installedSection.empty() || installedTarget->dateTicks == 0U))) {
 		markInfFailure( diagnostic, InfDiagnosticStage::INPUT,
 					   InfDiagnosticOrigin::INTERNAL_CONTRACT) ;
 		return static_cast<NativeError>( E_INVALIDARG) ;
@@ -2873,7 +3016,9 @@ NativeError readVerifiedInstalledStorageOwner( HDEVINFO devices, SP_DEVINFO_DATA
 		*nativeClassGuid = formatClassGuid( device.ClassGuid) ;
 	}
 
-	bool enumerationComplete{} ;	// ERROR_NO_MORE_ITEMSまで列挙できた場合はtrue
+	bool enumerationComplete{} ;								// ERROR_NO_MORE_ITEMSまで列挙できた場合はtrue
+	std::optional<WindowsInboxDriverNode> observedInbox ;		// 完全列挙前の私有観測です
+	std::size_t							  installedCount{} ;	// Windowsが現用と示した一致ノード数です
 	// indexはnode位置を表し、有限上限内の同一packageから最良rankを選ぶ
 	for( DWORD index = 0; index < MAXIMUM_DRIVERS_PER_DEVICE; ++index) {
 		SP_DRVINFO_DATA_W driver{} ;	// 現在照合中のcompatible driver node
@@ -2918,19 +3063,46 @@ NativeError readVerifiedInstalledStorageOwner( HDEVINFO devices, SP_DEVINFO_DATA
 			normalizeIdentifier( driver.ProviderName) == normalizeIdentifier( expectedProvider) &&
 			driver.DriverVersion == expectedVersion &&
 			(!expectedDate.has_value() ||
-			 formatDriverDate( driver.DriverDate) == expectedDate.value()) ;
+			 formatDriverDate( driver.DriverDate) == expectedDate.value()) &&
+			(!installedTarget || (fileTimeTicks( driver.DriverDate) == installedTarget->dateTicks &&
+								  (normalizeIdentifier( detail.sectionName) ==
+									   normalizeIdentifier( installedTarget->basicSection) ||
+								   normalizeIdentifier( detail.sectionName) ==
+									   normalizeIdentifier( installedTarget->installedSection)))) ;
 		// 期待INF・publisher・versionに一致しないnodeをrank比較から除く
 		if( !matches) {
 			continue ;
 		}
 
 		std::uint32_t	  currentRank{} ;	// 現在一致したdriver nodeのfull Windows rank
+		DWORD			  nodeFlags{} ;		// 同梱または厳密現用ではWindows現用フラグを取得します
 		const NativeError rankError =
 			// Rank取得結果
-			readDriverRank( devices.get(), device, driver, currentRank, diagnostic) ;
+			readDriverRank( devices.get(), device, driver, currentRank, diagnostic,
+						   inboxNode || installedTarget ? &nodeFlags : nullptr) ;
 		// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す
 		if( rankError != 0) {
 			return rankError ;
+		}
+
+		// 同じ現用属性でも、Windowsの現用フラグを持つ一件だけを置換の根拠にします
+		if( inboxNode) {
+			observeWindowsInboxDriverNode( detail, driver, currentRank, nodeFlags, installedCount,
+										  observedInbox) ;
+		}
+
+		// 音声子の現用順位では旧署名と一致したWindows現用ノードだけを数えます
+		if( installedTarget) {
+			// 一覧に残る同版・同名の別ノードを現用順位には使用しません
+			if( (nodeFlags & DNF_INSTALLEDDRIVER) == 0U) {
+				continue ;
+			}
+
+			// Windowsの無効値と複数現用を一つの有効順位へ補完しません
+			if( currentRank == std::numeric_limits<std::uint32_t>::max() || rank.has_value()) {
+				rank.reset() ;
+				return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
+			}
 		}
 
 		// 一致nodeのうちWindowsが算出した最小rankだけを最良値として保持する
@@ -2944,6 +3116,11 @@ NativeError readVerifiedInstalledStorageOwner( HDEVINFO devices, SP_DEVINFO_DATA
 	if( !enumerationComplete) {
 		markInfFailure( diagnostic, InfDiagnosticStage::ENUMERATION_LIMIT,
 					   InfDiagnosticOrigin::INTERNAL_CONTRACT) ;
+	}
+
+	// 正常終端でだけ一意に残った同梱ノードを呼出し元へ渡します
+	if( enumerationComplete && inboxNode) {
+		*inboxNode = std::move( observedInbox) ;
 	}
 
 	return enumerationComplete ? 0 : nativeErrorFromWin32( ERROR_TOO_MANY_NAMES) ;
@@ -3149,6 +3326,9 @@ NativeError bindingFailure( RequiredInfBindingDiagnostic *diagnostic, const Nati
  * @param[out] diagnostic null可の同期中だけ借用する拒否段階記録先です。記録する失敗branchだけで更新し、それ以外は元値を保持します
  * @param[in] confirmedModel 独自クラス又は公式Models専用行で必須の照合済みnodeです
  * @param[in] storageModel ストレージの元行全IDを取り、既存順位と同じ観測で元行の順位も確認する場合trueです
+ * @param[in] indexCompatibleId 元のCatalog行が要求するModels主IDです。空は従来照合です
+ * @param[in] captureCurrentInbox 現用のWindows同梱ノードも再観測する場合trueです
+ * @param[in] installedTarget 現用署名の旧選択と元日時です。指定時は一致する一意な現用ノードを使います
  * @return 状態固定完了時は0、変更、曖昧性またはSetupAPI失敗時はHRESULT
  */
 //------------------------------------------------------------------------------
@@ -3158,7 +3338,9 @@ NativeError bindingFailure( RequiredInfBindingDiagnostic *diagnostic, const Nati
 	const std::wstring_view candidateDate, DeviceRankSnapshot &deviceSnapshot,
 	CandidateDriverNodeSnapshot &candidateSnapshot, OfficialDriverRankAudit &rankAudit,
 	RequiredInfBindingDiagnostic	  *diagnostic	  = nullptr,
-	const CandidateDriverNodeSnapshot *confirmedModel = nullptr, const bool storageModel = false)
+	const CandidateDriverNodeSnapshot *confirmedModel = nullptr, const bool storageModel = false,
+	const std::wstring_view indexCompatibleId = {}, const bool captureCurrentInbox = false,
+	const InstalledDriverRankTarget *installedTarget = nullptr)
 {
 	deviceSnapshot	  = {} ;
 	candidateSnapshot = {} ;
@@ -3188,13 +3370,22 @@ NativeError bindingFailure( RequiredInfBindingDiagnostic *diagnostic, const Nati
 		return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
 	}
 
-	std::optional<std::uint32_t> currentRank ;	// 現在driver nodeの最良Windows rank
+	// 旧署名を読んだ時と元日時が一致する現用機器に限り、順位照会を始めます
+	if( installedTarget &&
+	   (before.noDriver || before.currentDriver.dateTicks != installedTarget->dateTicks)) {
+		return bindingFailure( diagnostic, nativeErrorFromWin32( ERROR_RETRY),
+							  InfBindingReject::CURRENT_BEFORE) ;
+	}
+
+	std::optional<std::uint32_t>		  currentRank ;			// 現在driver nodeの最良Windows rank
+	std::optional<WindowsInboxDriverNode> currentInboxNode ;	// 同梱置換用の一意な現在ノードです
 	// Native未導入では架空current rankを作らず、既知現在driverだけを比較に使用します
 	if( !before.noDriver) {
 		nativeError = collectMatchingDriverRank(
 			instanceId, std::nullopt, before.currentDriver.infFileName,
 			before.currentDriver.provider, before.currentDriver.packedVersion.value(),
-			std::wstring_view( before.currentDriver.date), currentRank) ;
+			std::wstring_view( before.currentDriver.date), currentRank, {}, nullptr, nullptr,
+			nullptr, captureCurrentInbox ? &currentInboxNode : nullptr, installedTarget) ;
 	}
 
 	// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す
@@ -3202,9 +3393,11 @@ NativeError bindingFailure( RequiredInfBindingDiagnostic *diagnostic, const Nati
 		return bindingFailure( diagnostic, nativeError, InfBindingReject::CURRENT_RANK) ;
 	}
 
-	nativeError = collectUniqueCandidateDriverNode(
-		instanceId, infPath, package.className, package.providerName, candidateVersion,
-		candidateDate, candidateSnapshot, confirmedModel != nullptr || storageModel) ;
+	const bool indexCompatible = !indexCompatibleId.empty() ;	// 元Catalog行の実選択も固定します
+	nativeError				   = collectUniqueCandidateDriverNode(
+		   instanceId, infPath, package.className, package.providerName, candidateVersion,
+		   candidateDate, candidateSnapshot,
+		   confirmedModel != nullptr || storageModel || indexCompatible) ;
 	// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す
 	if( nativeError != 0) {
 		return bindingFailure( diagnostic, nativeError, InfBindingReject::CANDIDATE_NODE) ;
@@ -3216,6 +3409,14 @@ NativeError bindingFailure( RequiredInfBindingDiagnostic *diagnostic, const Nati
 							  InfBindingReject::CANDIDATE_NODE) ;
 	}
 
+	// 同じINFに含まれる他行を元Catalogの選択として使用しません
+	if( indexCompatible && (candidateSnapshot.modelIds.empty() ||
+						   normalizeIdentifier( candidateSnapshot.modelIds.front()) !=
+							   normalizeIdentifier( indexCompatibleId))) {
+		return bindingFailure( diagnostic, nativeErrorFromWin32( ERROR_RETRY),
+							  InfBindingReject::CANDIDATE_NODE) ;
+	}
+
 	DeviceRankSnapshot after ;	// Rank取得後に再取得する現在deviceとdriver状態
 	nativeError = readDeviceRankSnapshot( instanceId, after) ;
 	// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す
@@ -3223,9 +3424,20 @@ NativeError bindingFailure( RequiredInfBindingDiagnostic *diagnostic, const Nati
 		return bindingFailure( diagnostic, nativeError, InfBindingReject::CURRENT_AFTER) ;
 	}
 
-	// 監査前後でdevice状態が変化した場合は再scanを要求する
-	if( !deviceRankSnapshotsEqual( before, after)) {
+	// 監査中に端末状態が変わった場合と旧署名の元日時が変わった場合に再確認を要求します
+	if( !deviceRankSnapshotsEqual( before, after) ||
+	   (installedTarget && after.currentDriver.dateTicks != installedTarget->dateTicks)) {
 		return nativeErrorFromWin32( ERROR_RETRY) ;
+	}
+
+	// 同梱の根拠を同じ現在の登録と未加工の日付へ結び、矛盾時には順位だけを残します
+	if( currentInboxNode && before.classState == OfficialDriverRankDeviceClassState::KNOWN_CLASS &&
+	   classifyDeviceDriverPresence( before.node, before.driverKeyRead) ==
+		   DeviceDriverPresence::REGISTERED &&
+	   !before.driverKey.empty() && currentInboxNode->dateTicks != 0U &&
+	   currentInboxNode->dateTicks == before.currentDriver.dateTicks &&
+	   currentInboxNode->dateTicks == after.currentDriver.dateTicks) {
+		before.currentInboxNode = std::move( currentInboxNode) ;
 	}
 
 	// 既知ClassのGUIDが候補INFと異なる場合は名前一致だけで適合としません
@@ -3240,7 +3452,8 @@ NativeError bindingFailure( RequiredInfBindingDiagnostic *diagnostic, const Nati
 		.candidateClass		 = package.className,
 		.deviceHardwareIds	 = before.hardwareIds,
 		.deviceCompatibleIds = before.compatibleIds,
-		.candidateIds		 = confirmedModel ? candidateSnapshot.modelIds : package.hardwareIds,
+		.candidateIds =
+			confirmedModel || installedTarget ? candidateSnapshot.modelIds : package.hardwareIds,
 		.currentMatchingDeviceId  = before.matchingDeviceId,
 		.currentRank			  = currentRank,
 		.candidateRank			  = candidateSnapshot.rank,
@@ -3255,8 +3468,8 @@ NativeError bindingFailure( RequiredInfBindingDiagnostic *diagnostic, const Nati
 		return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
 	}
 
-	// WiXは既存の全INF順位に加え、Windowsが実選択した元行のIDだけでも適用性を確認する
-	if( storageModel) {
+	// 元Modelsを固定した場合は、Windowsが実選択した行のIDだけでも非退行を確認する
+	if( storageModel || indexCompatible) {
 		auto					rowEvidence = evidence ;	// 同じ端末と順位の同期借用
 		OfficialDriverRankAudit rowAudit ;					// 実選択行だけを使った独立の順位判定
 		rowEvidence.candidateIds = candidateSnapshot.modelIds ;
@@ -3433,17 +3646,59 @@ NativeError bindingFailure( RequiredInfBindingDiagnostic *diagnostic, const Nati
 
 //------------------------------------------------------------------------------
 /**
+ * @brief SetupAPIで開いた機器を元の同じ現在instanceに照合します
+ * @param[in] set 一台の機器を含む所有済み集合です
+ * @param[in,out] device 同じ集合の再読取り済み機器です
+ * @param[in] instanceId 元スキャンの内部instanceです
+ * @param[in] inventory 同じ集合のプロパティ読取り表です
+ * @return 元機器の存在が確認できた場合0、読取り失敗や消失はHRESULTです
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError verifyPresentScopedDevice( const HDEVINFO set, SP_DEVINFO_DATA &device,
+													const std::wstring					&instanceId,
+													const DriverStoreInventoryTransport &inventory)
+{
+	std::wstring actualInstance ;	// 同じインスタンスか確認する内部値です
+	const auto	 identity =
+		readObservedInstanceId( set, device, actualInstance,
+							   inventory) ;	// 元と同じSetupAPI識別子を確認した診断です
+	// SetupAPIの読取り失敗又は別インスタンスの属性へ進みません
+	if( identity.state != DevicePropertyReadState::VALUE ||
+	   normalizeIdentifier( actualInstance) != normalizeIdentifier( instanceId)) {
+		return nativeErrorFromWin32( identity.diagnostic.code != 0U ? identity.diagnostic.code
+																   : ERROR_NO_SUCH_DEVINST) ;
+	}
+
+	std::vector<std::byte> present ;	// 正式なBOOLEAN属性の値だけを受け取ります
+	const auto			   presence =
+		readObservedProperty( set, device, DEVPKEY_Device_IsPresent, DEVPROP_TYPE_BOOLEAN, present,
+							 inventory) ;	// 同じinstanceの現在存在の診断です
+	// レジストリに元属性が残るだけの端末を通しません
+	if( presence.state != DevicePropertyReadState::VALUE ||
+	   present.size() != sizeof( DEVPROP_BOOLEAN) ||
+	   present.front() != static_cast<std::byte>( DEVPROP_TRUE)) {
+		return nativeErrorFromWin32( presence.diagnostic.code != 0U ? presence.diagnostic.code
+																   : ERROR_NO_SUCH_DEVINST) ;
+	}
+
+	return 0U ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 既知のPnPインスタンス一台の現在のHardwareIds全体を読み取ります
  * @param[in] instanceId 元の端末instanceです
  * @param[out] hardwareIds 正規化した現在の全HardwareIdsです。失敗時は空です
  * @param[in] requirePresent 同じ現在インスタンスとpresent属性を必須にする場合trueです
+ * @param[in] requiredClass 現在の既知ClassGUIDと照合する元GUIDです。nullptrならクラスを確認しません
  * @return 読取り成功は0、SetupAPI又はプロパティ検証の拒否はHRESULTです
  * @note 端末の生IDはDriverStore内だけで使います
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] NativeError readScopedHardwareIds( const std::wstring		  &instanceId,
 												std::vector<std::wstring> &hardwareIds,
-												const bool				   requirePresent = false)
+												const bool				   requirePresent = false,
+												const GUID				  *requiredClass  = nullptr)
 {
 	hardwareIds.clear() ;
 	const auto	 &transport = driver_store_inf_detail::transport() ;	// 既存の同期SetupAPI表です
@@ -3463,32 +3718,155 @@ NativeError bindingFailure( RequiredInfBindingDiagnostic *diagnostic, const Nati
 	}
 
 	// 配布前の再観測で、取り外された端末や別インスタンスの値を認めません
-	if( requirePresent) {
-		std::wstring actualInstance ;	// 同じインスタンスか確認する内部値です
-		const auto	 identity = readObservedInstanceId( devices.get(), device, actualInstance,
-													   transport.inventory) ;	// Windowsの元識別子です
-		// SetupAPIの読取り失敗又は別インスタンスの属性へ進みません
-		if( identity.state != DevicePropertyReadState::VALUE ||
-		   normalizeIdentifier( actualInstance) != normalizeIdentifier( instanceId)) {
-			return nativeErrorFromWin32( identity.diagnostic.code != 0U ? identity.diagnostic.code
-																	   : ERROR_NO_SUCH_DEVINST) ;
+	if( requirePresent || requiredClass != nullptr) {
+		const auto error =
+			verifyPresentScopedDevice( devices.get(), device, instanceId,
+									  transport.inventory) ;	// 同じ元instanceの現在存在の診断です
+		// 存在を確定できない場合は属性の比較へ進みません
+		if( error != 0U) {
+			return error ;
+		}
+	}
+
+	// 元署名のクラス指定があるときは、現在の同じ端末から正式なClassを確認します
+	if( requiredClass != nullptr) {
+		DeviceRankSnapshot snapshot ;	// 同じ端末のクラス名とGUIDのプロパティを保持します
+		const auto error = readDeviceClassSnapshot( devices.get(), device, transport.inventory,
+												   snapshot) ;	// SetupAPIのクラス属性を読みます
+		// 読取りエラーをクラス不一致や正常一致に変換しません
+		if( error != 0U) {
+			return error ;
 		}
 
-		std::vector<std::byte> present ;	// 正式なBOOLEAN属性の値だけを受け取ります
-		const auto			   presence = readObservedProperty(
-			devices.get(), device, DEVPKEY_Device_IsPresent, DEVPROP_TYPE_BOOLEAN, present,
-			transport.inventory) ;	// 同じインスタンスの現在属性です
-		// 古いレジストリにHardwareIdsが残る場合も現端末と判定しません
-		if( presence.state != DevicePropertyReadState::VALUE ||
-		   present.size() != sizeof( DEVPROP_BOOLEAN) ||
-		   present.front() != static_cast<std::byte>( DEVPROP_TRUE)) {
-			return nativeErrorFromWin32( presence.diagnostic.code != 0U ? presence.diagnostic.code
-																	   : ERROR_NO_SUCH_DEVINST) ;
+		// 未確定クラスや別クラスのHardware IDを一致として使いません
+		if( snapshot.classState != OfficialDriverRankDeviceClassState::KNOWN_CLASS ||
+		   !IsEqualGUID( device.ClassGuid, *requiredClass)) {
+			return nativeErrorFromWin32( ERROR_RETRY) ;
 		}
 	}
 
 	return readIndexIds( devices.get(), device, DEVPKEY_Device_HardwareIds, transport.inventory,
 						hardwareIds) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Catalogの端末互換属性を使用できるクラスか確認します
+ * @param[in] classGuid 元端末のSetupAPIクラスGUIDです
+ * @return 既知の非ストレージ・非ファームウェアクラスであればtrueです
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool allowsScopedCatalogCompatibleClass( const GUID &classGuid) noexcept
+{
+	const std::array excludedClasses{&GUID_NULL,
+									 &GUID_DEVCLASS_UNKNOWN,
+									 &GUID_DEVCLASS_SCSIADAPTER,
+									 &GUID_DEVCLASS_HDC,
+									 &GUID_DEVCLASS_DISKDRIVE,
+									 &GUID_DEVCLASS_VOLUME,
+									 &GUID_DEVCLASS_VOLUMESNAPSHOT,
+									 &GUID_DEVCLASS_CDROM,
+									 &GUID_DEVCLASS_FLOPPYDISK,
+									 &GUID_DEVCLASS_FDC,
+									 &GUID_DEVCLASS_TAPEDRIVE,
+									 &GUID_DEVCLASS_MEDIUM_CHANGER,
+									 &GUID_DEVCLASS_MTD,
+									 &GUID_DEVCLASS_FIRMWARE} ;	// 互換属性を付与しない端末クラスです
+	return std::ranges::none_of( excludedClasses, [&]( const GUID *excludedClass) {
+		return IsEqualGUID( classGuid, *excludedClass) ;
+	}) ; // 同期比較中だけ元GUIDを借用します
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 一台の元機器の現在Class、登録、Catalogの互換属性を読み直します
+ * @param[in] instanceId 元スキャンの内部instanceです
+ * @param[in] requiredId 同じ元CatalogのModels主IDです
+ * @param[in] classGuid 同じ元Catalog行と端末の既知クラスです
+ * @return 同一端末に同じ互換属性が成立する場合0、読取り失敗や変更はHRESULTです
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] NativeError readScopedCatalogCompatibleDevice( const std::wstring	   &instanceId,
+															const std::wstring_view requiredId,
+															const std::wstring_view classGuid)
+{
+	const auto	 &transport = driver_store_inf_detail::transport() ;	// 同期SetupAPI表です
+	DeviceInfoSet devices( transport.create( nullptr, nullptr)) ;		// 元の一台だけを開く集合です
+	// 集合の作成失敗は別の端末から補完しません
+	if( !devices.valid()) {
+		const auto native = GetLastError() ;	// 作成直後の診断です
+		return nativeErrorFromWin32( native ? native : ERROR_INVALID_DATA) ;
+	}
+
+	SP_DEVINFO_DATA device{} ;	// 同じinstanceの読取り先です
+	device.cbSize = sizeof( device) ;
+	// 元の一台を開けない場合は適用を保留します
+	if( !transport.open( devices.get(), instanceId.c_str(), nullptr, 0, &device)) {
+		const auto native = GetLastError() ;	// 端末を開けなかった診断です
+		return nativeErrorFromWin32( native ? native : ERROR_INVALID_DATA) ;
+	}
+
+	auto error =
+		verifyPresentScopedDevice( devices.get(), device, instanceId,
+								  transport.inventory) ;	// 同じ端末の現在存在を確認した診断です
+	DeviceRankSnapshot classSnapshot ;						// 元クラス名、GUID及び双方の実プロパティです
+	// 現在の同一端末だけからクラスを取得します
+	if( error == 0U) {
+		error = readDeviceClassSnapshot( devices.get(), device, transport.inventory, classSnapshot) ;
+	}
+
+	// 端末存在やクラスを読めない場合は元診断を返します
+	if( error != 0U) {
+		return error ;
+	}
+
+	// 不変の元Classと現在の正式Classが一致するときだけ互換属性を読みます
+	if( classSnapshot.classState != OfficialDriverRankDeviceClassState::KNOWN_CLASS ||
+	   normalizeIdentifier( classSnapshot.nativeClassGuid) != normalizeIdentifier( classGuid) ||
+	   !allowsScopedCatalogCompatibleClass( device.ClassGuid)) {
+		return nativeErrorFromWin32( ERROR_RETRY) ;
+	}
+
+	const auto node = readObservedNode( device, transport.inventory) ;	// 現在の登録状態の根拠です
+	// Configuration Managerの読取り失敗を属性の単なる不一致へ置き換えません
+	if( node.read.state != DevicePropertyReadState::VALUE) {
+		const auto diagnostic = node.read.diagnostic ;	// 元CONFIGRETとWin32の領域を保持します
+		return nativeErrorFromWin32( diagnostic.domain ==
+											DeviceDiagnosticDomain::CONFIGURATION_MANAGER
+										? CM_MapCrToWin32Err( diagnostic.code, ERROR_INVALID_DATA)
+									: diagnostic.code != 0U ? diagnostic.code
+															: ERROR_INVALID_DATA) ;
+	}
+
+	std::wstring driverKey ;	// この同期読取りだけで使う現在の登録キーです
+	const auto	 registered =
+		readObservedDeviceString( devices.get(), device, DEVPKEY_Device_Driver, driverKey,
+								 transport.inventory) ;	// 現在のドライバー登録を確認します
+	// 初回や現在登録が不明な端末には互換属性の例外を使いません
+	if( classifyDeviceDriverPresence( node, registered) != DeviceDriverPresence::REGISTERED) {
+		return nativeErrorFromWin32( registered.diagnostic.code != 0U ? registered.diagnostic.code
+																	 : ERROR_RETRY) ;
+	}
+
+	std::vector<std::wstring> hardwareIds ;		// 元と同じ型・範囲を確認する現在の完全値です
+	std::vector<std::wstring> compatibleIds ;	// 同じ現在端末の互換属性だけです
+	error = readIndexIds( devices.get(), device, DEVPKEY_Device_HardwareIds, transport.inventory,
+						 hardwareIds) ;
+	// Hardware側を確定できない状態から互換属性の一致を推定しません
+	if( error == 0U) {
+		error = readIndexIds( devices.get(), device, DEVPKEY_Device_CompatibleIds,
+							 transport.inventory, compatibleIds) ;
+	}
+
+	// 型不正や欠損の元診断を保持します
+	if( error != 0U) {
+		return error ;
+	}
+
+	return !containsScopedHardwareId( hardwareIds, requiredId) &&
+				   containsScopedHardwareId( compatibleIds, requiredId)
+			   ? 0U
+			   : nativeErrorFromWin32( ERROR_RETRY) ;
 }
 
 //------------------------------------------------------------------------------
@@ -3781,18 +4159,43 @@ struct DriverStoreProvider::ScopedInfObservation {
 	OfficialInfPackage			relations ;
 	/// 同じ現在端末と候補nodeに対する順位監査値です
 	OfficialDriverRankAudit		rank ;
+	/// 同じ関連付けを持つ子の現用署名INFと親を再確認するための値です
+	struct StoreComponent {
+		/// 読み直した親の完全インスタンスです
+		std::wstring				 parent ;
+		/// 読み直した現用子の元登録と実節です
+		std::wstring				 installedSection ;
+		/// 同じ現用StoreのINFの全保護・同一性・ハッシュです
+		ProtectedExecutableSnapshot	 inf ;
+		/// 同じ現用StoreのCATの全保護・同一性・ハッシュです
+		ProtectedExecutableSnapshot	 catalog ;
+		/// 同じ起動中の親の状態値です
+		std::optional<std::uint32_t> parentStatus ;
+		/// 同じ起動中の親の問題コードです
+		std::optional<std::uint32_t> parentProblem ;
+		/// 検査済み候補INFの全ハッシュです
+		std::wstring				 candidateSha256 ;
+		/**
+		 * @brief 別の時点に読み直した親と署名済み元内容を比較します
+		 * @param[in] other 同じ用途で観測した証拠です
+		 * @return 元の全値に変化がなければtrueです
+		 */
+		bool						 operator==( const StoreComponent &other) const = default ;
+	} ;
+	/// Store関連付けだけを持つ子の元観測です。通常の公式範囲では空です
+	std::optional<StoreComponent> storeComponent ;
 	/**
 	 * @brief 同じ端末の元行と現在のWindows選択が一致しているか比較します
 	 * @param[in] other 同じ用途で取り直した端末選択です
 	 * @return 同じPnPインスタンス・元行・現在状態・候補node・順位ならtrueです
 	 */
-	[[nodiscard]] bool			sameSelection( const ScopedInfObservation &other) const noexcept
+	[[nodiscard]] bool			  sameSelection( const ScopedInfObservation &other) const noexcept
 	{
 		return instance == other.instance && row.modelRow == other.row.modelRow &&
 			   row.hardwareId == other.row.hardwareId && row.installBase == other.row.installBase &&
 			   deviceRankSnapshotsEqual( current, other.current) &&
 			   candidateNodeSnapshotsEqual( candidate, other.candidate) &&
-			   officialRankAuditsEqual( rank, other.rank) ;
+			   officialRankAuditsEqual( rank, other.rank) && storeComponent == other.storeComponent ;
 	}
 } ;
 
@@ -3848,7 +4251,8 @@ struct ScopedInfInstallQualification {
 			   content->infs.front().closure.packages.size() == 1U &&
 			   &content->infs.front().closure.packages.front() == &package &&
 			   package.inspectionPurpose == OfficialInfInspectionPurpose::COLLECTOR_CONTENT &&
-			   package.scopedModels.has_value() ;
+			   (observed.storeComponent ? package.filelessStoreAssociation
+										: package.scopedModels.has_value()) ;
 	}
 } ;
 
@@ -4402,6 +4806,194 @@ DisplayPeerComponentProperties readDisplayPeerComponentProperties(
 	result.hardwareIdsDiagnostic =
 		readIndexIds( devices, node, DEVPKEY_Device_HardwareIds, api, result.hardwareIds) ;
 	return result ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 音声子またはその親を、同じ現存インスタンスとして開きます
+ * @param[in] instance 元の端末内完全インスタンスです
+ * @param[in,out] devices その機器だけを開く所有済み情報集合です
+ * @param[out] node 同じ集合のWindowsの機器属性です。失敗時は使用できません
+ * @return 現存を確認した場合0、別の機器や読取失敗ではHRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError openPresentAudioComponentDevice( const std::wstring &instance, DeviceInfoSet &devices,
+											SP_DEVINFO_DATA &node)
+{
+	const auto &api = driver_store_inf_detail::transport() ;	// 同じworkerの型付きSetupAPI読取りです
+	node			= {} ;
+	node.cbSize		= sizeof( node) ;
+	// 列挙集合や元の機器を開けない場合に別の親子へ探索を広げません
+	if( !devices.valid() || !api.open( devices.get(), instance.c_str(), nullptr, 0U, &node)) {
+		const auto native = GetLastError() ;	// 直前のAPIだけの元診断です
+		return nativeErrorFromWin32( native != ERROR_SUCCESS ? native : ERROR_INVALID_DATA) ;
+	}
+
+	return verifyPresentScopedDevice( devices.get(), node, instance, api.inventory) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 音声子の現在クラス、公式Hardware ID、親属性と旧導入節を読み取ります
+ * @param[in] instance 同じ検索で固定した子インスタンスです
+ * @param[in] hardwareId 公式対象の完全Hardware IDです
+ * @param[out] properties 元親とHardware属性です。失敗時は使用できません
+ * @param[out] installed 元の公開INFと基本節、装飾です。失敗時は使用できません
+ * @return 元機器の同じクラス、IDと旧登録を読めた場合0、その他はHRESULTです
+ * @note 子の関連サービス名は要求しません。旧署名CATは読取り結果に対して別に検証します
+ */
+//------------------------------------------------------------------------------
+NativeError readAudioComponentRegistration( const std::wstring			  &instance,
+										   std::wstring_view			   hardwareId,
+										   DisplayPeerComponentProperties &properties,
+										   InstalledStorageInfSelection	  &installed)
+{
+	const auto	   &api = driver_store_inf_detail::transport() ;				// 元機器だけを読む既存のAPI表です
+	DeviceInfoSet	devices{api.create( nullptr, nullptr)} ;					// 一台の読み取りが所有する集合です
+	SP_DEVINFO_DATA node{} ;													// 元インスタンスの正式なSetupAPI属性です
+	auto error = openPresentAudioComponentDevice( instance, devices, node) ;	// 現在存在の診断です
+	// 旧登録が残るだけの機器は現在値を読取りません
+	if( error != 0U) {
+		return error ;
+	}
+
+	DeviceRankSnapshot classInfo ;	// 互換一覧を作る前の子の元クラスです
+	error = readDeviceClassSnapshot( devices.get(), node, api.inventory, classInfo) ;
+	// 型付きクラス属性とSetupAPIが示す同じ正式なSoftwareComponentだけを照合します
+	if( error != 0U || !IsEqualGUID( node.ClassGuid, GUID_DEVCLASS_SOFTWARECOMPONENT) ||
+	   classInfo.classState != OfficialDriverRankDeviceClassState::KNOWN_CLASS ||
+	   normalizeIdentifier( classInfo.deviceClass) != L"SOFTWARECOMPONENT") {
+		return error != 0U ? error : E_ACCESSDENIED ;
+	}
+
+	properties = readDisplayPeerComponentProperties( devices.get(), node, api.inventory) ;
+	// Compatible IDだけの一致やHardware属性を読み損ねた機器を採用しません
+	if( properties.hardwareIdsDiagnostic != 0U ||
+	   !containsScopedHardwareId( properties.hardwareIds, hardwareId)) {
+		return properties.hardwareIdsDiagnostic != 0U ? properties.hardwareIdsDiagnostic
+													  : E_ACCESSDENIED ;
+	}
+
+	return readInstalledStorageInfSelection( devices.get(), node, api.inventory, installed) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ子が持つ親一台の現在の起動状態を確認します
+ * @param[in] parent 元の子が返した親の完全インスタンスです
+ * @param[out] status 同じ親の現在のnode状態です。失敗時は使用できません
+ * @return 親が現存しWindowsが起動中と示す場合0、その他はHRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError readStartedAudioComponentParent( const std::wstring	  &parent,
+											DeviceNodeObservation &status)
+{
+	const auto	   &api = driver_store_inf_detail::transport() ;					// 親の現在の状態を読む同じAPI表です
+	DeviceInfoSet	devices{api.create( nullptr, nullptr)} ;						// 対象親だけを開く所有集合です
+	SP_DEVINFO_DATA node{} ;														// 現存する同じ親のnative属性です
+	const auto error = openPresentAudioComponentDevice( parent, devices, node) ;	// 親の現存診断です
+	// 以前の親の登録を起動中として扱いません
+	if( error != 0U) {
+		return error ;
+	}
+
+	status = readObservedNode( node, api.inventory) ;
+	// Node照会で得た診断を起動停止の状態と分けて保持します
+	if( status.read.state != DevicePropertyReadState::VALUE) {
+		const auto &native = status.read.diagnostic ;	// 親の元CONFIGRETまたはWin32診断です
+		return nativeErrorFromWin32( native.domain == DeviceDiagnosticDomain::CONFIGURATION_MANAGER
+										? CM_MapCrToWin32Err( native.code, ERROR_INVALID_DATA)
+										: (native.code != 0U ? native.code : ERROR_INVALID_DATA)) ;
+	}
+
+	return (status.statusFlags.value_or( 0U) & DN_STARTED) != 0U
+			   ? 0U
+			   : nativeErrorFromWin32( ERROR_NOT_READY) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ現存子と起動中の親、子の旧導入節を確認します
+ * @param[in] instance 検索に結合した子の元インスタンスです
+ * @param[in] hardwareId 公式対象の完全Hardware IDです
+ * @param[out] child 型付きHardware属性と元親です
+ * @param[out] installed 元の公開INFと選択節です
+ * @param[out] parent 起動中の親のnode状態です
+ * @param[out] stage 最後に確認した段階です
+ * @return 両機器を確認できた場合0、その他はHRESULTです
+ * @note 元の属性は成功時だけ使用できます
+ */
+//------------------------------------------------------------------------------
+NativeError readAudioComponentRelationship( const std::wstring			  &instance,
+										   std::wstring_view			   hardwareId,
+										   DisplayPeerComponentProperties &child,
+										   InstalledStorageInfSelection	  &installed,
+										   DeviceNodeObservation		  &parent,
+										   AudioComponentAuditStage		  &stage)
+{
+	stage			 = AudioComponentAuditStage::CHILD ;
+	const auto error = readAudioComponentRegistration( instance, hardwareId, child,
+													  installed) ;	// 子の元読取り診断です
+	// 端末の取外しやクラス違いは元配布の合格から補完しません
+	if( error != 0U) {
+		return error ;
+	}
+
+	stage = AudioComponentAuditStage::PARENT ;
+	// 同じ親が確定している場合だけ一台を開き、自分自身を親として認めません
+	if( child.parentState != DevicePropertyReadState::VALUE ||
+	   child.parent == normalizeIdentifier( instance)) {
+		return child.parentDiagnostic != 0U ? child.parentDiagnostic : E_ACCESSDENIED ;
+	}
+
+	return readStartedAudioComponentParent( child.parent, parent) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 現用の読取り後に音声親子と旧登録が変化していないことを確認します
+ * @param[in] instance 最初の確認に使った子の元インスタンスです
+ * @param[in] hardwareId 公式対象の完全Hardware IDです
+ * @param[in] child 元親とHardware属性の初回読取りです
+ * @param[in] installed 元公開INFと選択節の初回読取りです
+ * @param[in] current 順位の読取りに対応する現在の子の状態です
+ * @param[in] parent 起動中の親の初回読取りです
+ * @return 元属性が一致した場合0、変化または読み取れない場合はHRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError recheckAudioComponentDeviceState( const std::wstring					  &instance,
+											 std::wstring_view					   hardwareId,
+											 const DisplayPeerComponentProperties &child,
+											 const InstalledStorageInfSelection	  &installed,
+											 const DeviceRankSnapshot			  &current,
+											 const DeviceNodeObservation		  &parent)
+{
+	DisplayPeerComponentProperties freshChild ;		// 同じ子の親とHardware属性を再読取りします
+	InstalledStorageInfSelection   freshInstalled ;	// 同じ子の元登録を再読取りします
+	auto error = readAudioComponentRegistration( instance, hardwareId, freshChild,
+												freshInstalled) ;	// 再読取りの元診断です
+	// 現用の読取り直後に親子又は元登録が変わった観測は保留します
+	if( error != 0U || freshChild != child || freshInstalled != installed) {
+		return error != 0U ? error : nativeErrorFromWin32( ERROR_RETRY) ;
+	}
+
+	DeviceRankSnapshot fresh ;	// 作用確認後の同じ子の現在状態です
+	error = readDeviceRankSnapshot( instance, fresh) ;
+	// 同じ表示日でも元日時が変わった場合は、別の現用状態として再確認を要求します
+	if( error != 0U || !deviceRankSnapshotsEqual( current, fresh) ||
+	   current.currentDriver.dateTicks != fresh.currentDriver.dateTicks) {
+		return error != 0U ? error : nativeErrorFromWin32( ERROR_RETRY) ;
+	}
+
+	DeviceNodeObservation freshParent ;	// 同じ親の起動状態と問題コードを再読取りします
+	error = readStartedAudioComponentParent( child.parent, freshParent) ;
+	// 変化した親に前の順位や現用設定を引き継ぎません
+	if( error != 0U || freshParent.statusFlags != parent.statusFlags ||
+	   freshParent.problemCode != parent.problemCode) {
+		return error != 0U ? error : nativeErrorFromWin32( ERROR_RETRY) ;
+	}
+
+	return 0U ;
 }
 
 //------------------------------------------------------------------------------
@@ -6396,23 +6988,27 @@ struct DriverStoreProvider::IndexInventoryState {
 	/** @brief 同scanの一present nodeに属する必要属性だけの秘密観測です */
 	struct Node {
 		/// 同scanのopaque nodeです
-		std::wstring			  identity ;
+		std::wstring						  identity ;
 		/// 既知classの大文字GUID。未知は空です
-		std::wstring			  classGuid ;
+		std::wstring						  classGuid ;
 		/// 同scanで確認した元Class観測です。公開recordで上書きしません
-		DeviceRankSnapshot		  classObservation ;
+		DeviceRankSnapshot					  classObservation ;
 		/// Class欠損と失敗を混同しない元HRESULTです
-		NativeError				  classError{} ;
+		NativeError							  classError{} ;
 		/// 完全native未導入証拠を持つClass未確定deviceだけtrueです
-		bool					  initialClassUnknown{} ;
+		bool								  initialClassUnknown{} ;
+		/// 同じnodeの登録を確認し、Hardware ID限定のストレージクラスに属さない場合trueです
+		bool								  mayUseCatalogCompatible{} ;
+		/// 通常検索で現在行に結び付けた、Windows同梱の一意な現用ノードです
+		std::optional<WindowsInboxDriverNode> currentInboxNode ;
 		/// 成功した当該種別の秘密IDだけを保持します
-		std::vector<std::wstring> hardware ;
+		std::vector<std::wstring>			  hardware ;
 		/// Hardwareへ読み替えない秘密Compatible IDです
-		std::vector<std::wstring> compatible ;
+		std::vector<std::wstring>			  compatible ;
 		/// Hardware propertyの元HRESULTです
-		NativeError				  hardwareError{} ;
+		NativeError							  hardwareError{} ;
 		/// Compatible propertyの元HRESULTです
-		NativeError				  compatibleError{} ;
+		NativeError							  compatibleError{} ;
 	} ;
 	/// 発行元のscan sessionです。Install sessionとは独立です
 	ScanSessionId													session{} ;
@@ -6502,6 +7098,23 @@ public:
 		return resolveCapturedIds( IndexPnpIdKind::HARDWARE, publishedId, classGuid, context,
 								  present, true) ;
 	}
+	/**
+	 * @brief 元のCatalog IDを端末のHardwareIds、次に登録済み端末のCompatibleIdsへ照合します
+	 * @param[in] publishedId 元の公開対象表とModelsに共通する完全なIDです
+	 * @param[in] classGuid 元CatalogレコードのClassGUIDです
+	 * @param[in] context 元inventoryと同workerを指定する照合contextです
+	 * @param[in] present 同期中だけ借用する同scanの全端末のopaque集合です
+	 * @return 元診断、候補、同じ端末で実際に一致した属性の個別証拠です
+	 * @pre 呼出側が同じレコードの公開用途とWindows条件を確認済みです
+	 */
+	[[nodiscard]] IndexPublicIdResolution resolveCatalogId(
+		const std::string_view publishedId, const std::string_view classGuid,
+		const IndexLookupContext			context,
+		const std::span<const std::wstring> present) const override
+	{
+		return resolveCapturedIds( IndexPnpIdKind::HARDWARE, publishedId, classGuid, context,
+								  present, true, true) ;
+	}
 
 private:
 	/**
@@ -6512,13 +7125,15 @@ private:
 	 * @param[in] context 発行元と照合する現在のworker contextです
 	 * @param[in] present 全opaque集合を同期呼出し中だけ借用します
 	 * @param[in] hardwareOnly trueは一致の判定にHardware属性だけを使い、falseは元の両属性を使います
+	 * @param[in] catalogScope Hardware限定に加え既登録・既知Classの一致を互換属性の証拠として扱う場合trueです
 	 * @return 元属性不足を保持した完了区分・元HRESULTとopaque集合、条件に応じた不変証拠です
 	 * @note 同workerの保存済みcaptureだけを使います。列挙不完全や失効時は証拠を発行しません
 	 */
 	[[nodiscard]] IndexPublicIdResolution resolveCapturedIds(
 		const IndexPnpIdKind kind, const std::string_view publishedId,
 		const std::string_view classGuid, const IndexLookupContext context,
-		const std::span<const std::wstring> present, const bool hardwareOnly) const
+		const std::span<const std::wstring> present, const bool hardwareOnly,
+		const bool catalogScope = false) const
 	{
 		IndexPublicIdResolution result{context_, false, 0U, {}} ;	// 成功を推測しない初期状態
 		const auto				state = state_.lock() ;				// 呼出し中だけの秘密state所有
@@ -6589,8 +7204,8 @@ private:
 			normalizeIdentifier( originalId) ;
 		result.completed = true ;
 		bool allPositiveClassesKnown{true} ;	// 部分positive証拠へ未知Classを含めません
-		std::vector<const std::vector<std::wstring> *>
-			individualObservations ;	// 各一致nodeの完全個別観測を元cohortと同順に保持します
+		std::vector<std::pair<const IndexInventoryState::Node *, bool>>
+			individualObservations ;	// 同順の個別観測とCatalog互換属性の一致区分です
 #if defined( DRIVERCRATE_INTERNAL_LIVE_INDEX_DIAGNOSTICS)
 		std::size_t knownClassIdFailures{} ;			// 同classの必要ID失敗node数です
 		std::size_t unknownClassIdFailures{} ;			// 未知classの必要ID失敗node数です
@@ -6658,8 +7273,17 @@ private:
 				}
 			}
 #endif
+			// 正常に読んだ完全Hardware IDだけを部分照合の個別証拠に使います
+			const bool hardwareMatches =
+				node.hardwareError == 0U &&
+				std::ranges::find( node.hardware, id) != node.hardware.end() ;
+			const bool checkCatalogCompatible = catalogScope && !hardwareMatches &&
+												node.mayUseCatalogCompatible &&
+												!node.classGuid.empty() &&
+												// 端末側で確認した現在登録とClassが必要です
+												node.classError == 0U ;
 			const NativeError error =
-				hardwareOnly || node.hardwareError != 0U
+				(hardwareOnly && !checkCatalogCompatible) || node.hardwareError != 0U
 					? node.hardwareError
 					: node.compatibleError ;	// 必要属性の元診断をHardware優先で保持します
 			// 必要IDを読めない同classまたは未知classは不一致と断定しません
@@ -6672,15 +7296,17 @@ private:
 #endif
 				result.completed = false ;
 				result.error	 = result.error != 0U ? result.error : error ;
-				continue ;
+				// 同じ既知ClassのHardware IDが確定し、独立したCompatibleIdsだけが未設定なら一致を残します
+				if( hardwareOnly || !hardwareMatches || node.classGuid.empty() ||
+				   node.compatibleError != nativeErrorFromWin32( ERROR_NOT_FOUND)) {
+					continue ;
+				}
 			}
 
-			// 正規化した完全値の一致を個別の初回証拠にも使います
-			const bool hardwareMatches =
-				std::ranges::find( node.hardware, id) != node.hardware.end() ;
 			// Hardware限定では逆引きに含まれたCompatibleの一致を採用しません
 			if( !hardwareMatches &&
-			   (hardwareOnly || std::ranges::find( node.compatible, id) == node.compatible.end())) {
+			   ((hardwareOnly && !checkCatalogCompatible) ||
+				std::ranges::find( node.compatible, id) == node.compatible.end())) {
 				continue ;
 			}
 
@@ -6700,10 +7326,10 @@ private:
 
 			result.devices.push_back( node.identity) ;
 			allPositiveClassesKnown = allPositiveClassesKnown && !node.classGuid.empty() ;
-			individualObservations.push_back( !node.classGuid.empty() ||
-													 (node.initialClassUnknown && hardwareMatches)
-												 ? &node.hardware
-												 : nullptr) ;
+			individualObservations.emplace_back(
+				!node.classGuid.empty() || (node.initialClassUnknown && hardwareMatches) ? &node
+																						 : nullptr,
+				checkCatalogCompatible) ;
 		}
 
 		// 従来照合では全列挙を終えた同scanの既知Class一致だけに部分集合の証拠を付けます
@@ -6719,29 +7345,32 @@ private:
 		   result.devices.size() <= 32U &&
 		   (hardwareOnly || result.devices.size() > 1U ||
 			(!result.completed && !allPositiveClassesKnown)) &&
-		   std::ranges::any_of( individualObservations,
-							   []( const auto *ids) { return ids != nullptr ; })) {
+		   std::ranges::any_of( individualObservations, []( const auto &observation) {
+			   return observation.first != nullptr ;
+		   })) {
 			result.deviceProofs.resize( result.devices.size()) ;
 			// 全一致nodeを一度ずつ確認し、未認証の未知Class slotを成功へ変えません
 			for( std::size_t index = 0U; index < result.devices.size(); ++index) {
+				const auto &observation =
+					individualObservations[index] ;	// 同じslotの観測と一致区分です
 				// 未知Classは完全初回証拠に加え当該Hardware exact一致を必要とします
-				if( !individualObservations[index]) {
+				if( !observation.first) {
 					continue ;
 				}
 
 				std::weak_ptr<const std::vector<std::wstring>>
 					hardwareIds ;	// 同じ端末の完全観測です
 				// HardwareIdsを複製せず、元stateの寿命が終われば証拠も失効します
-				if( hardwareOnly) {
+				if( hardwareOnly && !observation.second) {
 					hardwareIds = std::shared_ptr<const std::vector<std::wstring>>{
-						state, individualObservations[index]} ;
+						state, &observation.first->hardware} ;
 				}
 
 				result.deviceProofs[index] = std::make_shared<const NativeIndexDeviceProof>(
 					NativeIndexDeviceProof::MintKey{}, context_, kind, publishedId, classGuid,
 					state->ownerThread, std::weak_ptr<const void>{state}, result.devices,
 					result.error, result.completed, result.devices[index], hardwareOnly,
-					std::move( hardwareIds)) ;
+					std::move( hardwareIds), observation.second) ;
 			}
 		}
 
@@ -6835,6 +7464,41 @@ bool DriverStoreProvider::sealIndexLookup( const IndexLookupContext origin) noex
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 凍結済み元スキャンの未処理または実行中の端末を解決します
+ * @param[in] origin 元の凍結済み照合の文脈です
+ * @param[in] deviceIdentity 元対象一台の匿名識別子です
+ * @return 同じ所有workerで同期使用する元instanceです。所有不成立ならnullです
+ */
+//------------------------------------------------------------------------------
+const std::wstring *DriverStoreProvider::retainedIndexInstance(
+	const IndexLookupContext origin, const std::wstring &deviceIdentity) const noexcept
+{
+	// 元スキャンの所有者と凍結済みの元スナップショットを確認します
+	if( !indexInventory_ || !indexInventory_->resolutionOpen || !indexInventory_->lookupFrozen ||
+	   origin != issuedIndexContext_ || origin.scanSessionId != scanSessionId_ ||
+	   origin.inventoryGeneration != indexInventory_->generation ||
+	   GetCurrentThreadId() != ownerThreadId_) {
+		return nullptr ;
+	}
+
+	const bool executing = installProofInventory_ == indexInventory_ &&
+						   std::ranges::find( activeIndexDevices_, deviceIdentity) !=
+							   // 実行中の同じ対象です
+							   activeIndexDevices_.end() ;
+	const auto device =
+		// 生instanceを同じworker内で借用します
+		deviceInstances_.find( deviceIdentity) ;
+	// 元の未処理端末又は実行対象に限り、識別子を同じ一台へ解決します
+	if( device == deviceInstances_.end() ||
+	   (!executing && !pendingIndexDevices_.contains( deviceIdentity))) {
+		return nullptr ;
+	}
+
+	return &device->second ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 元スキャンの未処理又は実行中の端末一台から現在のHardwareIdsを読み取る
  * @param[in] origin 元の凍結済み索引照合を示す完全な文脈です
  * @param[in] deviceIdentity 所有元から現在の対象一台へ解決する匿名識別子です
@@ -6849,28 +7513,9 @@ NativeError DriverStoreProvider::readRetainedIndexHardwareIds(
 	std::vector<std::wstring> &hardwareIds) const
 {
 	hardwareIds.clear() ;
-	// 元スキャンの所有者と凍結済みの元スナップショットを確認します
-	if( !indexInventory_ || !indexInventory_->resolutionOpen || !indexInventory_->lookupFrozen ||
-	   origin != issuedIndexContext_ || origin.scanSessionId != scanSessionId_ ||
-	   origin.inventoryGeneration != indexInventory_->generation ||
-	   GetCurrentThreadId() != ownerThreadId_) {
-		return E_ACCESSDENIED ;
-	}
-
-	const bool executing = installProofInventory_ == indexInventory_ &&
-						   std::ranges::find( activeIndexDevices_, deviceIdentity) !=
-							   // 実行中の同じ対象です
-							   activeIndexDevices_.end() ;
-	const auto device =
-		// 生instanceを同じworker内で借用します
-		deviceInstances_.find( deviceIdentity) ;
-	// 元の未処理端末又は実行対象に限り、識別子を同じ一台へ解決します
-	if( device == deviceInstances_.end() ||
-	   (!executing && !pendingIndexDevices_.contains( deviceIdentity))) {
-		return E_ACCESSDENIED ;
-	}
-
-	return readScopedHardwareIds( device->second, hardwareIds, requirePresent) ;
+	const auto *instance = retainedIndexInstance( origin, deviceIdentity) ;	// 元の対象一台です
+	return instance ? readScopedHardwareIds( *instance, hardwareIds, requirePresent)
+					: static_cast<NativeError>( E_ACCESSDENIED) ;
 }
 
 //------------------------------------------------------------------------------
@@ -6920,26 +7565,107 @@ NativeError DriverStoreProvider::reobserveIndexFirmwareGroup( const IndexLookupC
 
 //------------------------------------------------------------------------------
 /**
- * @brief 選んだ元端末が現在も存在し、同じ完全Hardware IDを持つかを調べる
+ * @brief 凍結したCatalog対象一台の現在の互換属性を確認します
+ * @param[in] origin 元の凍結済み照合の文脈です
+ * @param[in] deviceIdentity 元対象一台の匿名識別子です
+ * @param[in] requiredId 元署名Models行の主IDです
+ * @param[in] classGuid 元署名行と現在端末に必要なクラスGUIDです
+ * @return 同じ現在登録と互換属性が成立する場合0、失敗や変化はHRESULTです
+ * @note 所有workerの同期読取りです。署名行とホストの検査は呼出し元で行います
+ */
+//------------------------------------------------------------------------------
+NativeError DriverStoreProvider::reobserveIndexCatalogCompatibleId(
+	const IndexLookupContext origin, const std::wstring &deviceIdentity,
+	const std::wstring_view requiredId, const std::wstring_view classGuid) const
+{
+	const auto *instance = retainedIndexInstance( origin, deviceIdentity) ;	// 元の対象一台です
+	// 元スキャンが失効していた場合や元ID・クラスが欠ける場合は読取りを始めません
+	if( !instance || indexInventory_->enumerationError != 0U || !validIndexNativeId( requiredId) ||
+	   classGuid.size() != 38U) {
+		return E_ACCESSDENIED ;
+	}
+
+	const auto originalId	 = normalizeIdentifier( requiredId) ;			// 元索引位置の完全IDです
+	const auto originalClass = normalizeIdentifier( classGuid) ;			// 元索引位置のクラスです
+	const auto entries		 = indexInventory_->idNodes.find( originalId) ;	// 元IDの候補端末だけです
+	// 元観測で互換属性に結んだ一台から別属性や別クラスの一致を作りません
+	if( entries == indexInventory_->idNodes.end() ||
+	   std::ranges::none_of( entries->second, [&]( const std::size_t ordinal) {
+		   const auto &node = indexInventory_->nodes[ordinal] ;	// 同期中に元の観測だけを借用します
+		   return node.identity == deviceIdentity && node.mayUseCatalogCompatible &&
+				  node.classGuid == originalClass && node.classError == 0U &&
+				  node.hardwareError == 0U && node.compatibleError == 0U &&
+				  !containsScopedHardwareId( node.hardware, originalId) &&
+				  containsScopedHardwareId( node.compatible, originalId) ;
+	   })) {
+		return E_ACCESSDENIED ;
+	}
+
+	return readScopedCatalogCompatibleDevice( *instance, originalId, originalClass) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Windows変更前に元承認と端末の元属性を検査します
+ * @param[in] record 元選択を保持する私有bindingです
+ * @param[in] authorizationCheck 元署名と期限を確認する有効な同期処理です
+ * @return 元承認と端末の完全一致で0、失効又は変化はHRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError DriverStoreProvider::authorizeBoundIndexDevice(
+	const OfficialInfInstallBindingRecord &record,
+	const std::function<NativeError()>	  &authorizationCheck) const
+{
+	// Hardware限定の元選択は従来の変更直前検査へ送ります
+	if( !record.indexCompatible) {
+		return authorizeScopedHardwareDevice( record.device.deviceInstanceId,
+											 record.requiredHardwareId, authorizationCheck) ;
+	}
+
+	// 元スキャンの未処理状態のままWindows変更へ進めません
+	if( !installProofInventory_ || installProofInventory_ != indexInventory_ ||
+	   activeInstallOperation_ == 0U ||
+	   std::ranges::find( activeIndexDevices_, record.deviceIdentity) == activeIndexDevices_.end()) {
+		return E_ACCESSDENIED ;
+	}
+
+	const auto error = authorizationCheck() ;	// 元署名と期限を変更直前に確認した結果です
+	return error != 0U
+			   ? error
+			   : reobserveIndexCatalogCompatibleId( issuedIndexContext_, record.deviceIdentity,
+												   record.requiredHardwareId,
+												   record.device.nativeClassGuid) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 選んだ元端末の現在の存在、完全Hardware IDと指定された場合のクラスを確認します
  * @param[in] origin 凍結済みの元照合と操作・スキャン・インベントリの文脈です
  * @param[in] deviceIdentity 元スキャンの端末一台を指す匿名識別子です
  * @param[in] requiredHardwareId 元署名の選択行にある完全Hardware IDです
+ * @param[in] requiredClass 元署名の対象クラスです。nullptrならクラスを確認しません
  * @return 現在の同一端末に完全一致した場合は0、元観測の失敗又は不一致はHRESULTです
  * @note 所有workerで同期して読み取り、比較値を外部に返しません
  */
 //------------------------------------------------------------------------------
 NativeError DriverStoreProvider::reobserveIndexHardwareId(
 	const IndexLookupContext origin, const std::wstring &deviceIdentity,
-	const std::wstring_view requiredHardwareId) const
+	const std::wstring_view requiredHardwareId, const GUID *requiredClass) const
 {
 	// 壊れた署名由来の比較値をSetupAPIへ渡しません
 	if( !validIndexNativeId( requiredHardwareId)) {
 		return E_ACCESSDENIED ;
 	}
 
+	const auto *instance = retainedIndexInstance( origin, deviceIdentity) ;	// 元検索の対象一台です
+	// 元の所有状態を確認できない端末は開きません
+	if( instance == nullptr) {
+		return E_ACCESSDENIED ;
+	}
+
 	std::vector<std::wstring> currentIds ;	// 凍結した元端末だけの現在属性です
-	const auto				  error = readRetainedIndexHardwareIds( origin, deviceIdentity, true,
-																   currentIds) ;	// 現在存在する同じ対象に限ります
+	const auto				  error = readScopedHardwareIds( *instance, currentIds, true,
+															requiredClass) ;	// 同一端末の現在属性の結果です
 	// 元端末の観測に失敗した場合は診断を保持します
 	if( error != 0U) {
 		return error ;
@@ -6948,6 +7674,287 @@ NativeError DriverStoreProvider::reobserveIndexHardwareId(
 	return containsScopedHardwareId( currentIds, requiredHardwareId)
 			   ? 0U
 			   : nativeErrorFromWin32( ERROR_RETRY) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元候補の音声子と親、Windowsの実選択・順位と旧登録を読み取ります
+ * @param[in] origin 凍結した同じ索引照合の文脈です
+ * @param[in] device 同じ凍結済み端末に結ぶ不透明IDです
+ * @param[in] inspection 同じCABから保持した一件の署名閉包です
+ * @param[in] proof 同じ公式v3が指す元ファイルと検査済み選択作用です
+ * @param[in] hardwareId 元のCatalog対象と機器に結ぶ完全Hardware IDです
+ * @param[in] modelsSection 元署名行が指す現OSのModels節です
+ * @param[out] observation 読取り段階と、成功時のみ、順位と現用の追加設定です
+ * @return 読取りが成立した場合0、失敗時は元HRESULTです
+ * @pre 呼出し側で元取得権限・元バイトと公式Catalog対象を確認します
+ * @note 所有worker内の読取り専用です。元識別子を返さず導入資格も発行しません
+ */
+//------------------------------------------------------------------------------
+NativeError DriverStoreProvider::observeIndexedAudioComponent(
+	IndexLookupContext origin, const std::wstring &device, const CommonInfInspection &inspection,
+	const IndexedAudioComponentInspection &proof, std::wstring_view hardwareId,
+	std::wstring_view modelsSection, AudioComponentObservation &observation) const
+{
+	observation = {} ;
+	const auto *instance =
+		// 元scanの同じ対象を同期借用します
+		retainedIndexInstance( origin, device) ;
+	// 別スキャンや元署名の検査に結び付かない端末の選択を観測しません
+	if( !instance || inspection.scanSessionId != origin.scanSessionId || !inspection.workspace ||
+	   inspection.state != CommonInfInspectionState::VERIFIED || inspection.error != 0U ||
+	   inspection.closure.packages.size() != 1U || !validIndexNativeId( hardwareId) ||
+	   proof.effects.infSha256.empty() || proof.basicSection.empty() ||
+	   proof.effects.installSection.empty()) {
+		return E_ACCESSDENIED ;
+	}
+
+	try {
+		const auto &package = inspection.closure.packages.front() ;			// 同じ保護領域の元署名INFです
+		const auto	version = parseDriverVersion( package.driverVersion) ;	// 元候補の四要素版です
+		const auto	date =
+			// Windows互換ノードの照合日付です
+			normalizeInfDriverDate( package.driverDate) ;
+		const auto path =
+			// 同じ元INFの保護パスです
+			inspection.workspace->path( package.infRelativePath) ;
+		// 不完全な元ファイルや無関係の役割からWindows候補を観測しません
+		if( !version || !date || path.empty() || package.role != DriverPlanRole::DRIVER_COMPONENT ||
+		   !package.unresolvedIncludeNeeds ||
+		   package.inspectionPurpose != OfficialInfInspectionPurpose::STANDARD_DRIVER) {
+			return E_ACCESSDENIED ;
+		}
+
+		DisplayPeerComponentProperties child ;		// 子の親と型付きHardware属性を保持します
+		InstalledStorageInfSelection   installed ;	// 同じ子の現用INFと選択節です
+		DeviceNodeObservation		   parent ;		// 親の前後の起動状態を比較するための元観測です
+		auto error = readAudioComponentRelationship( *instance, hardwareId, child, installed, parent,
+													observation.stage) ;	// 元読取診断です
+		// 親の起動を確認できない場合は子の順位を合格にしません
+		if( error != 0U) {
+			return error ;
+		}
+
+		observation.stage = AudioComponentAuditStage::REGISTERED ;
+		DeviceRankSnapshot prior ;	// 旧登録と現用順位へ結ぶ元の子属性です
+		error = readDeviceRankSnapshot( *instance, prior) ;
+		// 旧版と同じ機器属性が揃うまで導入済みの署名元を推測しません
+		if( error != 0U || prior.noDriver ||
+		   normalizedFileName( prior.currentDriver.infFileName) !=
+			   normalizeIdentifier( installed.publishedInf)) {
+			return error != 0U ? error : nativeErrorFromWin32( ERROR_RETRY) ;
+		}
+
+		// 現用と同版または旧版の候補を通常更新へ昇格させません
+		if( classifyAction( prior.currentDriver, *version) != DriverAction::UPDATE) {
+			return nativeErrorFromWin32( ERROR_REVISION_MISMATCH) ;
+		}
+
+		RegisteredSoftwareComponentPackage registered ;	// 元署名の旧CATと実節、コピー全件です
+		error = readRegisteredSoftwareComponentPackage(
+			installed.publishedInf, installed.basicSection,
+			installed.sectionExtension.value_or( L""), hardwareId, registered,
+			inspection.workspace.get()) ;
+		// 旧INFと旧媒体の署名を確認できない場合は作用を照合しません
+		if( error != 0U) {
+			return error ;
+		}
+
+		observation.stage = AudioComponentAuditStage::SELECTION ;
+		const InstalledDriverRankTarget rankTarget{
+			registered.basicSection, registered.installedSection,
+			prior.currentDriver.dateTicks} ;	// 旧署名の実節と現在の型付き日付の同期借用です
+		DeviceRankSnapshot			current ;	// 順位を読み取った時点の同じ端末です
+		CandidateDriverNodeSnapshot candidate ;	// 元一件のWindows互換ノードと選択行です
+		OfficialDriverRankAudit		rank ;		// 現用の旧署名と候補の実ノードで照合した順位です
+		error = collectOfficialInfBindingState( *instance, path, package, *version, *date, current,
+											   candidate, rank, nullptr, nullptr, false, hardwareId,
+											   false, &rankTarget) ;
+		// 署名元を読んだ端末と同じ状態で、Windowsが選んだ一行の非退行だけを採用します
+		if( error != 0U || !deviceRankSnapshotsEqual( prior, current) ||
+		   rank.decision != OfficialDriverRankDecision::APPLICABLE ||
+		   normalizeIdentifier( candidate.sectionName) != normalizeIdentifier( proof.basicSection)) {
+			return error != 0U ? error : nativeErrorFromWin32( ERROR_RETRY) ;
+		}
+
+		error = verifyOfficialAudioComponentModelSelection(
+			*inspection.workspace, package, proof.effects.infSha256, modelsSection,
+			candidate.sectionName, candidate.modelIds) ;
+		// 公式対象の選択節と型付きID列が一致しない順位は確定しません
+		if( error != 0U) {
+			return error ;
+		}
+
+		observation.stage = AudioComponentAuditStage::OWNERSHIP ;
+		RegisteredAudioComponentState state ;	// 同じ旧署名と候補に結ぶ実SCM、共有COMです
+		error = readRegisteredAudioComponentState( registered, proof.effects, state) ;
+		// 現用が元署名と競合する場合は設定保持が成立したと扱いません
+		if( error != 0U) {
+			return error ;
+		}
+
+		observation.stage = AudioComponentAuditStage::RECHECK ;
+		error = recheckAudioComponentDeviceState( *instance, hardwareId, child, installed, current,
+												 parent) ;
+		// 再読取りが一致する前に順位や現用設定を公開しません
+		if( error != 0U) {
+			return error ;
+		}
+
+		observation.stage			= AudioComponentAuditStage::OBSERVED ;
+		observation.rank			= rank ;
+		observation.hasDependencies = !state.service.config.dependencies.empty() ;
+		observation.hasRecovery =
+			!state.service.failureActions.empty() || state.service.failureActionsOnNonCrash ||
+			state.service.failureResetSeconds != 0U || !state.service.failureCommand.empty() ||
+			!state.service.failureRebootMessage.empty() ;
+		return 0U ;
+	} catch( const std::bad_alloc &) {
+		return E_OUTOFMEMORY ;
+	}
+}
+
+#if defined( DRIVERCRATE_INTERNAL_INDEX_TESTS)
+//------------------------------------------------------------------------------
+/**
+ * @brief 完全模擬表の音声親子で現用順位取得と元属性の再読取りを行います
+ * @param[in] instance 人工の音声子インスタンスです
+ * @param[in] hardwareId 子の照合に使う人工Hardware IDです
+ * @param[out] stage 最後に確認した段階です
+ * @param[out] rank 元属性の再確認まで成立した現用順位です。失敗時は空になります
+ * @param[in] beforeRecheck 再読取り前に一度だけ呼べる同期の試験処理です
+ * @return 現用順位と安定した元属性を読めた場合0、その他はHRESULTです
+ * @note 既存の完全模擬表がない場合はOSを照会しません。導入資格を発行しません
+ */
+//------------------------------------------------------------------------------
+NativeError driver_store_inf_detail::Access::observeAudioRead(
+	const std::wstring &instance, std::wstring_view hardwareId, AudioComponentAuditStage &stage,
+	std::optional<std::uint32_t> &rank, const std::function<void()> &beforeRecheck)
+{
+	stage = AudioComponentAuditStage::NONE ;
+	rank.reset() ;
+	// 完全模擬表を欠いた呼出しから実機の属性を読みません
+	if( !fixtureActive()) {
+		return E_ACCESSDENIED ;
+	}
+
+	DisplayPeerComponentProperties child ;		// 元Hardware属性と親です
+	InstalledStorageInfSelection   installed ;	// 模擬機器が返す元公開INFと導入節です
+	DeviceNodeObservation		   parent ;		// 元親の状態です
+	auto error = readAudioComponentRelationship( instance, hardwareId, child, installed, parent,
+												stage) ;	// 親子の読取り診断です
+	// 初回確認で成立しない親子から現用順位を探しません
+	if( error != 0U) {
+		return error ;
+	}
+
+	stage = AudioComponentAuditStage::REGISTERED ;
+	DeviceRankSnapshot current ;	// 模擬機器の現在の導入属性です
+	error = readDeviceRankSnapshot( instance, current) ;
+	// 現用を照会する前に旧登録の型付き属性を確認します
+	if( error != 0U || current.noDriver || current.currentDriver.date.empty() ||
+	   !current.currentDriver.packedVersion) {
+		return error != 0U ? error : nativeErrorFromWin32( ERROR_INVALID_DATA) ;
+	}
+
+	stage			   = AudioComponentAuditStage::SELECTION ;
+	const auto section = installed.basicSection +
+						 // 模擬登録の実節を保持します
+						 installed.sectionExtension.value_or( L"") ;
+	const InstalledDriverRankTarget target{installed.basicSection, section,
+										   current.currentDriver.dateTicks} ;	// 照会中だけ借用します
+	std::optional<std::uint32_t>	observedRank ;								// 再読取りが成立するまでの作業値です
+	error = collectMatchingDriverRank(
+		instance, std::nullopt, current.currentDriver.infFileName, current.currentDriver.provider,
+		*current.currentDriver.packedVersion, std::wstring_view( current.currentDriver.date),
+		observedRank, {}, nullptr, nullptr, nullptr, nullptr, &target) ;
+	// 現用フラグ付きの一致がない場合に候補順位を代用しません
+	if( error != 0U || !observedRank) {
+		return error != 0U ? error : nativeErrorFromWin32( ERROR_RETRY) ;
+	}
+
+	stage = AudioComponentAuditStage::RECHECK ;
+	// 変化を再現する試験だけが再読取りの前に模擬状態を更新します
+	if( beforeRecheck) {
+		beforeRecheck() ;
+	}
+
+	error =
+		recheckAudioComponentDeviceState( instance, hardwareId, child, installed, current, parent) ;
+	// 元属性が変わった場合は一時的に読めた順位を出力しません
+	if( error != 0U) {
+		return error ;
+	}
+
+	stage = AudioComponentAuditStage::OBSERVED ;
+	rank  = observedRank ;
+	return 0U ;
+}
+#endif
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同scanの現用同梱PCI機器を元Models主IDの属性に結びます
+ * @param[in] origin 保持した照合の文脈です
+ * @param[in] deviceIdentity 元の一台を指す匿名識別子です
+ * @param[in] requiredId 公式INFの元Models主IDです
+ * @param[in] verifyCurrent 確定後の再読取りならtrue、検索公開前の元観測ならfalseです
+ * @return 同scanの同梱ノードと元属性に一致した場合だけ照合属性を返します
+ * @note 所有workerが同期で読み取り、取得・導入許可は発行しません
+ */
+//------------------------------------------------------------------------------
+IndexInboxIdMatch DriverStoreProvider::observeIndexInboxPciId( const IndexLookupContext origin,
+															  const std::wstring &deviceIdentity,
+															  const std::wstring_view requiredId,
+															  const bool verifyCurrent) const
+{
+	// 公開前は同scan内の観測だけを使用し、公開後は未処理・実行中の元端末を読み直します
+	if( !indexInventory_ || !indexInventory_->resolutionOpen ||
+	   indexInventory_->enumerationError != 0U || origin != issuedIndexContext_ ||
+	   origin.scanSessionId != scanSessionId_ ||
+	   origin.inventoryGeneration != indexInventory_->generation ||
+	   GetCurrentThreadId() != ownerThreadId_ || verifyCurrent != indexInventory_->lookupFrozen ||
+	   !validIndexNativeId( requiredId) ||
+	   (verifyCurrent && !retainedIndexInstance( origin, deviceIdentity))) {
+		return IndexInboxIdMatch::NONE ;
+	}
+
+	const auto id = normalizeIdentifier( requiredId) ;	// 元Modelsの完全値です
+	const auto classGuid =
+		// 対象クラスです
+		normalizeIdentifier( formatClassGuid( GUID_DEVCLASS_SYSTEM)) ;
+	const auto entries = indexInventory_->idNodes.find( id) ;	// 元照合に含まれた候補だけを確認します
+	// 同じ元属性を持つ凍結候補がなければ現在値だけから発行しません
+	if( entries == indexInventory_->idNodes.end()) {
+		return IndexInboxIdMatch::NONE ;
+	}
+
+	const auto selected = std::ranges::find_if( entries->second, [&]( const auto ordinal) {
+		const auto &node =
+			indexInventory_->nodes[ordinal] ;	// この同期読取り中だけ元端末を借用します
+		return node.identity == deviceIdentity && node.currentInboxNode && node.classError == 0U &&
+			   node.classGuid == classGuid && node.hardwareError == 0U &&
+			   node.compatibleError == 0U ;
+	}) ; // 元端末の同梱状態と元属性を維持します
+	// 同じ端末の両属性を読み取れた場合だけ元の照合経路を取り直します
+	if( selected == entries->second.end()) {
+		return IndexInboxIdMatch::NONE ;
+	}
+
+	const auto &node = indexInventory_->nodes[*selected] ;	// 同一の凍結端末だけです
+	// Hardwareにあった元IDをCompatibleIdsへ読み替えません
+	if( containsScopedHardwareId( node.hardware, id)) {
+		return !verifyCurrent || reobserveIndexHardwareId( origin, deviceIdentity, id,
+														  &GUID_DEVCLASS_SYSTEM) == 0U
+				   ? IndexInboxIdMatch::HARDWARE
+				   : IndexInboxIdMatch::NONE ;
+	}
+
+	return node.mayUseCatalogCompatible && containsScopedHardwareId( node.compatible, id) &&
+				   (!verifyCurrent ||
+					reobserveIndexCatalogCompatibleId( origin, deviceIdentity, id, classGuid) == 0U)
+			   ? IndexInboxIdMatch::COMPATIBLE
+			   : IndexInboxIdMatch::NONE ;
 }
 
 //------------------------------------------------------------------------------
@@ -7446,11 +8453,15 @@ ScanResult DriverStoreProvider::scanInventory( const ScanSessionId			  scanSessi
 		}
 
 		partialFailure = partialFailure || observationFailed ;
+		IndexInventoryState::Node *capturedNode{} ;	// 現deviceの属性だけを保持する一反復内の借用です
 		// 同じ現在nodeの元IDとClassGUIDを、表示・現在driver属性とは独立にcaptureします
 		if( indexState) {
 			indexState->present.push_back( deviceIdentity) ;
 			IndexInventoryState::Node node ;	// 当該nodeだけの必要属性を所有します
 			node.identity = deviceIdentity ;
+			node.mayUseCatalogCompatible =
+				observation.driverPresence == DeviceDriverPresence::REGISTERED &&
+				allowsScopedCatalogCompatibleClass( device.ClassGuid) ;
 			// null/正式Unknown GUIDを公開recordのClassへ補完しません
 			if( !IsEqualGUID( device.ClassGuid, GUID_NULL) &&
 			   !IsEqualGUID( device.ClassGuid, GUID_DEVCLASS_UNKNOWN)) {
@@ -7521,6 +8532,7 @@ ScanResult DriverStoreProvider::scanInventory( const ScanSessionId			  scanSessi
 			} else {
 				indexState->retainedIds += node.hardware.size() + node.compatible.size() ;
 				indexState->nodes.push_back( std::move( node)) ;
+				capturedNode = &indexState->nodes.back() ;
 			}
 		}
 
@@ -7551,9 +8563,22 @@ ScanResult DriverStoreProvider::scanInventory( const ScanSessionId			  scanSessi
 
 		std::vector<UpdateCandidate> deviceCandidates ;	// このdeviceの表示候補群
 		std::vector<InstallTarget>	 deviceTargets ;	// Candidate indexと対応する秘密install metadata
-		bool foundCurrent{} ;							// trueの場合はcompatible list内で現在packageを特定済み
-		bool deviceAssessed{!observationFailed} ;		// 観測とcompatible listがerrorなしの場合true
-		bool deviceLimitAffected{} ;					// このdeviceでdriverまたは候補上限に達した場合true
+		bool	   foundCurrent{} ;						// trueの場合はcompatible list内で現在packageを特定済み
+		bool	   deviceAssessed{!observationFailed} ;	// 観測とcompatible listがerrorなしの場合true
+		bool	   deviceLimitAffected{} ;				// このdeviceでdriverまたは候補上限に達した場合true
+		const bool canObserveInbox =
+			capturedNode && capturedNode->classError == 0U && !capturedNode->classGuid.empty() &&
+			capturedNode->classObservation.classState ==
+				OfficialDriverRankDeviceClassState::KNOWN_CLASS &&
+			capturedNode->classObservation.deviceClass == deviceClass &&
+			observation.node.read.state == DevicePropertyReadState::VALUE &&
+			observation.driverPresence == DeviceDriverPresence::REGISTERED &&
+			// 登録と既知クラスを持つ同じ現在行だけを調べます
+			hasExactCurrentDriverTuple( current) ;
+		std::optional<WindowsInboxDriverNode> observedInbox ;	// 表示重複排除より前の同梱観測です
+		std::size_t	 installedCount{} ;							// Windowsが現用と示した一致ノード数です
+		bool		 inboxRankComplete{true} ;					// 同一属性の全ノードで順位を読めた場合true
+		std::wstring localUpdateVersion ;						// 端末に格納済みの互換新版だけを示す表示値
 
 		// 専用modeとidentity未確認時はcompatible list・rank・install targetを生成しない
 		if( execution == nullptr && nativeIdentityAvailable) {
@@ -7571,6 +8596,13 @@ ScanResult DriverStoreProvider::scanInventory( const ScanSessionId			  scanSessi
 					BoundedEnumerationProbe driverProbe{
 						BoundedEnumerationProbe::NOT_RUN} ;	// 上限時だけ設定する一回probe結果
 					NativeError driverEnumerationError{} ;	// 本体またはprobeの最初の列挙診断値
+					// Windows順位は小さい方を、日付と版は大きい方を優先する比較キー
+					std::optional<std::tuple<std::uint32_t, std::uint64_t, std::uint64_t>>
+									  bestOrder ;
+					SP_DRVINFO_DATA_W bestDriver{} ;		// 完全列挙まで借用する最上位の元ノード
+					DWORD			  bestFlags{} ;			// 最上位を読んだ同じ応答のWindows属性
+					bool			  bestTied{} ;			// 同順位・同日・同版で同率の場合true
+					bool rankingComplete{canObserveInbox} ;	// 必要な順位の失敗時は表示を保留
 
 					// Windows が rank 順に構築した compatible list を並べ替えずに列挙する
 					for( DWORD driverIndex = 0; driverIndex < MAXIMUM_DRIVERS_PER_DEVICE;
@@ -7612,6 +8644,53 @@ ScanResult DriverStoreProvider::scanInventory( const ScanSessionId			  scanSessi
 							}
 
 							continue ;
+						}
+
+						// 同名や表示上の重複排除の前に、Windowsが保持する順位と現用属性を確認する
+						if( canObserveInbox) {
+							const auto dateTicks =
+								// INFの版の日付
+								fileTimeTicks( driver.DriverDate) ;
+							const bool matchesCurrent =
+								isCurrentDriver( current, detail, driver) &&
+								normalizeIdentifier( current.provider) ==
+									normalizeIdentifier( driver.ProviderName) &&
+								// 現用と同じ完全属性
+								current.dateTicks == dateTicks ;
+							DWORD		  nodeFlags{} ;	// 同じノードからの現用・署名・除外属性
+							std::uint32_t rank{} ;		// 同じノードのWindows順位
+							// 順位と属性を同じノードから取得した結果
+							const auto	  rankError = readDriverRank( devices.get(), device, driver,
+																	 rank, nullptr, &nodeFlags) ;
+							// 未確認ノードがあれば最上位を断定しない。同梱は従来通り現用属性だけを使う
+							if( rankError != 0U) {
+								rankingComplete	  = false ;
+								inboxRankComplete = inboxRankComplete && !matchesCurrent ;
+							} else {
+								// 同じ完全属性を持つ行からWindowsが現用と示した行を数える
+								if( matchesCurrent) {
+									observeWindowsInboxDriverNode( detail, driver, rank, nodeFlags,
+																  installedCount, observedInbox) ;
+								}
+
+								// Windowsが使用不可としたノードは順位比較の対象外とする
+								if( (nodeFlags & DNF_BAD_DRIVER) == 0U) {
+									const auto order = std::tuple{
+										std::numeric_limits<std::uint32_t>::max() - rank, dateTicks,
+										driver.DriverVersion} ;	// 順位・日付・版の順
+									// より適合するノードだけを採用し、同率時は選ばない
+									if( !bestOrder || order > *bestOrder) {
+										bestOrder  = order ;
+										bestDriver = driver ;
+										bestFlags  = nodeFlags ;
+										bestTied   = false ;
+									}
+									// 同率のノードは、後続で順位差が付くまで一意と扱わない
+									else if( order == *bestOrder) {
+										bestTied = true ;
+									}
+								}
+							}
 						}
 
 						// 同一 package/version の別 model section
@@ -7719,6 +8798,32 @@ ScanResult DriverStoreProvider::scanInventory( const ScanSessionId			  scanSessi
 							deviceLimitAffected = true ;
 						}
 					}
+
+					// 完全な互換一覧と同じ現用を確認し、署名済みの別ノードの新版だけを照合する
+					if( deviceAssessed && rankingComplete && installedCount == 1U && bestOrder &&
+					   !bestTied && std::get<0>( *bestOrder) != 0U &&
+					   std::get<1>( *bestOrder) != 0U &&
+					   bestDriver.DriverVersion > current.packedVersion.value_or( 0U) &&
+					   (bestFlags & DNF_INF_IS_SIGNED) != 0U &&
+					   (bestFlags & DNF_INSTALLEDDRIVER) == 0U) {
+						DriverDetail bestDetail ;	// 選択ノードの主Hardware IDとINF
+						// 完全なWindows詳細から明示された主IDだけを端末のHardware IDと照合する
+						if( readDriverDetail( devices.get(), device, bestDriver, bestDetail, nullptr,
+											true) &&
+						   !bestDetail.modelIds.empty()) {
+							// 選択ノードの主Hardware IDを大文字へ正規化する
+							const auto modelId = normalizeIdentifier( bestDetail.modelIds.front()) ;
+							// 端末の列挙IDのうちHardware IDだけを取得する
+							const auto hardwareIds = readDeviceStringList(
+								devices.get(), device, DEVPKEY_Device_HardwareIds) ;
+							// 同一のHardware IDだけを採用し、互換IDだけの一致は表示へ送らない
+							if( std::ranges::any_of( hardwareIds, [&]( const auto &id) {
+								   return normalizeIdentifier( id) == modelId ;
+							   })) {
+								localUpdateVersion = formatDriverVersion( bestDriver.DriverVersion) ;
+							}
+						}
+					}
 				} else {
 					const DWORD error = GetLastError() ;	// Compatible list構築失敗code
 					partialFailure	  = true ;
@@ -7774,6 +8879,43 @@ ScanResult DriverStoreProvider::scanInventory( const ScanSessionId			  scanSessi
 			const auto currentIterator =
 				std::find_if( deviceCandidates.begin(), deviceCandidates.end(),
 							 []( const UpdateCandidate &candidate) { return candidate.current ; }) ;
+			// 一覧全体が正常に終わり、同じ現用行を確定した場合だけ同梱の根拠を表示へ渡します
+			if( deviceAssessed && inboxRankComplete && observedInbox && capturedNode &&
+			   currentIterator != deviceCandidates.end()) {
+				const auto	index  = static_cast<std::size_t>( std::distance(
+					  // 同じ表示行の秘密情報
+					  deviceCandidates.begin(), currentIterator)) ;
+				const auto &target = deviceTargets[index] ;	// 表示の重複排除で残った元ノードです
+				// 別提供者・別日付・別節の表示行に同梱の根拠を付けません
+				if( normalizedFileName( target.infFileName) == observedInbox->infName &&
+				   normalizeIdentifier( target.providerName) == observedInbox->provider &&
+				   normalizeIdentifier( target.sectionName) == observedInbox->section &&
+				   target.driverVersion == observedInbox->version &&
+				   target.driverDateTicks == observedInbox->dateTicks) {
+					const auto confirmed = readCurrentDriver(
+						// 列挙後も同じ現在属性を確認します
+						devices.get(), device, transport) ;
+					std::wstring confirmedKey ;	// 列挙後の秘密の登録キーです
+					// 列挙後のドライバー登録キーの読取り成否です
+					const auto	 keyRead = readObservedDeviceString(
+						  devices.get(), device, DEVPKEY_Device_Driver, confirmedKey, transport) ;
+					const auto confirmedNode = readObservedNode(
+						device, transport) ;	// 列挙後も登録されている同じ機器を確認します
+					// 読み直しで変わった登録・INF・提供者・版・日付へ元観測を引き継ぎません
+					if( confirmedNode.read.state == DevicePropertyReadState::VALUE &&
+					   classifyDeviceDriverPresence( confirmedNode, keyRead) ==
+						   DeviceDriverPresence::REGISTERED &&
+					   confirmedKey == driverKey && hasExactCurrentDriverTuple( confirmed) &&
+					   normalizedFileName( confirmed.infFileName) == observedInbox->infName &&
+					   normalizeIdentifier( confirmed.provider) == observedInbox->provider &&
+					   confirmed.packedVersion == observedInbox->version &&
+					   confirmed.dateTicks == observedInbox->dateTicks) {
+						currentIterator->currentWindowsInboxDriver = true ;
+						capturedNode->currentInboxNode			   = std::move( observedInbox) ;
+					}
+				}
+			}
+
 			// 現在行が先頭でない場合は候補と導入targetを同時に移動して対応を保つ
 			if( currentIterator != deviceCandidates.end() &&
 			   currentIterator != deviceCandidates.begin()) {
@@ -7805,7 +8947,8 @@ ScanResult DriverStoreProvider::scanInventory( const ScanSessionId			  scanSessi
 			candidate.providerId = std::wstring( DRIVER_STORE_PROVIDER_ID) ;
 			// 現在構成の代表行だけへ観測を結合し、更新候補へ複製しない
 			if( candidate.current) {
-				candidate.deviceObservation = observation ;
+				candidate.deviceObservation				= observation ;
+				candidate.localDriverStoreUpdateVersion = std::move( localUpdateVersion) ;
 			}
 
 			// 専用modeで取得対象を示すidentityを発行しない
@@ -8729,12 +9872,13 @@ NativeError readDeclarativeClassObservation( const std::wstring		 &instance,
 /**
  * @brief 選択端末の上位フィルターを元PnPインスタンスから読み直します
  * @param[in] instance 同issuerが元選択に固定した実端末のインスタンスIDです
+ * @param[in] pciFilter PCIへ追記する元サービス名です。仮想Wi-Fiバスの置換では空です
  * @param[out] observed 成功時の状態、型と元バイトです。途中失敗時は空です
  * @return 別フィルターを失わず原値を観測できた場合0、その他は元HRESULTです
  */
 //------------------------------------------------------------------------------
-NativeError readSelectedWifiBusUpperFilters( const std::wstring &instance,
-											MtdHandlerProperty &observed)
+NativeError readSelectedUpperFilters( const std::wstring &instance, std::wstring_view pciFilter,
+									 MtdHandlerProperty &observed)
 {
 	observed			  = {} ;
 	const auto &transport = driver_store_inf_detail::transport() ;	// 同issuerが使う端末API表です
@@ -8749,8 +9893,11 @@ NativeError readSelectedWifiBusUpperFilters( const std::wstring &instance,
 		return nativeErrorFromWin32( error ? error : ERROR_INVALID_DATA) ;
 	}
 
-	return observeWifiBusUpperFilters( devices.get(), device, transport.inventory.property,
-									  observed) ;
+	return pciFilter.empty()
+			   ? observeWifiBusUpperFilters( devices.get(), device, transport.inventory.property,
+											observed)
+			   : observePciBridgeUpperFilters( devices.get(), device, transport.inventory.property,
+											  pciFilter, observed) ;
 }
 
 //------------------------------------------------------------------------------
@@ -8776,10 +9923,11 @@ NativeError observeScopedNetworkInstallEffects( const CollectorInfContentInspect
 	wifiBus.reset() ;
 	try {
 		std::optional<ScopedWifiBusInstallEvidence> observed ;	// 同じ選択でだけ作る現在状態です
-		const ScopedInboxNeedsVerifier verify = [&]( const OfficialInfInstallInventory &inventory) {
-			return inspectScopedWifiBusDependencies(
+		const ScopedInboxNeedsVerifier verify = [&]( const OfficialInfInstallInventory &inventory,
+													ScopedNetInboxDependency		  &kind) {
+			return inspectScopedNetInboxDependencies(
 				*inf.workspace, inf.closure, inf.scopedDependencyArchiveEntries, inventory,
-				inf.scanSessionId, &observed.emplace().dependencies) ;
+				inf.scanSessionId, &observed.emplace().dependencies, &kind) ;
 		} ; // 元CABの同じ全一覧と選択を同期中だけ用います
 		OfficialScopedNetworkEffects current ;	// 同じ目標端末の元媒体とWindows資源です
 		auto						 error = verifySelectedScopedNetworkInfEffects(
@@ -8793,7 +9941,7 @@ NativeError observeScopedNetworkInstallEffects( const CollectorInfContentInspect
 
 		// 仮想Wi-Fiバスに置き換える元選択だけは現在の端末の原値も保ちます
 		if( observed) {
-			error = readSelectedWifiBusUpperFilters( instance, observed->upperFilters) ;
+			error = readSelectedUpperFilters( instance, {}, observed->upperFilters) ;
 			// 既存フィルターや読み取り不明を照合済みとして扱いません
 			if( error != 0U) {
 				return error ;
@@ -9246,6 +10394,262 @@ NativeError DriverStoreProvider::observeScopedInfModelState(
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 元INF二件のDriverVer以外の全バイトが一致するか確認します
+ * @param[in] previous 署名確認済みの現用INFのブロックです
+ * @param[in] next 署名確認済みの候補INFのブロックです
+ * @return Version節にある一つのDriverVer行だけが変わった場合trueです
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] static bool onlyInfDriverVerChanged( std::string_view previous, std::string_view next)
+{
+	bool versionSection{} ;	// Version節にいる間だけDriverVerの差を認めます
+	bool changed{} ;		// 異なるDriverVer行がすでに一つあればtrueです
+	// 両方の全物理行を順番に照合します。片方だけにある行は追加作用として拒否します
+	while( !previous.empty() && !next.empty()) {
+		const auto oldEnd  = previous.find( '\n') ;			// 現用側の行末です
+		const auto newEnd  = next.find( '\n') ;				// 候補側の行末です
+		const auto oldLine = previous.substr( 0U, oldEnd) ;	// 現用側の元行です
+		const auto newLine = next.substr( 0U, newEnd) ;		// 候補側の元行です
+		// 行末の種別が変化した場合も元バイトの一致と見なしません
+		if( (oldEnd == previous.npos) != (newEnd == next.npos) ||
+		   oldLine.ends_with( '\r') != newLine.ends_with( '\r')) {
+			return false ;
+		}
+
+		// 一致するセクション行を境にVersionの範囲を更新します
+		if( oldLine.starts_with( '[') || oldLine.starts_with( "\xef\xbb\xbf[")) {
+			versionSection = oldLine == "[Version]" || oldLine == "[Version]\r" ||
+							 oldLine == "\xef\xbb\xbf[Version]" ||
+							 oldLine == "\xef\xbb\xbf[Version]\r" ;
+		}
+
+		// 通常のデータや空白の変更を同じ関連付けへ引き継ぎません
+		if( oldLine != newLine) {
+			const auto isDriverVer = []( std::string_view line) {
+				const auto equals = line.find( '=') ;			// 元キーと値の区切りです
+				const auto key	  = line.substr( 0U, equals) ;	// 展開前の元キーです
+				const auto value =
+					// 日付と版です
+					line.substr( equals == line.npos ? line.size() : equals + 1U) ;
+				return equals != line.npos && key.starts_with( "DriverVer") &&
+					   key.substr( std::string_view{"DriverVer"}.size()).find_first_not_of( " \t") ==
+						   key.npos &&
+					   !value.empty() &&
+					   value.find_first_not_of( "0123456789/., \t\r") == value.npos &&
+					   value.find( '\r') == (value.ends_with( '\r') ? value.size() - 1U : value.npos) ;
+			} ; // 版行に別の命令や行継続が紛れていないことも確認します
+			// 同じDriverVerキー一件の値だけを差として採用します
+			if( changed || !versionSection || !isDriverVer( oldLine) || !isDriverVer( newLine)) {
+				return false ;
+			}
+
+			changed = true ;
+		}
+
+		previous.remove_prefix( oldEnd == previous.npos ? previous.size() : oldEnd + 1U) ;
+		next.remove_prefix( newEnd == next.npos ? next.size() : newEnd + 1U) ;
+	}
+
+	return changed && previous.empty() && next.empty() ;
+}
+
+#if defined( DRIVERCRATE_INTERNAL_INDEX_TESTS)
+//------------------------------------------------------------------------------
+/**
+ * @brief 照合した二件のINFが版行だけの差であるか試験します
+ * @param[in] previous 現用側の試験バイトです
+ * @param[in] next 候補側の試験バイトです
+ * @return 既知の元形式で版行だけが変わった場合trueです
+ */
+//------------------------------------------------------------------------------
+bool driver_store_inf_detail::Access::onlyDriverVerChanged( std::string_view previous,
+														   std::string_view next)
+{
+	return onlyInfDriverVerChanged( previous, next) ;
+}
+#endif
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 現用の署名済みStore関連付けと同一である候補を子機器に照合します
+ * @param[in] instance 同じスキャンの子インスタンスです
+ * @param[in] inf 元公式CABに結び付く保護閉包です
+ * @param[in] modelsSection 元公式レコードのModels節です
+ * @param[in] hardwareId 元公式対象と子に共通の完全Hardware IDです
+ * @param[out] observed 読取りが成立した元役割とWindows順位です
+ * @return 同じ関連付けと指定機器の更新を確認した場合0、その他はHRESULTです
+ */
+//------------------------------------------------------------------------------
+NativeError DriverStoreProvider::observeStoreComponentModelState(
+	const std::wstring &instance, const CollectorInfContentInspection &inf,
+	std::wstring_view modelsSection, std::wstring_view hardwareId,
+	ScopedInfObservation &observed) const
+{
+	observed = {} ;
+	// 元レコードに結び付いた署名閉包だけを使い、標準候補から作用を推測しません
+	if( !inf.workspace || inf.workspace->protectionMode() != OfficialWorkspaceMode::ADMINISTRATOR ||
+	   inf.state != CommonInfInspectionState::STORE_ASSOCIATION_VERIFIED || inf.error != 0U ||
+	   inf.closure.packages.size() != 1U || inf.closure.entries.size() != 2U ||
+	   !inf.closure.packages.front().filelessStoreAssociation || !validIndexNativeId( hardwareId) ||
+	   inf.scanSessionId != scanSessionId_) {
+		return E_ACCESSDENIED ;
+	}
+
+	const auto &package = inf.closure.packages.front() ;				// 同じ署名済み元INFの構造です
+	const auto	version = parseDriverVersion( package.driverVersion) ;	// Windowsに照会する候補版です
+	const auto	date  = normalizeInfDriverDate( package.driverDate) ;	// Windowsに照会する候補日付です
+	const auto	entry = std::ranges::find( inf.closure.entries, package.infRelativePath,
+										  &OfficialZipEntry::relativePath) ;	// 元INFの原バイトです
+	// 元INFの選択に必要な版、日付、ハッシュが揃う場合だけ読取りを行います
+	if( !version || !date || entry == inf.closure.entries.end()) {
+		return E_ACCESSDENIED ;
+	}
+
+	DisplayPeerComponentProperties child ;		// 名前と現在の親に結ぶ現存証拠です
+	InstalledStorageInfSelection   installed ;	// 現用の公開INFと実導入節です
+	DeviceNodeObservation		   parent ;		// 現在の起動中の親です
+	AudioComponentAuditStage	   stage{} ;	// 元親子の読取段階です
+	// 元の親子属性と現在の起動状態を読み取った診断です
+	auto						   error =
+		readAudioComponentRelationship( instance, hardwareId, child, installed, parent, stage) ;
+	// 現在存在する親子がそろわない場合はStore関連付けの適用へ進みません
+	if( error != 0U) {
+		return error ;
+	}
+
+	DeviceRankSnapshot prior ;	// 現用のWindows属性と版の照合に使います
+	error = readDeviceRankSnapshot( instance, prior) ;
+	// 元と同じ登録の更新だけを許可します
+	if( error != 0U || prior.noDriver ||
+	   normalizedFileName( prior.currentDriver.infFileName) !=
+		   normalizeIdentifier( installed.publishedInf) ||
+	   classifyAction( prior.currentDriver, *version) != DriverAction::UPDATE) {
+		return error != 0U ? error : nativeErrorFromWin32( ERROR_REVISION_MISMATCH) ;
+	}
+
+	RegisteredSoftwareComponentPackage registered ;	// 正規Storeの元INFとCATを確認した現用証拠です
+	error = readRegisteredSoftwareComponentPackage( installed.publishedInf, installed.basicSection,
+												   installed.sectionExtension.value_or( L""),
+												   hardwareId, registered) ;
+	// 現用が署名済みの正規Storeに結び付かない場合は同一作用を認めません
+	if( error != 0U || !registered.storeFile.existing || !registered.catalogFile.existing) {
+		return error != 0U ? error : E_ACCESSDENIED ;
+	}
+
+	OfficialMappedFile previous ;											// 現用INFの書換えを防いだ読取りです
+	OfficialMappedFile next ;												// 候補INFの書換えを防いだ読取りです
+	const auto nextPath = inf.workspace->path( package.infRelativePath) ;	// 候補の保護パスです
+	error				= previous.open( registered.storeInf, 4U * 1024U * 1024U) ;
+	// 現用を固定した後、同じ範囲で候補も固定します
+	if( error == 0U) {
+		error = next.open( nextPath, 4U * 1024U * 1024U) ;
+	}
+
+	// 同じ保護ファイルを開けなければパスだけで内容一致としません
+	if( error != 0U) {
+		return error ;
+	}
+
+	const auto &oldFile = *registered.storeFile.existing ;	// 現用の署名を確認した元バイトです
+	error = verifyOfficialFileMetadata( registered.storeInf, {oldFile.bytes, oldFile.sha256}) ;
+	// 現用が変わっていない場合だけ、候補の二つの元ファイルを確認します
+	for( const auto &file : inf.closure.entries) {
+		// 元ファイルの失敗を後続の成功で消しません
+		if( error != 0U) {
+			return error ;
+		}
+
+		error = verifyOfficialFileMetadata( inf.workspace->path( file.relativePath),
+										   {file.uncompressedSize, file.sha256}) ;
+	}
+
+	// 同一性が失われた場合は署名済みの別ファイルとしても採用しません
+	if( error != 0U) {
+		return error ;
+	}
+
+	// C++のcharによる元バイトの同期借用です。テキストの再解釈や文字変換はしません
+	const std::string_view previousBytes{reinterpret_cast<const char *>( previous.bytes().data()),
+										 previous.bytes().size()} ;
+	const std::string_view nextBytes{reinterpret_cast<const char *>( next.bytes().data()),
+									 // 同じ比較の候補側です
+									 next.bytes().size()} ;
+	// 版と日付の行以外を維持するため、関連付けの展開文字とフラグも同一です
+	if( !onlyInfDriverVerChanged( previousBytes, nextBytes)) {
+		return E_ACCESSDENIED ;
+	}
+
+	const InstalledDriverRankTarget target{
+		registered.basicSection, registered.installedSection,
+		prior.currentDriver.dateTicks} ;	// 現用の同じ署名済みWindowsノードです
+	ScopedInfObservation result ;			// 一意な実選択を確認した後だけ返す観測値です
+	error = collectOfficialInfBindingState( instance, nextPath, package, *version, *date,
+										   result.current, result.candidate, result.rank, nullptr,
+										   nullptr, false, hardwareId, false, &target) ;
+	// 現用と同順位で、既知クラスの元Hardware IDを選んだ通常更新だけを許可します
+	if( error != 0U || !deviceRankSnapshotsEqual( prior, result.current) ||
+	   result.rank.decision != OfficialDriverRankDecision::APPLICABLE ||
+	   result.rank.candidateRank != result.rank.currentRank ||
+	   normalizeIdentifier( result.candidate.sectionName) !=
+		   normalizeIdentifier( registered.basicSection)) {
+		return error != 0U ? error : nativeErrorFromWin32( ERROR_RETRY) ;
+	}
+
+	error = verifyOfficialAudioComponentModelSelection( *inf.workspace, package, entry->sha256,
+													   modelsSection, result.candidate.sectionName,
+													   result.candidate.modelIds) ;
+	// 元署名のModels行を一意に確認した場合だけ同じ親子を読取り直します
+	if( error == 0U) {
+		error = recheckAudioComponentDeviceState( instance, hardwareId, child, installed,
+												 result.current, parent) ;
+	}
+
+	// 元属性又は親の起動状態が変わった観測は適用前に使用しません
+	if( error != 0U) {
+		return error ;
+	}
+
+	result.instance		   = instance ;
+	result.row.hardwareId  = hardwareId ;
+	result.row.installBase = result.candidate.sectionName ;
+	result.storeComponent =
+		ScopedInfObservation::StoreComponent{std::move( child.parent),
+											 std::move( registered.installedSection),
+											 std::move( registered.storeFile),
+											 std::move( registered.catalogFile),
+											 parent.statusFlags,
+											 parent.problemCode,
+											 entry->sha256} ;
+	observed = std::move( result) ;
+	return 0U ;
+}
+
+#if defined( DRIVERCRATE_INTERNAL_INDEX_TESTS)
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ現用署名、親子と候補順位を読取り専用で照合します
+ * @param[in] instance 検証環境の現在の子インスタンスです
+ * @param[in] inf 検査済みの候補INFとCATを持つ保護領域です
+ * @param[in] modelsSection 元公式のModels節です
+ * @param[in] hardwareId 公式対象と端末に共通する完全Hardware IDです
+ * @return 同じ関連付けを維持する更新を確認した場合0、その他はHRESULTです
+ * @note 導入資格を発行せず、Driver Storeの登録及び適用は行いません
+ */
+//------------------------------------------------------------------------------
+NativeError driver_store_inf_detail::Access::verifyStoreComponentDevice(
+	const std::wstring &instance, const CollectorInfContentInspection &inf,
+	std::wstring_view modelsSection, std::wstring_view hardwareId)
+{
+	DriverStoreProvider store ;	// 実行権限とトークンを持たない試験用の読取り元です
+	store.scanSessionId_ = inf.scanSessionId ;
+	DriverStoreProvider::ScopedInfObservation observed ;	// 個別端末の読取り証拠は公開しません
+	return store.observeStoreComponentModelState( instance, inf, modelsSection, hardwareId,
+												 observed) ;
+}
+#endif
+
+//------------------------------------------------------------------------------
+/**
  * @brief 認証済み元配布と一意な現在の選択・作用を同じ不変計画に結びます
  * @param[in] session 現在のスキャンです
  * @param[in] device 元操作が選択した不透明な端末IDです
@@ -9266,14 +10670,16 @@ NativeError DriverStoreProvider::buildScopedInfInstallQualification(
 {
 	qualification.reset() ;
 	// 元索引レコードの公式Models証拠。現在の選択を照合する間だけ借用します
-	const auto &proof = original.scopedModelsEvidence ;
+	const auto &proof		   = original.scopedModelsEvidence ;
+	const bool	storeComponent = mayInspectIndexedStoreComponent( original) ;	// 元のStore作用通知です
 	// 署名済みレコードが指定する元Models節のUTF-8
 	const auto &sourceSection = original.publishedIdentityEvidence.modelSection ;
 	// 元scanと現端末、標準INFの取得経路、署名済みの元証拠がそろうことを確認します
 	if( session == 0U || session != scanSessionId_ || GetCurrentThreadId() != ownerThreadId_ ||
-	   device.empty() || device.size() > 256U || !content || original.recordSchemaVersion != 6U ||
-	   original.acquisition.value != IndexAcquisitionKind::STANDARD_INF_ARCHIVE || !proof ||
-	   original.scopedModelsEvidenceSha256 != proof->evidenceSha256 ||
+	   device.empty() || device.size() > 256U || !content ||
+	   original.acquisition.value != IndexAcquisitionKind::STANDARD_INF_ARCHIVE ||
+	   (!storeComponent && (original.recordSchemaVersion != 6U || !proof ||
+							original.scopedModelsEvidenceSha256 != proof->evidenceSha256)) ||
 	   original.originalBytes.empty() || sourceSection.empty() || sourceSection.size() > 1'016U ||
 	   hint.indexSha256.size() != 64U ||
 	   !std::ranges::all_of( hint.indexSha256, []( const wchar_t digit) {
@@ -9304,7 +10710,9 @@ NativeError DriverStoreProvider::buildScopedInfInstallQualification(
 
 		// 元の節名と照合するため変換バッファーから同期中だけ借用する範囲
 		const std::wstring_view modelName{section.data(), static_cast<std::size_t>( length)} ;
-		error = reverifyIndexedScopedDriverPackage( session, hint, *proof, *content) ;
+		error = storeComponent
+					? reverifyIndexedStoreComponent( session, hint, original, *content)
+					: reverifyIndexedScopedDriverPackage( session, hint, *proof, *content) ;
 		// 実取得内容を元証拠に確認できなかった場合は資格を発行しません
 		if( error != 0U) {
 			return error ;
@@ -9314,6 +10722,59 @@ NativeError DriverStoreProvider::buildScopedInfInstallQualification(
 		const auto			&inf = content->infs.front() ;
 		// 現端末で選択したWindowsノード、その元Models行と順位の組立て先
 		ScopedInfObservation observed ;
+		// Store作用付きの元レコードは、既存の親子と同じ現用署名がそろう場合だけ資格化します
+		if( storeComponent) {
+			// 同じスキャンで固定している元子インスタンスを借用します
+			const auto *instance = retainedIndexInstance( issuedIndexContext_, std::wstring{device}) ;
+			// 現在の同じスキャンにない子から現用を読取りません
+			if( !instance) {
+				return E_ACCESSDENIED ;
+			}
+
+			DeviceRankSnapshot deviceState ;	// 元公式対象を選ぶ、現存子の型付きIDです
+			error = readDeviceRankSnapshot( *instance, deviceState) ;
+			// 現用ドライバーのない子へStore関連付けを新規追加しません
+			if( error != 0U || deviceState.noDriver) {
+				return error != 0U ? error : E_ACCESSDENIED ;
+			}
+
+			std::wstring hardwareId ;	// 子と元公式対象に共通する完全Hardware IDです
+			// 元署名が列挙した対象から、一意に現存子と一致するものだけ選びます
+			for( const auto &id : original.catalogHardwareScope->hardwareIds) {
+				const std::wstring candidateId{id.begin(), id.end()} ;	// 元公式対象の表記です
+				// 同じ端末のHardware属性だけに照合します
+				if( containsScopedHardwareId( deviceState.hardwareIds, candidateId)) {
+					// 複数行が成立するときは適用する元行を推測しません
+					if( !hardwareId.empty()) {
+						return E_ACCESSDENIED ;
+					}
+
+					hardwareId = candidateId ;
+				}
+			}
+
+			error =
+				observeStoreComponentModelState( *instance, inf, modelName, hardwareId, observed) ;
+			// 親子と現用の同一関連付けを確認するまで既存の指定導入へ進めません
+			if( error != 0U) {
+				return error ;
+			}
+
+			qualification = std::make_shared<const ScopedInfInstallQualification>(
+				ScopedInfInstallQualification{this,
+											  session,
+											  std::wstring{device},
+											  content,
+											  hint.indexSha256,
+											  std::move( originalHash),
+											  *original.publishedIdentityEvidence.evidenceSha256,
+											  std::wstring{modelName},
+											  std::move( observed),
+											  {},
+											  {}}) ;
+			return 0U ;
+		}
+
 		error = observeScopedInfModelState( session, device, *inf.workspace, inf.closure, modelName,
 										   observed) ;
 		// 同じ元行で順位が適用可と確定した場合だけ資格を作ります
@@ -9365,7 +10826,9 @@ NativeError DriverStoreProvider::revalidateScopedInfInstallQualification(
 	   qualification->deviceIdentity != device || qualification->content != content ||
 	   qualification->indexSha256 != hint.indexSha256 ||
 	   qualification->recordSha256 != hint.recordSha256 ||
-	   original.scopedModelsEvidenceSha256 != qualification->evidenceSha256) {
+	   (qualification->observed.storeComponent
+			? original.publishedIdentityEvidence.evidenceSha256 != qualification->evidenceSha256
+			: original.scopedModelsEvidenceSha256 != qualification->evidenceSha256)) {
 		return static_cast<NativeError>( E_ACCESSDENIED) ;
 	}
 
@@ -9412,6 +10875,29 @@ NativeError DriverStoreProvider::reobserveScopedInfInstallQualification(
 	const auto			&inf = qualification.content->infs.front() ;
 	// 直前に現在デバイスの同じ元行と順位を観測した結果の格納先
 	ScopedInfObservation observed ;
+	// 同じ親子へのStore関連付けは、現在の元署名と候補を発行時と同じ経路で確認します
+	if( qualification.observed.storeComponent) {
+		// 発行時と同じ元スキャンで固定している現在の子です
+		const auto *instance =
+			retainedIndexInstance( issuedIndexContext_, qualification.deviceIdentity) ;
+		// 元端末の観測が失効した資格ではWindowsに問い合わせません
+		if( !instance || *instance != qualification.observed.instance) {
+			return E_ACCESSDENIED ;
+		}
+
+		// 同じ候補の親子・現用署名と順位を再観測した診断です
+		const auto error =
+			observeStoreComponentModelState( *instance, inf, qualification.modelsSection,
+											qualification.observed.row.hardwareId, observed) ;
+		// 現用が変更された資格は再作成を要求します
+		if( error != 0U || !qualification.observed.sameSelection( observed)) {
+			return error != 0U ? error : nativeErrorFromWin32( ERROR_RETRY) ;
+		}
+
+		current = std::move( observed) ;
+		return 0U ;
+	}
+
 	// 元資格の現在の選択とWindowsの候補を再照合した診断値
 	auto error = observeScopedInfModelState( qualification.session, qualification.deviceIdentity,
 											*inf.workspace, inf.closure,
@@ -9489,8 +10975,11 @@ NativeError DriverStoreProvider::createScopedInfInstallBinding(
  * @param[in] expectedRankAudit 発行前に合格したPnP具体性とrank監査結果。 直前に合格したrank監査結果
  * @param[out] binding 成功時の一scan限定opaque binding。失敗時は空値。 成功時の非機密opaque binding
  * @param[out] diagnostic 任意の元拒否位置です。実行判定に使用しません
- * @param[in] requiredHardwareId 再観測した端末のHardwareIdsに必要な元公開ID。空は追加条件なし
+ * @param[in] requiredHardwareId 端末の元属性へ照合する公開Models主IDです。空は追加条件なし
  * @param[in] requiresFirmwareAuthorization 元のファームウェア群を各変更直前に確認する場合trueです
+ * @param[in] indexCompatible 元署名のModels主IDを端末のCompatibleIdsに照合する場合trueです
+ * @param[in] publishedModelsSection 元署名のModels節です。元Modelsの選択を指定しない場合は空です
+ * @param[in] requireInboxReplacement 同じ現用同梱ノードと厳密な順位改善が必須の場合trueです
  * @return Binding発行時は0、入力不正、端末状態の変化、候補の曖昧性、またはSetupAPIの失敗時はHRESULTです
  * @note 生のinstance ID、PnP ID、INF path、sectionはDriver Store内だけに保持する
  */
@@ -9501,7 +10990,9 @@ NativeError DriverStoreProvider::createOfficialInfInstallBinding(
 	const std::wstring_view expectedCurrentProvider, const std::wstring_view expectedCurrentVersion,
 	const std::wstring_view expectedCurrentDate, const OfficialDriverRankAudit &expectedRankAudit,
 	OfficialInfInstallBinding &binding, RequiredInfBindingDiagnostic *diagnostic,
-	const std::wstring_view requiredHardwareId, const bool requiresFirmwareAuthorization)
+	const std::wstring_view requiredHardwareId, const bool requiresFirmwareAuthorization,
+	const bool indexCompatible, const std::wstring_view publishedModelsSection,
+	const bool requireInboxReplacement)
 {
 	// 公開入口でだけ診断を初期化し、下位から戻った拒否を保持します
 	if( diagnostic) {
@@ -9518,8 +11009,9 @@ NativeError DriverStoreProvider::createOfficialInfInstallBinding(
 	const auto error = createOfficialInfInstallBindingImpl(
 		scanSessionId, deviceIdentity, workspace, package, expectedCurrentProvider,
 		expectedCurrentVersion, expectedCurrentDate, expectedRankAudit, binding, diagnostic,
-		nullptr, {}, requiredHardwareId,
-		requiresFirmwareAuthorization) ;	// 下位の最初の拒否位置を維持します
+		nullptr, {}, requiredHardwareId, requiresFirmwareAuthorization, {}, nullptr,
+		indexCompatible, publishedModelsSection,
+		requireInboxReplacement) ;	// 下位の最初の拒否位置を維持します
 	return bindingFailure( diagnostic, error, InfBindingReject::BINDING_STATE) ;
 }
 
@@ -9538,10 +11030,13 @@ NativeError DriverStoreProvider::createOfficialInfInstallBinding(
  * @param[out] diagnostic 任意の元拒否位置です。実行判定に使用しません
  * @param[in] storageQualification 同issuerの全原作用資格です。通常入口はnullで、用途だけでは発行しません
  * @param[in] declarativeQualification 同issuerが元Modelsと既存作用に結び付けた私有観測
- * @param[in] requiredHardwareId 発行時の端末HardwareIdsに必要な元公開ID。空は追加条件なし
+ * @param[in] requiredHardwareId 発行時の端末の元属性に必要な公開Models主IDです。空は追加条件なし
  * @param[in] requiresFirmwareAuthorization 登録と指定適用の直前に元の群を確認する場合trueです
  * @param[in] scopedQualification 公式Modelsの同じ元選択・端末・作用を保持する私有計画です
  * @param[in] storageModel WiX用に同じ元Modelsで確認した候補節と全ID。通常のストレージはnullです
+ * @param[in] indexCompatible 元署名のModels主IDを端末のCompatibleIdsに照合する場合trueです
+ * @param[in] publishedModelsSection 元署名のModels節です。元Modelsの選択を指定しない場合は空です
+ * @param[in] requireInboxReplacement 同じ現用同梱ノードと厳密な順位改善が必須の場合trueです
  * @return 一意性/全状態一致0、それ以外はHRESULTです
  */
 //------------------------------------------------------------------------------
@@ -9555,7 +11050,8 @@ NativeError DriverStoreProvider::createOfficialInfInstallBindingImpl(
 	std::shared_ptr<const DeclarativeInfInstallQualification> declarativeQualification,
 	const std::wstring_view requiredHardwareId, const bool requiresFirmwareAuthorization,
 	std::shared_ptr<const ScopedInfInstallQualification> scopedQualification,
-	const OfficialCandidateNodeState					*storageModel)
+	const OfficialCandidateNodeState *storageModel, const bool indexCompatible,
+	const std::wstring_view publishedModelsSection, const bool requireInboxReplacement)
 {
 
 	binding = {} ;
@@ -9641,6 +11137,24 @@ NativeError DriverStoreProvider::createOfficialInfInstallBindingImpl(
 		normalizeInfDriverDate( package.driverDate) ;
 	const bool initialInstall = expectedRankAudit.currentState ==
 								OfficialDriverRankCurrentState::NO_DRIVER ;	// 実rank監査方式
+	const bool signedModelSelection =
+		indexCompatible || requireInboxReplacement ;	// 元署名の選択制約です
+	// 署名付き選択と元Models節は同じ選択から同時に指定します
+	if( signedModelSelection != !publishedModelsSection.empty()) {
+		return bindingFailure( diagnostic, static_cast<NativeError>( E_INVALIDARG),
+							  InfBindingReject::INPUT) ;
+	}
+
+	// 署名付きの元選択を他の資格、初回、導出子へ流用しません
+	if( signedModelSelection &&
+	   (requiredHardwareId.empty() || requiresFirmwareAuthorization || initialInstall ||
+		storageQualification || declarativeQualification || scopedQualification || storageModel ||
+		package.role != DriverPlanRole::BASE_DRIVER || !ownsInstallDevice( deviceIdentity) ||
+		(activeRequiredChild_ && activeRequiredChild_->childIdentity == deviceIdentity))) {
+		return bindingFailure( diagnostic, static_cast<NativeError>( E_ACCESSDENIED),
+							  InfBindingReject::INPUT) ;
+	}
+
 	// 現在版、候補版、日付、適用可能rankを含むbindingの全前提を確認する
 	if( scanSessionId == 0U || scanSessionId != scanSessionId_ ||
 	   GetCurrentThreadId() != ownerThreadId_ || deviceIdentity.empty() ||
@@ -9703,36 +11217,77 @@ NativeError DriverStoreProvider::createOfficialInfInstallBindingImpl(
 	DeviceRankSnapshot			deviceSnapshot ;	// 発行時に固定する現在device状態
 	CandidateDriverNodeSnapshot candidateSnapshot ;	// 発行時に固定するWindows node
 	OfficialDriverRankAudit		currentRankAudit ;	// 発行時に再生成するrank監査結果
-	const NativeError			collectError = [&]() {
-		  // 公式範囲の資格を使う場合は同じ元選択を現在状態で読み直します
-		  if( scoped) {
-			  // 同じ元資格の有効性を確認する現在の選択観測
-			  ScopedInfObservation current ;
-			  // ターゲット限定の再観測で得た診断値
-			  const auto		   error =
-				  reobserveScopedInfInstallQualification( *scopedQualification, current) ;
-			  // 現在の観測が成立した場合だけ元選択をbindingの組立てに使います
-			  if( error == 0U) {
-				  deviceSnapshot	= std::move( current.current) ;
-				  candidateSnapshot = std::move( current.candidate) ;
-				  currentRankAudit	= current.rank ;
-			  }
+	const bool					checkWindowsInboxReplacement =
+		!requiredHardwareId.empty() && (!indexCompatible || requireInboxReplacement) &&
+		!requiresFirmwareAuthorization && !storage && !declarative && !scoped && !initialInstall &&
+		package.role == DriverPlanRole::BASE_DRIVER && package.unresolvedCopyInfPaths.empty() &&
+		*candidateVersion < *currentVersion &&
+		expectedRankAudit.candidateRank < expectedRankAudit.currentRank ;	// 通常経路の置換だけです
+	// 置換専用に選択された元候補を、順位退行や別用途へ引き継ぎません
+	if( requireInboxReplacement && !checkWindowsInboxReplacement) {
+		return bindingFailure( diagnostic, nativeErrorFromWin32( ERROR_RETRY),
+							  InfBindingReject::BINDING_STATE) ;
+	}
 
-			  return error ;
-		  }
+	const NativeError collectError = [&]() {
+		// 公式範囲の資格を使う場合は同じ元選択を現在状態で読み直します
+		if( scoped) {
+			// 同じ元資格の有効性を確認する現在の選択観測
+			ScopedInfObservation current ;
+			// ターゲット限定の再観測で得た診断値
+			const auto			 error =
+				reobserveScopedInfInstallQualification( *scopedQualification, current) ;
+			// 現在の観測が成立した場合だけ元選択をbindingの組立てに使います
+			if( error == 0U) {
+				deviceSnapshot	  = std::move( current.current) ;
+				candidateSnapshot = std::move( current.candidate) ;
+				currentRankAudit  = current.rank ;
+			}
 
-		  return collectOfficialInfBindingState(
-			  instance->second, candidateInfPath, package, *candidateVersion, *candidateDate,
-			  deviceSnapshot, candidateSnapshot, currentRankAudit, diagnostic,
-			  declarative ? &declarativeQualification->selected : nullptr, storageModel != nullptr) ;
-	  }() ; // 用途ごとに同じ現端末と候補の事実を取り直します
+			return error ;
+		}
+
+		return collectOfficialInfBindingState(
+			instance->second, candidateInfPath, package, *candidateVersion, *candidateDate,
+			deviceSnapshot, candidateSnapshot, currentRankAudit, diagnostic,
+			declarative ? &declarativeQualification->selected : nullptr, storageModel != nullptr,
+			signedModelSelection ? requiredHardwareId : std::wstring_view{},
+			checkWindowsInboxReplacement) ;
+	}() ; // 用途ごとに同じ現端末と候補の事実を取り直します
 	// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す
 	if( collectError != 0) {
 		return bindingFailure( diagnostic, collectError, InfBindingReject::BINDING_STATE) ;
 	}
 
-	// 公式配布対象は発行時と同じ現在端末のHardwareIdsに完全一致する必要がある
-	if( !requiredHardwareId.empty() &&
+	// 元観測と同じ既知クラスの端末・Models主IDとWindowsの実選択を固定します
+	if( signedModelSelection) {
+		// 互換属性を現在値から再確認し、HardwareIdsは直後に同じsnapshotで確認します
+		const auto error = indexCompatible ? reobserveIndexCatalogCompatibleId(
+												 issuedIndexContext_, instance->first,
+												 requiredHardwareId, candidateSnapshot.infClassGuid)
+										   : 0U ;
+		// 同じクラスの選択行や互換属性を確認できない場合は元bindingを発行しません
+		if( error != 0U || deviceSnapshot.noDriver ||
+		   candidateSnapshot.infClassGuid != candidateSnapshot.classGuid ||
+		   (!package.classGuid.empty() &&
+			normalizeIdentifier( package.classGuid) !=
+				normalizeIdentifier( candidateSnapshot.infClassGuid))) {
+			return bindingFailure( diagnostic,
+								  error != 0U ? error : nativeErrorFromWin32( ERROR_RETRY),
+								  InfBindingReject::BINDING_STATE) ;
+		}
+
+		const auto modelsError = verifyOfficialCatalogInfModelSelection(
+			workspace, package, publishedModelsSection, candidateSnapshot.sectionName,
+			candidateSnapshot.modelIds) ;	// 署名が指定した現OSのModels節へ実選択を戻します
+		// 元節に一意に結び付かないWindows選択へ権限を発行しません
+		if( modelsError != 0U) {
+			return bindingFailure( diagnostic, modelsError, InfBindingReject::CANDIDATE_NODE) ;
+		}
+	}
+
+	// 元のHardware限定では従来通り現在端末のHardwareIdsに完全一致させます
+	if( !indexCompatible && !requiredHardwareId.empty() &&
 	   !containsScopedHardwareId( deviceSnapshot.hardwareIds, requiredHardwareId)) {
 		return bindingFailure( diagnostic, nativeErrorFromWin32( ERROR_RETRY),
 							  InfBindingReject::BINDING_STATE) ;
@@ -9759,6 +11314,7 @@ NativeError DriverStoreProvider::createOfficialInfInstallBindingImpl(
 		return nativeErrorFromWin32( ERROR_RETRY) ;
 	}
 
+	const WindowsInboxDriverNode *scanInboxNode{} ;	// 元scanの現用同梱ノードを借用します
 	// base後に出現した必要子は、その子自身の実観測を同scopeで再照合します
 	if( activeRequiredChild_ && activeRequiredChild_->childIdentity == deviceIdentity) {
 		// 同親/role/元byteのproofを失った子は先へ進めません
@@ -9796,6 +11352,11 @@ NativeError DriverStoreProvider::createOfficialInfInstallBindingImpl(
 			!origin->initialClassUnknown)) {
 			return nativeErrorFromWin32( ERROR_RETRY) ;
 		}
+
+		// 今回と同じ端末・クラスで実際に表示した観測だけを置換の元にします
+		if( checkWindowsInboxReplacement && origin->currentInboxNode) {
+			scanInboxNode = &*origin->currentInboxNode ;
+		}
 	}
 
 	// Scan表示値、現在実状態、直前監査のいずれかが変わった場合は再scanを要求する
@@ -9810,6 +11371,22 @@ NativeError DriverStoreProvider::createOfficialInfInstallBindingImpl(
 	}
 
 	OfficialInfInstallBindingRecord record ;	// Tokenへcommitする秘密binding記録
+	// 通常監査に合格した現用と別提供者の下位数値版に、同じ現用ノードと厳密な順位改善を要求します
+	if( scanInboxNode && deviceSnapshot.currentInboxNode &&
+	   *scanInboxNode == *deviceSnapshot.currentInboxNode &&
+	   scanInboxNode->provider != normalizeIdentifier( candidateSnapshot.provider) &&
+	   scanInboxNode->rank == currentRankAudit.currentRank &&
+	   candidateSnapshot.rank < scanInboxNode->rank) {
+		record.device.currentInboxDateTicks = scanInboxNode->dateTicks ;
+		record.device.currentInboxSection	= scanInboxNode->section ;
+	}
+
+	// 同梱置換を確認できないメーカー候補は通常の旧版導入tokenへ変換しません
+	if( requireInboxReplacement && record.device.currentInboxSection.empty()) {
+		return bindingFailure( diagnostic, nativeErrorFromWin32( ERROR_RETRY),
+							  InfBindingReject::BINDING_STATE) ;
+	}
+
 	// 自己媒体Portsの同じ未修飾選択に限り、標準ページの実ファイルを確認する
 	if( package.nativePortsPage) {
 		// Windowsの実互換nodeと元Modelsの選択が違えば新たな導入資格を発行しない
@@ -9858,27 +11435,35 @@ NativeError DriverStoreProvider::createOfficialInfInstallBindingImpl(
 	record.candidate.rank			   = candidateSnapshot.rank ;
 	record.candidate.infClassGuid	   = std::move( candidateSnapshot.infClassGuid) ;
 	record.candidate.classGuid		   = std::move( candidateSnapshot.classGuid) ;
-	// WiXの元行と再列挙が一致した場合だけ発行する私有トークンへ全IDを保存する
+	// WiXの元Models節は後続の同じストレージ選択を確認する場合だけ保存します
 	if( storageModel) {
 		record.candidate.modelsSection = storageModel->modelsSection ;
-		record.candidate.modelIds	   = std::move( candidateSnapshot.modelIds) ;
+	}
+
+	// 元Modelsを固定したWindows選択は登録後の同じnodeへ全IDを引き継ぎます
+	if( storageModel || signedModelSelection) {
+		record.candidate.modelIds = std::move( candidateSnapshot.modelIds) ;
 	}
 
 	record.rankAudit					 = currentRankAudit ;
 	record.declarativeQualification		 = std::move( declarativeQualification) ;
 	record.scopedQualification			 = std::move( scopedQualification) ;
 	record.requiredHardwareId			 = requiredHardwareId ;
+	record.indexCompatible				 = indexCompatible ;
+	record.publishedModelsSection		 = publishedModelsSection ;
+	record.requiresInboxReplacement		 = requireInboxReplacement ;
 	record.requiresFirmwareAuthorization = requiresFirmwareAuthorization ;
 
 	OfficialInfInstallBinding output ;	// Commit成功後だけcallerへ渡す非機密binding
-	output.token			 = nextOfficialBindingToken_ ;
-	output.currentProvider	 = record.device.currentProvider ;
-	output.currentVersion	 = record.device.currentVersion ;
-	output.currentDate		 = record.device.currentDate ;
-	output.candidateProvider = record.candidate.provider ;
-	output.candidateVersion	 = record.candidate.version ;
-	output.candidateDate	 = record.candidate.date ;
-	output.rankAudit		 = record.rankAudit ;
+	output.token					  = nextOfficialBindingToken_ ;
+	output.currentProvider			  = record.device.currentProvider ;
+	output.currentVersion			  = record.device.currentVersion ;
+	output.currentDate				  = record.device.currentDate ;
+	output.candidateProvider		  = record.candidate.provider ;
+	output.candidateVersion			  = record.candidate.version ;
+	output.candidateDate			  = record.candidate.date ;
+	output.rankAudit				  = record.rankAudit ;
+	output.replacesWindowsInboxDriver = !record.device.currentInboxSection.empty() ;
 	// 初回に実際にクラスを登録する場合だけ、元表示情報を同意へ渡します
 	if( record.declarativeQualification && record.declarativeQualification->effects.registration ==
 											  SetupClassRegistration::UNREGISTERED) {
@@ -10132,6 +11717,23 @@ NativeError DriverStoreProvider::buildRequiredInfComponentPlan(
 			plan.reset() ;
 			return bindingFailure( diagnosticStage, nativeErrorFromWin32( ERROR_NOT_SUPPORTED),
 								  InfBindingReject::DISPLAY_REFLECTION_PENDING) ;
+		}
+
+		// PCIの新規追記は、元索引が限定した同梱置換の選択からだけ資格を発行します
+		if( prepared == 0U && plan && !plan->pciBridgeFilterService_.empty() &&
+		   (!record.requiresInboxReplacement || record.requiredHardwareId.empty() ||
+			record.publishedModelsSection.empty() || record.device.currentInboxSection.empty() ||
+			!ownsInstallDevice( record.deviceIdentity))) {
+			plan.reset() ;
+			// 元端末の限定認可がない場合の固定診断位置です
+			constexpr auto STAGE = static_cast<std::uint32_t>( SystemInfDiagnosticStage::HARDWARE) ;
+			// 元認可を欠く場合は、台数や候補の配布内容とは別の固定段階に残します
+			if( diagnosticStage) {
+				diagnosticStage->stage = STAGE ;
+			}
+
+			return bindingFailure( diagnosticStage, E_ACCESSDENIED, InfBindingReject::DEPENDENCY,
+								  STAGE) ;
 		}
 
 		return prepared ;
@@ -10599,8 +12201,11 @@ NativeError DriverStoreProvider::createStorageInfInstallBinding(
  * @param[in] audit 元全rankです
  * @param[out] binding 成功時だけの元親bindingです
  * @param[out] diagnosticStage null可の元拒否です
- * @param[in] requiredHardwareId 元親の再観測HardwareIdsに必要な公開ID。空は追加条件なし
+ * @param[in] requiredHardwareId 元親の属性へ照合する公開Models主IDです。空は追加条件なし
  * @param[in] requiresFirmwareAuthorization 各必要役割の直前に元親と公式群を確認する場合trueです
+ * @param[in] indexCompatible 元署名のModels主IDを親端末のCompatibleIdsに照合する場合trueです
+ * @param[in] publishedModelsSection 元署名のModels節です。元Modelsの選択を指定しない場合は空です
+ * @param[in] requireInboxReplacement 同じ現用同梱ノードと厳密な順位改善が必須の場合trueです
  * @return 全成立0、元拒否HRESULTです
  */
 //------------------------------------------------------------------------------
@@ -10610,7 +12215,8 @@ NativeError DriverStoreProvider::createRequiredInfInstallBinding(
 	const std::wstring_view provider, const std::wstring_view version, const std::wstring_view date,
 	const OfficialDriverRankAudit &audit, OfficialInfInstallBinding &binding,
 	RequiredInfBindingDiagnostic *diagnosticStage, const std::wstring_view requiredHardwareId,
-	const bool requiresFirmwareAuthorization)
+	const bool requiresFirmwareAuthorization, const bool indexCompatible,
+	const std::wstring_view publishedModelsSection, const bool requireInboxReplacement)
 {
 	binding = {} ;
 	plan.reset() ;
@@ -10644,7 +12250,8 @@ NativeError DriverStoreProvider::createRequiredInfInstallBinding(
 	error = createOfficialInfInstallBindingImpl(
 		session, identity, *inspection.workspace, inspection.closure.packages.front(), provider,
 		version, date, audit, binding, diagnosticStage, nullptr, {}, requiredHardwareId,
-		requiresFirmwareAuthorization) ;
+		requiresFirmwareAuthorization, {}, nullptr, indexCompatible, publishedModelsSection,
+		requireInboxReplacement) ;
 	// 元親の完全状態と一意nodeを先に固定します
 	if( error != 0U) {
 		return error ;
@@ -10655,20 +12262,23 @@ NativeError DriverStoreProvider::createRequiredInfInstallBinding(
 		officialInfInstallBindings_.at( binding.token) ;
 	error = buildRequiredInfComponentPlan( inspection, record, plan, diagnosticStage) ;
 	// 選択した元端末のフィルターを確認できた場合だけ、同じ原値を元資格へ保持します
-	if( error == 0U && plan->replacesWifiBusUpperFilters_) {
-		error = readSelectedWifiBusUpperFilters( record.device.deviceInstanceId,
-												record.wifiBusUpperFilters.emplace()) ;
+	if( error == 0U &&
+	   (plan->replacesWifiBusUpperFilters_ || !plan->pciBridgeFilterService_.empty())) {
+		error =
+			readSelectedUpperFilters( record.device.deviceInstanceId, plan->pciBridgeFilterService_,
+									 record.deviceUpperFilters.emplace()) ;
 		// 端末を確定できない場合は、後段で元tokenごと破棄します
 		if( error != 0U) {
-			constexpr auto STAGE = static_cast<std::uint32_t>(
-				SystemInfDiagnosticStage::
-					WIFI_FILTER_BINDING) ;	// フィルター観測不成立の固定段階です
+			const auto stage = static_cast<std::uint32_t>(
+				plan->pciBridgeFilterService_.empty()
+					? SystemInfDiagnosticStage::WIFI_FILTER_BINDING
+					: SystemInfDiagnosticStage::HARDWARE) ;	// フィルター観測不成立の固定段階です
 			// 任意の診断出力に端末の実値を含めません
 			if( diagnosticStage) {
-				diagnosticStage->stage = STAGE ;
+				diagnosticStage->stage = stage ;
 			}
 
-			error = bindingFailure( diagnosticStage, error, InfBindingReject::DEPENDENCY, STAGE) ;
+			error = bindingFailure( diagnosticStage, error, InfBindingReject::DEPENDENCY, stage) ;
 		}
 	}
 
@@ -10746,7 +12356,9 @@ NativeError DriverStoreProvider::revalidateRequiredInfInstallBinding(
 	   fresh->systemFiles_ != plan->systemFiles_ || fresh->systemEffects_ != plan->systemEffects_ ||
 	   fresh->systemServices_ != plan->systemServices_ ||
 	   fresh->replacesWifiBusUpperFilters_ != plan->replacesWifiBusUpperFilters_ ||
-	   fresh->replacesWifiBusUpperFilters_ != stored->second.wifiBusUpperFilters.has_value() ||
+	   fresh->pciBridgeFilterService_ != plan->pciBridgeFilterService_ ||
+	   (fresh->replacesWifiBusUpperFilters_ || !fresh->pciBridgeFilterService_.empty()) !=
+		   stored->second.deviceUpperFilters.has_value() ||
 	   fresh->storageEffects_ != plan->storageEffects_ ||
 	   fresh->stageOnlyImportOrdinals_ != plan->stageOnlyImportOrdinals_ ||
 	   fresh->delayedRegistration_ != plan->delayedRegistration_) {
@@ -10760,11 +12372,12 @@ NativeError DriverStoreProvider::revalidateRequiredInfInstallBinding(
 	}
 
 	// 同一の端末と元バイトを資格の発行時と変更の直前で独立に観測します
-	if( stored->second.wifiBusUpperFilters) {
+	if( stored->second.deviceUpperFilters) {
 		MtdHandlerProperty current ;	// 同元端末の新しい読み取り値です
-		error = readSelectedWifiBusUpperFilters( stored->second.device.deviceInstanceId, current) ;
+		error = readSelectedUpperFilters( stored->second.device.deviceInstanceId,
+										 plan->pciBridgeFilterService_, current) ;
 		// 空と不在の間の変化も含め、元観測の差を許可済みへ変換しません
-		if( error != 0U || current != *stored->second.wifiBusUpperFilters) {
+		if( error != 0U || current != *stored->second.deviceUpperFilters) {
 			return error != 0U ? error : nativeErrorFromWin32( ERROR_RETRY) ;
 		}
 	}
@@ -10987,10 +12600,13 @@ NativeError DriverStoreProvider::installBoundRequiredInfPlan(
 		// 同issuerの元端末と全作用です
 		officialInfInstallBindings_.at( binding.token) ;
 	const auto qualification = bound.storageQualification ;	// 同issuerの不変storage資格です
-	const bool wifiBus =
-		// 同じ端末の置換前の値を保持しています
-		bound.wifiBusUpperFilters.has_value() ;
-	const bool singleHardwareId = !bound.requiredHardwareId.empty() ;	// 従来の完全IDを要求するかです
+	const bool changesUpperFilters =
+		// 同じ端末の変更前の値を保持しています
+		bound.deviceUpperFilters.has_value() ;
+	const bool addsPciFilter =
+		!plan->pciBridgeFilterService_.empty() ;	// 追記では登録後の元INF・CAT・SYSも照合します
+	const bool singleHardwareId =
+		!bound.requiredHardwareId.empty() ;	// 元属性へ単一のIDを照合する条件です
 	const bool hardwareScoped =
 		singleHardwareId || bound.requiresFirmwareAuthorization ;	// 元署名レコードの端末条件です
 	// 再確認を必要とする元ストレージ作用は単一の判定を使う
@@ -11013,13 +12629,13 @@ NativeError DriverStoreProvider::installBoundRequiredInfPlan(
 	NativeError					  displayEventError{} ;		// イベント取得不能は導入APIの元結果と分ける
 	DriverStorageReflectionResult storageReflection ;		// 同じOEM閉包を保持した指定適用直後の読取り
 	// 登録後に基本閉包を確認する場合も、元署名と期限を各変更の前に再検証します
-	if( (hardwareScoped || signedStorage || wifiBus || deferredCopyInf || display) &&
+	if( (hardwareScoped || signedStorage || changesUpperFilters || deferredCopyInf || display) &&
 	   !authorizationCheck) {
 		return static_cast<NativeError>( E_ACCESSDENIED) ;
 	}
 
 	// 登録先の閉包を読む方式は元索引で実行中の対象だけに限定する
-	if( checkStorageReflection || deferredCopyInf || display) {
+	if( checkStorageReflection || deferredCopyInf || display || addsPciFilter) {
 		// 保留中の候補や別操作の対象から共有サービスの変更を始めない
 		if( !installProofInventory_ || activeInstallOperation_ == 0U ||
 		   std::ranges::find( activeIndexDevices_, identity) == activeIndexDevices_.end()) {
@@ -11033,15 +12649,14 @@ NativeError DriverStoreProvider::installBoundRequiredInfPlan(
 	}
 
 	const std::function<NativeError()> hardwareAuthorization = [&]() {
-		return authorizeScopedHardwareDevice( bound.device.deviceInstanceId,
-											 bound.requiredHardwareId, authorizationCheck) ;
+		return authorizeBoundIndexDevice( bound, authorizationCheck) ;
 	} ; // 必要roleの変更前にも同じ元親と期限を再確認します
 	const auto *hardwareBoundary =
 		singleHardwareId ? &hardwareAuthorization
 		: (bound.requiresFirmwareAuthorization || signedStorage || deferredCopyInf || display)
 			? &authorizationCheck
 			: nullptr ;	// 各役割の変更前に同じ端末と群を照合します
-	const std::function<NativeError()> wifiStageAuthorization = [&]() {
+	const std::function<NativeError()> filterStageAuthorization = [&]() {
 		const auto authorized = hardwareBoundary
 									? (*hardwareBoundary)()
 									: authorizationCheck() ;	// 元署名と対象の再照合結果です
@@ -11059,11 +12674,11 @@ NativeError DriverStoreProvider::installBoundRequiredInfPlan(
 		return authorizeDisplayInfMutation( session, identity, inspection, plan, binding,
 										   displayOperation, *hardwareBoundary) ;
 	} ;
-	const auto *stageBoundary = display ? &displayStageAuthorization
-								: (auxiliaryStorage || singleBootStorage)
-									? &storageStageAuthorization
-								: wifiBus ? &wifiStageAuthorization
-										  : hardwareBoundary ;	// base適用前の各登録にだけ渡します
+	const auto *stageBoundary =
+		display									  ? &displayStageAuthorization
+		: (auxiliaryStorage || singleBootStorage) ? &storageStageAuthorization
+		: changesUpperFilters					  ? &filterStageAuthorization
+							  : hardwareBoundary ;	// base適用前の各登録にだけ渡します
 	roles.resize( plan->members_.size() + 1U) ;
 	roles.front().role	  = DriverPlanRole::BASE_DRIVER ;
 	roles.front().ordinal = 1U ;
@@ -11216,10 +12831,10 @@ NativeError DriverStoreProvider::installBoundRequiredInfPlan(
 		session, identity, *inspection.workspace, inspection.closure.packages.front(), binding,
 		parentWindowNative, rebootRequired, &roles.front().installDiagnosticMissing, mtdFiles.get(),
 		mtd ? &mtdResult : nullptr,
-		mtd || hardwareScoped || signedStorage || wifiBus || deferredCopyInf || display
+		mtd || hardwareScoped || signedStorage || changesUpperFilters || deferredCopyInf || display
 			? &authorizationCheck
 			: nullptr,
-		nullptr, wifiBus ? &inspection : nullptr,
+		nullptr, changesUpperFilters ? &inspection : nullptr,
 		checkStorageReflection ? &storageReflection : nullptr,
 		deferredCopyInf ? &inspection : nullptr, display ? &inspection : nullptr) ;
 	// MTDの部分copy結果を既詳細へ反映します
@@ -11552,6 +13167,18 @@ NativeError DriverStoreProvider::revalidateOfficialInfInstallBinding(
 	const auto *declarative	 = record.declarativeQualification.get() ;		// 独自クラスの発行時の元選択
 	const auto *scoped		 = record.scopedQualification.get() ;			// 公式範囲の発行時の元選択です
 	const bool	storageModel = !record.candidate.modelsSection.empty() ;	// WiXで固定した元選択だけ
+	const bool	signedModelSelection =
+		!record.publishedModelsSection.empty() ;	// 同元署名の選択制約です
+	// 元署名の具体的な選択を他の資格や初回導入へ流用しません
+	if( signedModelSelection &&
+	   (storageModel || record.storageQualification || declarative || scoped ||
+		record.requiresFirmwareAuthorization || record.device.noDriver ||
+		record.requiredHardwareId.empty() ||
+		(!package.classGuid.empty() && normalizeIdentifier( package.classGuid) !=
+										   normalizeIdentifier( record.device.nativeClassGuid)))) {
+		return E_ACCESSDENIED ;
+	}
+
 	// 公式範囲のトークンが現在も同じ所有者・scan・元INFを指すことを確認します
 	if( scoped && (scoped->owner != this || scoped->session != scanSessionId ||
 				  scoped->deviceIdentity != deviceIdentity || !ownsInstallDevice( deviceIdentity) ||
@@ -11593,6 +13220,7 @@ NativeError DriverStoreProvider::revalidateOfficialInfInstallBinding(
 	   binding.candidateProvider != record.candidate.provider ||
 	   binding.candidateVersion != record.candidate.version ||
 	   binding.candidateDate != record.candidate.date ||
+	   binding.replacesWindowsInboxDriver != !record.device.currentInboxSection.empty() ||
 	   !officialRankAuditsEqual( binding.rankAudit, record.rankAudit)) {
 		return static_cast<NativeError>( E_INVALIDARG) ;
 	}
@@ -11664,8 +13292,9 @@ NativeError DriverStoreProvider::revalidateOfficialInfInstallBinding(
 	const NativeError			collectError = collectOfficialInfBindingState(
 		  instance->second, candidateInfPath, package, candidateVersion.value(),
 		  candidateDate.value(), deviceSnapshot, candidateSnapshot, currentRankAudit, nullptr,
-		  declarative ? &declarative->selected : nullptr,
-		  storageModel) ;	// 全状態のread-only再検証結果
+		  declarative ? &declarative->selected : nullptr, storageModel,
+		  signedModelSelection ? std::wstring_view{record.requiredHardwareId} : std::wstring_view{},
+		  binding.replacesWindowsInboxDriver) ;	// 全状態のread-only再検証結果
 	// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す
 	if( collectError != 0) {
 		return collectError ;
@@ -11715,6 +13344,40 @@ NativeError DriverStoreProvider::revalidateOfficialInfInstallBinding(
 	   currentRankAudit.decision != OfficialDriverRankDecision::APPLICABLE ||
 	   !officialRankAuditsEqual( record.rankAudit, currentRankAudit)) {
 		return nativeErrorFromWin32( ERROR_RETRY) ;
+	}
+
+	// 同梱置換へ合意したtokenは、現用ノードの同梱属性や提供者・順位を失った場合に再利用しません
+	if( binding.replacesWindowsInboxDriver &&
+	   (!deviceSnapshot.currentInboxNode ||
+		deviceSnapshot.currentInboxNode->section != record.device.currentInboxSection ||
+		deviceSnapshot.currentInboxNode->dateTicks != record.device.currentInboxDateTicks ||
+		deviceSnapshot.currentInboxNode->provider ==
+			normalizeIdentifier( candidateSnapshot.provider) ||
+		deviceSnapshot.currentInboxNode->rank != currentRankAudit.currentRank ||
+		candidateSnapshot.rank >= deviceSnapshot.currentInboxNode->rank)) {
+		return nativeErrorFromWin32( ERROR_RETRY) ;
+	}
+
+	// 正常なrankと候補の再読取り後も元の端末属性と元Modelsが残ることを確認します
+	if( signedModelSelection) {
+		const auto error =
+			record.indexCompatible
+				? reobserveIndexCatalogCompatibleId( issuedIndexContext_, record.deviceIdentity,
+													record.requiredHardwareId,
+													record.device.nativeClassGuid)
+				: 0U ;	// 互換属性は同じクラスの端末に限定します
+		// 同じ属性を確認できない場合は導入を止めます
+		if( error != 0U) {
+			return error ;
+		}
+
+		const auto modelsError = verifyOfficialCatalogInfModelSelection(
+			workspace, package, record.publishedModelsSection, candidateSnapshot.sectionName,
+			candidateSnapshot.modelIds) ;	// 保存した同じ元節から再選択を確認します
+		// 同じ元節・行が成立しない場合は導入を止めます
+		if( modelsError != 0U) {
+			return modelsError ;
+		}
 	}
 
 	// WiXの主IDを同じpresent端末の完全HardwareIdsと元署名付きINFに再照合する
@@ -11955,7 +13618,12 @@ NativeError DriverStoreProvider::stageOfficialInfPackage(
 	// 元ファイルの保持を確認した後、登録や既登録の再使用を確定する直前に元権限を検査します
 	if( scoped) {
 		// 実際に登録する元INFのハッシュが検査した導入作用に一致することを確認します
-		if( registration.sourceSha256() != scopedQualification->effects.infSha256) {
+		const auto &originalHash =
+			scopedQualification->observed.storeComponent
+				? scopedQualification->observed.storeComponent->candidateSha256
+				: scopedQualification->effects.infSha256 ;	// 元選択の全INFです
+		// 元の署名付きINFと登録直前の実体が変わった場合は登録を止めます
+		if( registration.sourceSha256() != originalHash) {
 			return static_cast<NativeError>( TRUST_E_BAD_DIGEST) ;
 		}
 
@@ -12095,7 +13763,7 @@ NativeError DriverStoreProvider::installBoundOfficialInf( const ScanSessionId	 s
  * @param[out] mtdResult MTDのcopy部分作用です。旧経路はnullです
  * @param[in] authorizationCheck 同原署名recordと実UTCの同期再検証です。対象限定、対応storageと独自クラスで必須です
  * @param[in] declarativeSource 独自クラスの署名確認済み元閉包です。従来経路はnullです
- * @param[in] wifiSource この端末のフィルターを置換する元内容の同期中の借用です。それ以外はnullです
+ * @param[in] filterSource 同じ端末へフィルター置換又は追記を行う元内容です。他経路はnullです
  * @param[out] storageReflection 自動起動補助または単一起動の事後観測。指定適用成功時に記録し、他の経路はnull
  * @param[in] copyInfSource 付随INFの不在を確認した基本INFと元CAT・必須ファイル。他の経路はnull
  * @param[in] displaySource 現用所有を照合する同じDisplay基本INFの元閉包。他の経路ではnull
@@ -12109,7 +13777,7 @@ NativeError DriverStoreProvider::installBoundOfficialInfImpl(
 	const OfficialInfInstallBinding &binding, const std::uintptr_t parentWindowNative,
 	bool &rebootRequired, bool *diagnosticMissing, MtdSharedFileOperation *mtdFiles,
 	MtdQueueResult *mtdResult, const std::function<NativeError()> *authorizationCheck,
-	const CommonInfInspection *declarativeSource, const CommonInfInspection *wifiSource,
+	const CommonInfInspection *declarativeSource, const CommonInfInspection *filterSource,
 	DriverStorageReflectionResult *storageReflection, const CommonInfInspection *copyInfSource,
 	const CommonInfInspection *displaySource) const
 {
@@ -12167,7 +13835,7 @@ NativeError DriverStoreProvider::installBoundOfficialInfImpl(
 		 displaySource->workspace.get() != &workspace ||
 		 displaySource->closure.packages.size() != 1U ||
 		 &displaySource->closure.packages.front() != &package ||
-		 (copyInfSource && copyInfSource != displaySource) || wifiSource || declarativeSource ||
+		 (copyInfSource && copyInfSource != displaySource) || filterSource || declarativeSource ||
 		 record.storageQualification || record.scopedQualification))) {
 		return static_cast<NativeError>( E_ACCESSDENIED) ;
 	}
@@ -12189,12 +13857,29 @@ NativeError DriverStoreProvider::installBoundOfficialInfImpl(
 		return static_cast<NativeError>( E_ACCESSDENIED) ;
 	}
 
-	// 元選択と同じ仮想Wi-Fiバスの元内容でだけ専用の再照合を行います
-	if( record.wifiBusUpperFilters.has_value() != (wifiSource != nullptr) ||
-	   (wifiSource &&
-		(!authorizationCheck || !record.requiredPlan || wifiSource->workspace.get() != &workspace ||
-		 wifiSource->closure.packages.empty() ||
-		 &wifiSource->closure.packages.front() != &package))) {
+	// 上位フィルターを変える場合は同じ選択と元内容でだけ再照合を行います
+	if( record.deviceUpperFilters.has_value() != (filterSource != nullptr) ||
+	   (filterSource &&
+		(!authorizationCheck || !record.requiredPlan ||
+		 filterSource->workspace.get() != &workspace || filterSource->closure.packages.empty() ||
+		 &filterSource->closure.packages.front() != &package))) {
+		return static_cast<NativeError>( E_ACCESSDENIED) ;
+	}
+
+	// 元計画でPCIブリッジにフィルターを追記する場合だけ資格の再検証を使います
+	const bool addsPciFilter =
+		record.requiredPlan && !record.requiredPlan->pciBridgeFilterService_.empty() ;
+	const auto pciOperation =
+		addsPciFilter ? activeInstallOperation_ : 0U ;	// 元選択の実行中操作です
+	// PCIへの追記は元の署名用途と同じ操作で登録閉包を固定できる場合に限ります
+	if( addsPciFilter &&
+	   (!filterSource || !record.requiresInboxReplacement || !binding.replacesWindowsInboxDriver ||
+		!driverStore.storageStoreLocation || !installProofInventory_ ||
+		installProofInventory_ != indexInventory_ || pciOperation == 0U ||
+		std::ranges::find( activeIndexDevices_, deviceIdentity) == activeIndexDevices_.end() ||
+		filterSource->scanSessionId != scanSessionId ||
+		filterSource->closure.packages.size() != 1U || copyInfSource || declarativeSource ||
+		record.storageQualification || record.scopedQualification)) {
 		return static_cast<NativeError>( E_ACCESSDENIED) ;
 	}
 
@@ -12206,7 +13891,8 @@ NativeError DriverStoreProvider::installBoundOfficialInfImpl(
 		return static_cast<NativeError>( E_ACCESSDENIED) ;
 	}
 
-	const bool singleHardwareId = !record.requiredHardwareId.empty() ;	// 従来の単一IDの条件です
+	const bool singleHardwareId =
+		!record.requiredHardwareId.empty() ;	// 元属性へ単一のIDを照合する条件です
 	const bool hardwareScoped =
 		singleHardwareId || record.requiresFirmwareAuthorization ;	// 元署名の公式対象を持つ記録です
 	// 最終適用でも元署名レコードの再確認を要するストレージ資格
@@ -12249,19 +13935,26 @@ NativeError DriverStoreProvider::installBoundOfficialInfImpl(
 	}
 
 	const std::function<NativeError()> hardwareAuthorization = [&]() {
-		return authorizeScopedHardwareDevice( record.device.deviceInstanceId,
-											 record.requiredHardwareId, *authorizationCheck) ;
-	} ; // 実際の登録と適用の直前に現在のHardwareIdsも照合します
+		return authorizeBoundIndexDevice( record, *authorizationCheck) ;
+	} ; // 実際の登録と適用の直前に元の端末属性を照合します
 	const auto *baseAuthorization =
 		singleHardwareId && !scoped
 			? &hardwareAuthorization
 			: authorizationCheck ;	// ファームウェア群は元承認に結ぶ同期検査で判定します
-	const std::function<NativeError()> wifiAuthorization = [&]() {
+	const std::function<NativeError()> filterAuthorization = [&]() {
+		// PCIの作用と現在値を読み直し、最後に元署名と期限を確認します
+		if( addsPciFilter) {
+			// 同一のPCI候補の現在資格に対する読取り診断です
+			const auto fresh = revalidateRequiredInfInstallBinding(
+				scanSessionId, deviceIdentity, *filterSource, record.requiredPlan, binding) ;
+			return fresh != 0U ? fresh : (*baseAuthorization)() ;
+		}
+
 		const auto authorized = (*baseAuthorization)() ;	// 現在も有効な元署名と端末条件です
-		return authorized != 0U
-				   ? authorized
-				   : revalidateRequiredInfInstallBinding( scanSessionId, deviceIdentity, *wifiSource,
-														 record.requiredPlan, binding) ;
+		return authorized != 0U ? authorized
+								: revalidateRequiredInfInstallBinding( scanSessionId, deviceIdentity,
+																	  *filterSource,
+																	  record.requiredPlan, binding) ;
 	} ; // 元署名と内容のほか、同じサービスと端末の原値を再検査します
 	const bool nativeSourceCopyInf =
 		copyInfSource &&
@@ -12288,7 +13981,7 @@ NativeError DriverStoreProvider::installBoundOfficialInfImpl(
 	const auto *boundaryAuthorization =
 		display									  ? &displayAuthorization
 		: (auxiliaryStorage || singleBootStorage) ? &storageAuthorization
-		: wifiSource							  ? &wifiAuthorization
+		: filterSource							  ? &filterAuthorization
 		: nativeSourceCopyInf					  ? &copyInfAuthorization
 							  : baseAuthorization ;	// 登録と適用が共有する同期検査です
 	// 同recordがMTD指定経路を要求するかの判定です
@@ -12372,10 +14065,12 @@ NativeError DriverStoreProvider::installBoundOfficialInfImpl(
 		return nativeError ;
 	}
 
-	const auto *requiredBaseSource =
-		displaySource ? displaySource : copyInfSource ;	// 同じ基本INFだけを保持する元閉包
+	const auto *requiredBaseSource = displaySource ? displaySource
+									 : addsPciFilter
+										 ? filterSource
+										 : copyInfSource ;	// 同じ基本INFだけを保持する元閉包
 	// 元閉包からファイルを使う導入方式の保持条件
-	const bool verifyStorePackage =
+	const bool	verifyStorePackage =
 		verifyStorageClosure || declarativeSource || scoped || requiredBaseSource ;
 	RegisteredDriverStorePackage storePackage ;	// 配置された元閉包を実適用の完了まで保持する
 	// 同じINFの別パッケージを元選択の実閉包へ結びません
@@ -12401,7 +14096,8 @@ NativeError DriverStoreProvider::installBoundOfficialInfImpl(
 											  verifyStorageClosure
 												  ? driverStore.storageStoreLocation
 												  : driverStore.declarativeClass->storeLocation} ;
-		nativeError = storePackage.pin( stagedInfPath, package, entries, lookup) ;
+		nativeError = storePackage.pin( stagedInfPath, package, entries, lookup,
+									   scoped && scoped->observed.storeComponent.has_value()) ;
 		// 元CATまたは元ファイルとの不一致を実適用へ持ち込みません
 		if( nativeError != 0U) {
 			return nativeError ;
@@ -12443,7 +14139,7 @@ NativeError DriverStoreProvider::installBoundOfficialInfImpl(
 	}
 
 	// 実デバイスの現在クラスが元選択と異なる場合は指定導入を中断します
-	if( scoped && !IsEqualGUID( device.ClassGuid, stagedClass)) {
+	if( (scoped || addsPciFilter) && !IsEqualGUID( device.ClassGuid, stagedClass)) {
 		return nativeErrorFromWin32( ERROR_RETRY) ;
 	}
 
@@ -12959,7 +14655,7 @@ NativeError DriverStoreProvider::installBoundOfficialInfImpl(
 	}
 
 	// 同梱依存を必要とする公式選択の現在作用を適用直前に照合します
-	if( scoped && scoped->wifiBus) {
+	if( scoped && (scoped->wifiBus || scoped->observed.storeComponent)) {
 		ScopedInfObservation current ;	// 元実選択と現在の同梱作用を確認する再観測です
 		nativeError = reobserveScopedInfInstallQualification( *scoped, current) ;
 		// Store検証後に同梱INFやサービスが変わった場合は実適用を中止します
@@ -12968,7 +14664,17 @@ NativeError DriverStoreProvider::installBoundOfficialInfImpl(
 		}
 	}
 
-	// 時間のかかる現在状態の確認後に、元承認と有効期限をもう一度照合します
+	// 互換属性と同梱置換では登録後の元選択を適用直前にも再確認します
+	if( record.indexCompatible || binding.replacesWindowsInboxDriver) {
+		nativeError = revalidateOfficialInfInstallBinding( scanSessionId, deviceIdentity, workspace,
+														  package, binding) ;
+		// 登録後に元観測、現用の順位、元選択のいずれかが変わっていれば実適用を止めます
+		if( nativeError != 0U) {
+			return nativeError ;
+		}
+	}
+
+	// 現在の照合が成立してから元署名と期限を再確認します
 	if( boundaryAuthorization) {
 		nativeError = (*boundaryAuthorization)() ;
 		// 配置まで進んでいても期限切れや拘束の変化があれば実適用を止めます
@@ -12990,17 +14696,29 @@ NativeError DriverStoreProvider::installBoundOfficialInfImpl(
 		return E_ACCESSDENIED ;
 	}
 
+	// 登録前と同じ元索引と同じ利用者操作に属する端末だけに追記を行います
+	if( addsPciFilter &&
+	   (pciOperation != activeInstallOperation_ || !installProofInventory_ ||
+		installProofInventory_ != indexInventory_ ||
+		std::ranges::find( activeIndexDevices_, deviceIdentity) == activeIndexDevices_.end())) {
+		return E_ACCESSDENIED ;
+	}
+
 	// 実際に指定導入する同じdevnodeの値を直前に読み、元選択の全バイトに照合します
 	const auto *upperFilters =
 		scoped && scoped->wifiBus
 			? &scoped->wifiBus->upperFilters
-			: (record.wifiBusUpperFilters ? &*record.wifiBusUpperFilters
-										  : nullptr) ;	// 同じ端末資格のフィルターだけです
+			: (record.deviceUpperFilters ? &*record.deviceUpperFilters
+										 : nullptr) ;	// 同じ端末資格のフィルターだけです
 	// 上位フィルターを対象にした計画では同じデバイスの現在値を再確認します
 	if( upperFilters) {
 		MtdHandlerProperty current ;	// 実適用の対象そのものから観測する現在値です
-		nativeError = observeWifiBusUpperFilters( devices.get(), device,
-												 driverStore.inventory.property, current) ;
+		nativeError = addsPciFilter
+						  ? observePciBridgeUpperFilters(
+								devices.get(), device, driverStore.inventory.property,
+								record.requiredPlan->pciBridgeFilterService_, current)
+						  : observeWifiBusUpperFilters( devices.get(), device,
+													   driverStore.inventory.property, current) ;
 		// 別フィルターの追加や、型と元値の変化があればWindowsの適用を呼びません
 		if( nativeError != 0U || current != *upperFilters) {
 			return nativeError != 0U ? nativeError : nativeErrorFromWin32( ERROR_RETRY) ;

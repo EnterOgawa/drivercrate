@@ -2,7 +2,7 @@
 /**
  * @file signed_index_records.cpp
  * @brief 共通strict文法で署名済み配布recordの原byteと元申告を検査します
- * @version 01.27.00
+ * @version 01.43.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -52,6 +52,23 @@
  * Ver.01.26.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
  * Ver.01.26.02 Shunji Ogawa  2026/11/26  元配布条件と追加欄の各要素を前置契約で説明
  * Ver.01.27.00 Shunji Ogawa  2026/11/27  二段リンク規約を旧公開本文と分離
+ * Ver.01.28.00 Shunji Ogawa  2026/11/28  v2の公式Catalog追加欄を構造と行別期限で検査
+ * Ver.01.29.00 Shunji Ogawa  2026/11/28  公式Catalog公開欄の元配布証拠と全対象を検査
+ * Ver.01.30.00 Shunji Ogawa  2026/11/28  公式対象の完全性を公開候補の期限選別にも共通化
+ * Ver.01.31.00 Shunji Ogawa  2026/11/29  認証済み追加欄の公式Catalog公開用途を元発行時点で検査
+ * Ver.01.32.00 Shunji Ogawa  2026/11/29  親索引に結合した二段リンク規約の専用本文を検査
+ * Ver.01.33.00 Shunji Ogawa  2026/11/29  元収集の二段リンク規約を選び署名前と端末で本文検査を共通化
+ * Ver.01.34.00 Shunji Ogawa  2026/11/29  二段リンク規約索引の署名前に全行の現在の元期限を照合
+ * Ver.01.35.00 Shunji Ogawa  2026/11/29  予約再開時に検証済み全行の最短元期限を返す
+ * Ver.01.36.00 Shunji Ogawa  2026/11/29  親索引と公式Catalogの別配布本文を共通検査へ結ぶ
+ * Ver.01.37.00 Shunji Ogawa  2026/11/29  公式Catalogの別配布を認証済みの全領域と照合
+ * Ver.01.37.01 Shunji Ogawa  2026/11/29  Catalog別配布の親子の実圧縮長を共通上限へ照合
+ * Ver.01.38.00 Shunji Ogawa  2026/11/29  署名前と端末でCatalog別配布の合算容量と競合検査を共有
+ * Ver.01.39.00 Shunji Ogawa  2026/12/02  配置付きSFXの原v2行と閉形式の配置を専用署名領域に結合
+ * Ver.01.40.00 Shunji Ogawa  2026/12/02  配置付きSFXを既存の全索引領域と合算して検査
+ * Ver.01.41.00 Shunji Ogawa  2026/12/02  配置付きSFXの発行前検査を全領域と元期限へ結合
+ * Ver.01.42.00 Shunji Ogawa  2026/12/02  照合済みの元配置をUTF-8のまま保持
+ * Ver.01.43.00 Shunji Ogawa  2026/12/04  合成前の二行を既存Catalog対象の競合検査へ渡す
  * </pre>
  *
  * @note 元申告を型付きで保持するだけで、公式性・適合・取得・導入を実証しません
@@ -60,9 +77,11 @@
  */
 //------------------------------------------------------------------------------
 #include "platform/signed_index_records.h"
+#include "platform/signed_index_asus_model_zip.h"
 #include "platform/signed_index_codec_internal.h"
 #include "platform/client_min_build_scope.h"
 #include "platform/official_download_workspace.h"
+#include "platform/official_driver_closure.h"
 #include "platform/server_index_scope.h"
 
 #include <algorithm>
@@ -74,6 +93,7 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 #include <windows.h>
 
 #include "platform/official_file_verifier.h"
@@ -81,6 +101,7 @@
 #include "platform/official_html_terms.h"
 #include "platform/signed_index_json_internal.h"
 #include "platform/signed_index_acquisition_descriptor_internal.h"
+#include "platform/signed_index_manifest_internal.h"
 
 namespace drivercrate {
 namespace {
@@ -1749,7 +1770,13 @@ enum class RecordArea {
 	/// 従来のDC欄です
 	SUPPLEMENT,
 	/// 公式ModelsのDM欄です
-	SCOPED_MODELS
+	SCOPED_MODELS,
+	/// 親v2に結合した二段リンク規約の専用本文です
+	LINKED_TERMS,
+	/// 親v2に結合した公式Catalogの別配布本文です
+	CATALOG_OVERFLOW,
+	/// 親v2に結合した配置付きSFXの専用本文です
+	COPY_INF
 } ;
 
 //------------------------------------------------------------------------------
@@ -1766,7 +1793,12 @@ enum class RecordArea {
 												 const IndexManifestData &manifest,
 												 const RecordArea		  area)
 {
-	const bool supplement	= area == RecordArea::SUPPLEMENT ;		// DCだけの対象条件に使用します
+	const bool linkedTerms =
+		// 二段リンク規約の原申告を読める用途です
+		area == RecordArea::LINKED_TERMS ;
+	const bool supplement =
+		// 追加領域で使う原表記です
+		area == RecordArea::SUPPLEMENT || area == RecordArea::CATALOG_OVERFLOW || linkedTerms ;
 	const bool scopedModels = area == RecordArea::SCOPED_MODELS ;	// DM固有の原証拠参照です
 	constexpr std::array<std::string_view, 21U> FIELDS{
 		"schema",
@@ -2069,6 +2101,76 @@ enum class RecordArea {
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 専用entryの配置と署名者を、元v2行の固定配布と基本INFに結ぶ
+ * @param[in,out] record 同じentryの原ハッシュで照合した元v2行
+ * @param[in] placementBase64 同じ領域の元配置バイト
+ * @param[in] publisher 元SFXの期待Authenticode署名者
+ * @throws Failure 元の配布・対象・規約又は配置が不一致です
+ * @note 閉形式と元SFXを検査し、次世代への引継ぎ用に原UTF-8も保持する
+ */
+//------------------------------------------------------------------------------
+void bindCopyInfEntry( IndexDistributionRecord &record, const std::string_view placementBase64,
+					  std::string publisher)
+{
+	constexpr std::size_t PLACEMENT_BYTES = 32U * 1024U ;	// 閉形式の元配置の原バイト上限
+	const auto			  bytes			  = signed_index_json::decodeBase64(
+		 placementBase64, PLACEMENT_BYTES, IndexRecordsStatus::INVALID_EVIDENCE,
+		 IndexRecordsStatus::INVALID_BASE64) ;						// 配置の元UTF-8
+	std::string originalPlacement( bytes.begin(), bytes.end()) ;	// 元配置のUTF-8を正規化せず保持
+	auto		placement = signed_index_acquisition::readCopyInfPlacementValue(
+		   originalPlacement) ;									// 元SFXに結ぶ有限配置
+	const auto &identity = record.publishedIdentityEvidence ;	// 同じ元v2行の基本INFと全Models
+	const auto &package	 = record.packageEvidence ;				// 同じ元v2行の配布原バイトの実測値
+	std::string originalHex ;									// 配置codecで検査済みのASCII小文字16進表記
+	originalHex.reserve( placement.archiveSha256.size()) ;
+	// 固定hex64の各文字を同じASCII値のまま変換する
+	for( const wchar_t character : placement.archiveSha256) {
+		originalHex.push_back( static_cast<char>( character)) ;
+	}
+
+	const auto originalHash =
+		// 元SFXの原値
+		decodeHash( originalHex, IndexRecordsStatus::INVALID_EVIDENCE) ;
+	// 元行で安全なASCII相対パスを確認済みなので、区切りだけを配置の表現に揃える
+	std::wstring root{identity.infIdentity.begin(), identity.infIdentity.end()} ;	// 元v2行の基本INF
+	std::ranges::replace( root, L'/', L'\\') ;
+	require( record.recordSchemaVersion == 2U && record.acquisitionDescriptor &&
+				record.inspectionStage == IndexInspectionStage::CONTENT_INSPECTED &&
+				record.architecture.value == IndexArchitecture::X64 &&
+				(record.targetOs.value == IndexTargetOs::WINDOWS_10 ||
+				 record.targetOs.value == IndexTargetOs::WINDOWS_11) &&
+				record.driverKind.value == IndexDriverKind::NORMAL_DRIVER &&
+				record.acquisition.value == IndexAcquisitionKind::STANDARD_INF_ARCHIVE &&
+				identity.state == IndexEvidenceState::PUBLISHED &&
+				identity.kind == IndexIdentityEvidenceKind::INF &&
+				identity.nestedArchiveIdentity.empty() && root == placement.rootInf &&
+				package.calculatedHash.sha256 == originalHash && package.size.value &&
+				validText( publisher),
+			IndexRecordsStatus::INVALID_EVIDENCE) ;
+	require( std::ranges::any_of( identity.pnpIds,
+								[]( const auto &id) {
+									// 完全Hardware IDを持つ元Modelsだけを専用照合へ渡す
+									return id.kind == IndexPnpIdKind::HARDWARE ;
+								}),
+			IndexRecordsStatus::INVALID_EVIDENCE) ;
+	const auto &descriptor = *record.acquisitionDescriptor ;	// 元SFXの取得方法と規約
+	const auto &terms	   = descriptor.terms ;					// 原配布への同意が必要な通常の独立規約
+	require( descriptor.state == IndexDescriptorState::KNOWN && descriptor.publisher.value &&
+				descriptor.format == IndexPayloadFormat::SEVEN_ZIP_SFX &&
+				descriptor.route.size() == 1U && *package.size.value == descriptor.maximumBytes &&
+				!descriptor.anonymousCdn && !descriptor.resourceContent &&
+				terms.state == IndexTermsState::ACCEPTANCE_REQUIRED &&
+				terms.revisionKind == IndexTermsRevisionKind::VENDOR_LITERAL &&
+				!terms.archiveNotice && terms.textDocument && terms.textDocument->htmlExtraction &&
+				terms.textDocument->htmlExtraction->profile == "STATIC_HTML_SECTION_V1",
+			IndexRecordsStatus::INVALID_EVIDENCE) ;
+	record.copyInfEvidence = std::make_shared<const IndexCopyInfEvidence>(
+		IndexCopyInfEvidence{std::make_shared<const OfficialCopyInfPlacement>( std::move( placement)),
+							 std::move( publisher), std::move( originalPlacement)}) ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 一entryを厳格base64／原hashへ結合してからrecord schemaを読みます
  * @param[in,out] reader Index原byteの共通reader
  * @param[in,out] totalBytes Decode原record合計byte数。上限内でだけ加算します
@@ -2083,11 +2185,21 @@ enum class RecordArea {
 {
 	constexpr std::array<std::string_view, 2U> FIELDS{"recordBytesBase64",
 													  "recordSha256"} ;	// 必須field
-	std::array<std::string, 2U>				   values ;					// 原base64と申告hash
-	// Decoderへ進む前にもencoded実byte枠を守る同期handler
-	reader.object( FIELDS, [&]( const std::size_t field) {
-		values[field] = reader.text( field == 0U ? RECORD_BASE64_MAX_BYTES : 64U) ;
-	}) ;
+	constexpr std::array<std::string_view, 4U> COPY_INF_FIELDS{
+		"recordBytesBase64", "recordSha256", "copyInfPlacementBytesBase64",
+		"executablePublisher"} ;	// 専用の閉field
+	constexpr std::array<std::size_t, 4U> LIMITS{
+		RECORD_BASE64_MAX_BYTES, 64U, ((32U * 1024U + 2U) / 3U) * 4U, 128U} ;	// 各原文字列の上限
+	std::array<std::string, 4U> values ;										// 原行、申告ハッシュ、専用配置、元SFX署名者
+	// 閉形式readerと借用出力に対し、同期読み取り中だけfield別上限を適用する
+	const auto read = [&]( const std::size_t field) { values[field] = reader.text( LIMITS[field]) ; } ;
+	// 既存領域は従来の二fieldを閉形式のまま受理する
+	if( area == RecordArea::COPY_INF) {
+		reader.object( COPY_INF_FIELDS, read) ;
+	} else {
+		reader.object( FIELDS, read) ;
+	}
+
 	const auto bytes = signed_index_json::decodeBase64(
 		values[0], INDEX_RECORD_MAX_BYTES, IndexRecordsStatus::RECORD_SIZE_LIMIT,
 		IndexRecordsStatus::INVALID_BASE64) ;	// 元順序のdecode結果
@@ -2098,7 +2210,13 @@ enum class RecordArea {
 	const auto	digest = hashRecord( raw) ;			// 原byteだけの実digest
 	require( digest == decodeHash( values[1], IndexRecordsStatus::INVALID_RECORD),
 			IndexRecordsStatus::RECORD_HASH_MISMATCH) ;
-	return readRecord( std::move( raw), digest, manifest, area) ;
+	auto record = readRecord( std::move( raw), digest, manifest, area) ;	// 原UTF-8に結合した元行
+	// 署名用途が専用の場合だけ、同じ元行に配置を追加する
+	if( area == RecordArea::COPY_INF) {
+		bindCopyInfEntry( record, values[2], std::move( values[3])) ;
+	}
+
+	return record ;
 }
 
 //------------------------------------------------------------------------------
@@ -2137,13 +2255,13 @@ bool isIndexHardwareScoped( const IndexDistributionRecord &record) noexcept
 /**
  * @brief 端末のHardwareIdsだけを照合する必要があるレコードを判定します
  * @param[in] record 認証済みの配布条件を保持する借用レコードです
- * @return 元Modelsの対象条件又は私有WiXの配布証拠がある場合trueです
+ * @return 元Modelsの対象条件、私有WiX、又は配置付きSFXの専用証拠がある場合trueです
  * @note 署名の確認や照合結果の発行は行いません
  */
 //------------------------------------------------------------------------------
 bool requiresExactIndexHardwareMatch( const IndexDistributionRecord &record) noexcept
 {
-	return record.wixContentEvidence || isIndexHardwareScoped( record) ;
+	return record.wixContentEvidence || record.copyInfEvidence || isIndexHardwareScoped( record) ;
 }
 
 //------------------------------------------------------------------------------
@@ -2624,13 +2742,17 @@ void bindScopedModelsProof( IndexDistributionRecord &record, const IndexRecordSo
 			}
 		}) ;
 		reader.finish() ;
-		// 本文、追加欄、公式Models専用欄の識別子と必須欄集合の照合結果
+		const bool linkedTerms = area == RecordArea::LINKED_TERMS ;	// 独立配布の署名用途です
+		// 各領域の識別子と必須欄集合の照合結果
 		const bool validSchema =
 			scopedModels
 				? fields == 31U && schema == "driver-index-records-scoped-models-v1"
-				: fields == 15U && (additional ? schema == "driver-index-records-supplement-v1"
-											   : schema == "driver-index-records-v1" ||
-													 schema == "driver-index-records-v2") ;
+				: fields == 15U &&
+					  (linkedTerms ? schema == "driver-index-linked-terms-records-v1"
+					   : area == RecordArea::COPY_INF ? schema == "driver-index-copyinf-records-v1"
+					   : additional ? schema == "driver-index-records-supplement-v1"
+									: schema == "driver-index-records-v1" ||
+										  schema == "driver-index-records-v2") ;
 		require( validSchema, IndexRecordsStatus::INVALID_INDEX) ;
 		require( generation == manifest.assetGeneration,
 				IndexRecordsStatus::ASSET_GENERATION_MISMATCH) ;
@@ -2847,12 +2969,14 @@ using CatalogAliasCore = std::tuple<IndexManifestSha256, std::string, std::strin
  * @brief 同じ配布物の対象・Modelsが他の行で上書きされないことを検査します
  * @param[in] base 同じassetの構造検査済み本文です
  * @param[in] additional 本文と重複する元配布対象を照合する追加レコードです
+ * @param[in] peer 追加レコードと同時に検証する別の署名領域です。不在時は空です
  * @throws Failure 同じ配布物・元INF・適用OSに異なる範囲又はModelsの順序があります
  * @throws std::bad_alloc 有限な比較値を確保できません
  */
 //------------------------------------------------------------------------------
 void validateScopedAliases( std::span<const IndexDistributionRecord> base,
-						   std::span<const IndexDistributionRecord> additional)
+						   std::span<const IndexDistributionRecord> additional,
+						   std::span<const IndexDistributionRecord> peer = {})
 {
 	/** @brief 同じZIPで保持する導入前確認と、その公式ページの原根拠です */
 	struct ArchiveCondition {
@@ -2906,79 +3030,84 @@ void validateScopedAliases( std::span<const IndexDistributionRecord> base,
 	std::map<CatalogAliasCore, std::map<std::pair<ServerIndexRelease, std::uint8_t>, Group>>
 		groups ;	// 元INFと適用OSの組です
 	// 追加欄の対象範囲を先に登録し、入力の順番による後勝ちを防ぎます
-	for( const auto &record : additional) {
-		const auto &device	= record.platformDeviceScope ;	// 機種別の元配布条件です
-		const auto &catalog = record.catalogHardwareScope ;	// Catalog更新の元配布条件です
-		const auto &archive = record.archiveHardwareScope ;	// 公式配布ZIPの元配布条件です
-		// 従来の追加レコードを新しい範囲に変換しません
-		if( !isIndexHardwareScoped( record)) {
-			continue ;
-		}
-
-		const auto core		= catalogAliasCore( record) ;		// 同じ物理配布物と元INFです
-		const auto platform = catalogAliasPlatform( record) ;	// 正規のOS範囲です
-		require( core && platform, archive  ? archiveConflict
-								  : device ? platformConflict
-										   : catalogConflict) ;
-		Scope scope ;	// 原配布条件を比較用に保持します
-		// 元月版の表URLが変わっても同じ機種・型番・対象を比較します
-		if( device) {
-			scope.model = pnpIdComparisonKey( device->model) ;
-			scope.machineTypes.insert( device->machineTypes.begin(), device->machineTypes.end()) ;
-			// 同じ版表記でも別群を併合せず、所属と元根拠を比較します
-			for( const auto &firmware : record.platformFirmwareGroups) {
-				scope.firmwareGroups.emplace(
-					std::set<std::string>{firmware.subsystemIds.begin(),
-										  firmware.subsystemIds.end()},
-					std::pair{firmware.versionLabel, firmware.evidenceUrl}) ;
+	for( const auto area : {additional, peer}) {
+		// 同じ配布物の照合を現在の追加領域に適用します
+		for( const auto &record : area) {
+			const auto &device	= record.platformDeviceScope ;	// 機種別の元配布条件です
+			const auto &catalog = record.catalogHardwareScope ;	// Catalog更新の元配布条件です
+			const auto &archive = record.archiveHardwareScope ;	// 公式配布ZIPの元配布条件です
+			// 従来の追加レコードを新しい範囲に変換しません
+			if( !isIndexHardwareScoped( record)) {
+				continue ;
 			}
-		}
-		// ZIPの利用者確認は配布ページ本文と原文の両方が同じ場合だけ再利用できます
-		else if( archive) {
-			const auto &items = record.acquisitionDescriptor->prerequisites.items ;	// 元の四条件です
-			const auto	confirmation =
-				std::ranges::find( items, IndexPrerequisiteKind::USER_CONFIRMATION,
-								  &IndexAcquisitionPrerequisite::kind) ;	// 同行の機器確認です
-			require( confirmation != items.end(), archiveConflict) ;
-			scope.archive =
-				ArchiveCondition{archive->pageUrl, archive->pageSha256, confirmation->description} ;
-		} else {
-			scope.detailsUrl = catalog->detailsUrl ;
-		}
 
-		// 原表の全対象を、元順序のまま持つ配布レコードと分けて比較します
-		for( const auto &id : archive  ? archive->hardwareIds
-							 : device ? device->packageHardwareIds
-									  : catalog->packageHardwareIds) {
-			scope.hardwareIds.insert( pnpIdComparisonKey( id)) ;
-		}
+			const auto core		= catalogAliasCore( record) ;		// 同じ物理配布物と元INFです
+			const auto platform = catalogAliasPlatform( record) ;	// 正規のOS範囲です
+			require( core && platform, archive  ? archiveConflict
+									  : device ? platformConflict
+											   : catalogConflict) ;
+			Scope scope ;	// 原配布条件を比較用に保持します
+			// 元月版の表URLが変わっても同じ機種・型番・対象を比較します
+			if( device) {
+				scope.model = pnpIdComparisonKey( device->model) ;
+				scope.machineTypes.insert( device->machineTypes.begin(), device->machineTypes.end()) ;
+				// 同じ版表記でも別群を併合せず、所属と元根拠を比較します
+				for( const auto &firmware : record.platformFirmwareGroups) {
+					scope.firmwareGroups.emplace(
+						std::set<std::string>{firmware.subsystemIds.begin(),
+											  firmware.subsystemIds.end()},
+						std::pair{firmware.versionLabel, firmware.evidenceUrl}) ;
+				}
+			}
+			// ZIPの利用者確認は配布ページ本文と原文の両方が同じ場合だけ再利用できます
+			else if( archive) {
+				const auto &items =
+					record.acquisitionDescriptor->prerequisites.items ;	// 元の四条件です
+				const auto confirmation =
+					std::ranges::find( items, IndexPrerequisiteKind::USER_CONFIRMATION,
+									  &IndexAcquisitionPrerequisite::kind) ;	// 同行の機器確認です
+				require( confirmation != items.end(), archiveConflict) ;
+				scope.archive = ArchiveCondition{archive->pageUrl, archive->pageSha256,
+												 confirmation->description} ;
+			} else {
+				scope.detailsUrl = catalog->detailsUrl ;
+			}
 
-		const auto [entry, inserted] = groups[*core].try_emplace( *platform) ;	// 同適用範囲です
-		auto	  &group			 = entry->second ;							// 原配布物と適用OSが一致した行の集約先です
-		// 入力の順によらず、専用の対象条件が競合した理由を保持します
-		const auto conflict = archive || group.scope.archive		 ? archiveConflict
-							  : device || !group.scope.model.empty() ? platformConflict
-																	 : catalogConflict ;
-		// 同じ機種条件の再観測は元配布表の月版、本文と時刻が変わり得ます
-		if( inserted) {
-			group.scope = std::move( scope) ;
-		}
-		// 別更新、機種、型番又は対象を同じ範囲に併記させません
-		else {
-			require( group.scope == scope, conflict) ;
-		}
+			// 原表の全対象を、元順序のまま持つ配布レコードと分けて比較します
+			for( const auto &id : archive  ? archive->hardwareIds
+								 : device ? device->packageHardwareIds
+										  : catalog->packageHardwareIds) {
+				scope.hardwareIds.insert( pnpIdComparisonKey( id)) ;
+			}
 
-		const auto &identity	  = record.publishedIdentityEvidence ;	// 同じ行の全Modelsです
-		const auto [model, first] = group.models.emplace( pnpIdComparisonKey( identity.modelSection),
-														 &identity) ;	// 同じModels節の元証拠です
-		require( first || std::ranges::equal(
-							 model->second->pnpIds, identity.pnpIds,
-							 []( const IndexPublishedPnpId &left, const IndexPublishedPnpId &right) {
-								 return left.kind == right.kind &&
-										pnpIdComparisonKey( left.value) ==
-											pnpIdComparisonKey( right.value) ;
-							 }),
-				conflict) ;
+			const auto [entry, inserted] = groups[*core].try_emplace( *platform) ;	// 同適用範囲です
+			auto	  &group = entry->second ;										// 原配布物と適用OSが一致した行の集約先です
+			// 入力の順によらず、専用の対象条件が競合した理由を保持します
+			const auto conflict = archive || group.scope.archive		 ? archiveConflict
+								  : device || !group.scope.model.empty() ? platformConflict
+																		 : catalogConflict ;
+			// 同じ機種条件の再観測は元配布表の月版、本文と時刻が変わり得ます
+			if( inserted) {
+				group.scope = std::move( scope) ;
+			}
+			// 別更新、機種、型番又は対象を同じ範囲に併記させません
+			else {
+				require( group.scope == scope, conflict) ;
+			}
+
+			const auto &identity = record.publishedIdentityEvidence ;	// 同じ行の全Modelsです
+			const auto [model, first] =
+				group.models.emplace( pnpIdComparisonKey( identity.modelSection),
+									 &identity) ;	// 同じModels節の元証拠です
+			require( first || std::ranges::equal( model->second->pnpIds, identity.pnpIds,
+												[]( const IndexPublishedPnpId &left,
+												   const IndexPublishedPnpId &right) {
+													return left.kind == right.kind &&
+														   pnpIdComparisonKey( left.value) ==
+															   pnpIdComparisonKey( right.value) ;
+												}),
+					conflict) ;
+		}
 	}
 
 	// 対象付きの配布物がない旧索引は従来の検査だけを通します
@@ -2987,7 +3116,7 @@ void validateScopedAliases( std::span<const IndexDistributionRecord> base,
 	}
 
 	// 両欄の対象条件がない行を比較します。旧generic Serverは全版に重なります
-	for( const auto records : {base, additional}) {
+	for( const auto records : {base, additional, peer}) {
 		// 同じ元配布物を別の行で表す場合も調べます
 		for( const auto &record : records) {
 			// 対象付き行の同士は上で比較済みです
@@ -3078,50 +3207,187 @@ void validateWixAliases( const std::span<const IndexDistributionRecord> base,
 
 //------------------------------------------------------------------------------
 /**
- * @brief 旧索引と追加欄の原参照、共通上限、取得候補の元期限を検査します
- * @param[in] baseSources 同じassetの旧本文を構造検査した取得元集合です
- * @param[in] baseRecords 同じassetの旧本文を構造検査したレコード集合です
- * @param[in] additional 同assetの追加欄を構造検査した値です
- * @param[in] expiresAtUtc 追加欄の署名に結合した最短期限です
- * @param[in] nowUtc 確認済みの現在UTCです
- * @param[in] area 追加レコードを読んだ元領域です
- * @throws Failure 両領域で値が矛盾するか、必要な取得根拠が欠けています
- * @throws std::bad_alloc 共通参照集合の割当てに失敗しました
+ * @brief 元規約記述子が公式二段リンクで案内された全文を指すか調べます
+ * @param[in] terms 同じ配布レコードが持つ規約条件です
+ * @return 二段リンク用のHTML抽出指定が存在する場合trueです
  */
 //------------------------------------------------------------------------------
-void validateSupplementCollection( const std::span<const IndexRecordSource>			  baseSources,
-								  const std::span<const IndexDistributionRecord>	  baseRecords,
-								  const signed_index_detail::DecodedIndexRecordsData &additional,
-								  const std::chrono::sys_seconds					  expiresAtUtc,
-								  const std::chrono::sys_seconds nowUtc, const RecordArea area)
+[[nodiscard]] bool hasLinkedTermsProfile( const IndexAcquisitionTerms &terms) noexcept
 {
-	require( !additional.records.empty(), IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE) ;
-	require( baseRecords.size() <= INDEX_RECORD_MAX_COUNT - additional.records.size(),
-			IndexRecordsStatus::COUNT_LIMIT) ;
-	std::map<std::string_view, const IndexRecordSource *>
-		sourceById ;	// 旧・追加欄が共有する同じ原取得元です
-	// 本文と追加欄それぞれの取得元を共通の照合表へ登録します
-	for( const auto sources :
-		{baseSources, std::span<const IndexRecordSource>{additional.sources}}) {
-		// 現在の欄にある全取得元について、同じIDの元情報が一致するかを確認します
-		for( const auto &source : sources) {
+	return terms.textDocument && terms.textDocument->htmlExtraction &&
+		   terms.textDocument->htmlExtraction->profile == LINKED_STATIC_TERMS_PROFILE ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 専用索引を検査済み標準INFと公式二段リンク規約に限定します
+ * @param[in] record 共通codecを通った専用索引の元行です
+ * @throws Failure 署名済みINF、実配布又は公式配布規約の根拠が不足しています
+ * @pre 内容検査、取得記述子と原期限の共通検査を済ませます
+ */
+//------------------------------------------------------------------------------
+void validateLinkedTermsRecord( const IndexDistributionRecord &record)
+{
+	constexpr auto invalid =
+		IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE ;		// 専用用途の拒否区分です
+	const auto &identity = record.publishedIdentityEvidence ;	// 端末と同じ元INFへ結ぶ識別情報です
+	require( record.recordSchemaVersion == 2U && !identity.classGuid.empty() &&
+				identity.evidenceSha256 &&
+				std::ranges::any_of( identity.pnpIds,
+									[]( const IndexPublishedPnpId &id) {
+										return id.kind == IndexPnpIdKind::HARDWARE ;
+									}),
+			invalid) ;
+	const auto &descriptor = *record.acquisitionDescriptor ;				// 共通の内容検査条件で確認済みです
+	const auto &terms	   = descriptor.terms ;								// 同じ配布に必要な元同意条件です
+	const auto &hash = record.packageEvidence.calculatedHash ;				// 収集時に計算した原配布ハッシュです
+	const auto &published = record.packageEvidence.publishedHash.sha256 ;	// 任意の公式公開値です
+	require( terms.state == IndexTermsState::ACCEPTANCE_REQUIRED && !terms.archiveNotice &&
+				hasLinkedTermsProfile( terms) &&
+				descriptor.attestation->authorityMethod ==
+					IndexAuthorityMethod::OFFICIAL_SITE_CONTROL_AND_LINK &&
+				!descriptor.route.empty() && hash.sha256 == hash.evidenceSha256 &&
+				hash.evidenceUrl == descriptor.route.back().url &&
+				(!published || published == hash.sha256) &&
+				*record.packageEvidence.size.value <= descriptor.maximumBytes,
+			invalid) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ本体と元INFを指す別名で二段リンク規約を省略又は変更する行を拒否します
+ * @param[in] base 認証済み親の通常本文です
+ * @param[in] catalog 認証済み親の公式Catalog欄です
+ * @param[in] linked 規約と配布根拠を検査済みの専用本文です
+ * @throws Failure 同じ配布・元INFに異なる規約を持つ行があります
+ * @throws std::bad_alloc 元パスと配布識別子の比較表を確保できません
+ */
+//------------------------------------------------------------------------------
+void validateLinkedTermsAliases( const std::span<const IndexDistributionRecord> base,
+								const std::span<const IndexDistributionRecord> catalog,
+								const std::span<const IndexDistributionRecord> linked)
+{
+	std::map<std::tuple<std::string, std::string, IndexManifestSha256>,
+			 const IndexAcquisitionTerms *>
+		digests ;	// 同じ内包位置・INFと本体shaの元規約です
+	std::map<std::tuple<std::string, std::string, std::string_view>, const IndexAcquisitionTerms *>
+				   urls ;											// 本体の元URLと元INFに同じ条件を要求する比較表です
+	constexpr auto invalid = IndexRecordsStatus::INVALID_EVIDENCE ;	// 規約の異なる別名を示します
+	// 先に専用行を登録し、親側は同じ元配布に一致する場合だけ比較します
+	const auto	   visit = [&]( const IndexDistributionRecord &record, const bool registerLinked) {
+		const auto &identity = record.publishedIdentityEvidence ;	// 同行が指す元INFです
+		// INFの元位置がない申告を別名の適合する根拠に使いません
+		if( identity.kind != IndexIdentityEvidenceKind::INF) {
+			return ;
+		}
+
+		const auto archive =
+			// Windowsの内包位置です
+			pnpIdComparisonKey( identity.nestedArchiveIdentity) ;
+		const auto	inf = pnpIdComparisonKey( identity.infIdentity) ;	// 比較用の同じINF位置です
+		// 元配布が宣言する規約を借用し、取得記述が不明な行を区別します
+		const auto *descriptor =
+			record.acquisitionDescriptor ? &*record.acquisitionDescriptor : nullptr ;
+		const auto *terms =
+			descriptor ? &descriptor->terms : nullptr ;	// 未確認の規約は元条件を満たしません
+		// どの元識別子にも同じ規約を結び、検索時は未登録の親行を表へ加えません
+		const auto verify = [&]( auto &table, const auto &value) {
+			const auto key = std::tuple{archive, inf, value} ;	// 同じ配布内容又はURLの元INFです
+			// 専用行の規約を先に登録し、親の元規約は登録済みの配布とだけ比較します
+			const auto match =
+				registerLinked ? table.try_emplace( key, terms).first : table.find( key) ;
+			require( match == table.end() || (terms && *match->second == *terms), invalid) ;
+		} ;
+		// 公式公開値と収集時の実測値のどちらが残っていても同じ配布を検出します
+		for( const auto *hash : {&record.packageEvidence.calculatedHash.sha256,
+								&record.packageEvidence.publishedHash.sha256}) {
+			// 未観測の値から同じ本体を推測しません
+			if( *hash) {
+				verify( digests, **hash) ;
+			}
+		}
+
+		// 配布ページからの元リンクと確定した配布先を別名の比較に使います
+		if( descriptor && !descriptor->route.empty()) {
+			verify( urls, std::string_view{descriptor->payloadUrl}) ;
+			verify( urls, std::string_view{descriptor->route.back().url}) ;
+		}
+	} ;
+	// 専用行同士で同じ本体とINFの規約が異なる場合も拒否します
+	for( const auto &record : linked) {
+		visit( record, true) ;
+	}
+
+	// 旧本文と公式Catalog欄を走査し、規約を欠く同じ元配布を検出します
+	for( const auto records : {base, catalog}) {
+		// 同じ本体又はURL、元INFを示す親行だけを比較します
+		for( const auto &record : records) {
+			visit( record, false) ;
+		}
+	}
+}
+
+/** @brief 同じスキャンで使う元領域の取得元と配布行を借用します */
+struct IndexRecordCollectionView {
+	/// 同じ領域の検査済み元取得元です
+	std::span<const IndexRecordSource>		 sources ;
+	/// 同じ領域の検査済み元配布行です
+	std::span<const IndexDistributionRecord> records ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ索引に含める全領域の合計枠と元識別子の競合を調べます
+ * @param[in] regions 照合中だけ借用する元領域群です
+ * @param[in] compareOriginalSources 双方が元取得元を保持する場合に元UTF-8も比較します
+ * @param[in] asusRows 合算する別スキーマの認証済み機種別行です。不在時は空です
+ * @throws Failure 合計枠を超えたか、元取得元や配布行の識別子が競合しました
+ * @throws std::bad_alloc 比較用の有界集合を確保できません
+ */
+//------------------------------------------------------------------------------
+void validateRecordCollections( const std::span<const IndexRecordCollectionView> regions,
+							   const bool compareOriginalSources,
+							   const std::span<const AsusModelZipIndexRecord> asusRows = {})
+{
+	std::map<std::string_view, const IndexRecordSource *>	sourceById ;	// 元取得元の比較値です
+	std::set<std::pair<std::string_view, std::string_view>> ids ;			// 全領域で一意の元行です
+	std::size_t totalRecords = asusRows.size() ;							// 別スキーマの元行を先に計上します
+	std::size_t totalRecordBytes{} ;										// 元配布行の展開済み実長の和です
+	std::size_t totalPublicIds{} ;											// 全元配布行の公開ID数の和です
+	require( totalRecords <= INDEX_RECORD_MAX_COUNT, IndexRecordsStatus::COUNT_LIMIT) ;
+	// 機種別行の実長と公式公開IDも通常領域と同じ合計枠に収めます
+	for( const auto &row : asusRows) {
+		require( row.originalBytes.size() <= INDEX_RECORD_TOTAL_MAX_BYTES - totalRecordBytes,
+				IndexRecordsStatus::TOTAL_RECORD_SIZE_LIMIT) ;
+		totalRecordBytes += row.originalBytes.size() ;
+		require( row.publicIdCount <= index_capacity::WHOLE_PUBLIC_IDS - totalPublicIds,
+				IndexRecordsStatus::INPUT_COUNT_LIMIT) ;
+		totalPublicIds += row.publicIdCount ;
+	}
+
+	// 各領域の元値を順に登録し、同じ容量と元識別子を比較します
+	for( const auto &region : regions) {
+		require( region.records.size() <= INDEX_RECORD_MAX_COUNT - totalRecords,
+				IndexRecordsStatus::COUNT_LIMIT) ;
+		totalRecords += region.records.size() ;
+		// 同じ取得元の構造と、必要なら元UTF-8を一致させます
+		for( const auto &source : region.sources) {
 			const auto [entry, inserted] =
-				// 同一source IDの元参照です
+				// 元比較先です
 				sourceById.emplace( source.sourceId, &source) ;
-			require( inserted || *entry->second == source, IndexRecordsStatus::DUPLICATE_SOURCE) ;
+			const bool sameOriginal = !compareOriginalSources ||
+									  entry->second->originalBytes.empty() ||
+									  source.originalBytes.empty() ||
+									  // 元UTF-8の共通性です
+									  entry->second->originalBytes == source.originalBytes ;
+			require( inserted || (*entry->second == source && sameOriginal),
+					IndexRecordsStatus::DUPLICATE_SOURCE) ;
 			require( sourceById.size() <= INDEX_RECORD_SOURCE_MAX_COUNT,
 					IndexRecordsStatus::COUNT_LIMIT) ;
 		}
-	}
 
-	std::set<std::pair<std::string_view, std::string_view>> ids ;	// 両欄の元sourceとrecordの組です
-	std::size_t totalRecordBytes{} ;								// 旧・追加欄のdecode済み元record合計です
-	std::size_t totalPublicIds{} ;									// 旧・追加欄の型付きID合計です
-	// 本文と追加欄を順に走査してレコード参照の衝突を確認します
-	for( const auto records :
-		{baseRecords, std::span<const IndexDistributionRecord>{additional.records}}) {
-		// 同じ配布行の重複を排除し、すべての取得元参照を照合します
-		for( const auto &record : records) {
+		// 同じ元行を重複させず、元バイトと公開IDを残り容量へ加算します
+		for( const auto &record : region.records) {
 			require( ids.emplace( record.sourceId, record.recordId).second,
 					IndexRecordsStatus::DUPLICATE_RECORD) ;
 			require( record.originalBytes.size() <= INDEX_RECORD_TOTAL_MAX_BYTES - totalRecordBytes,
@@ -3133,8 +3399,90 @@ void validateSupplementCollection( const std::span<const IndexRecordSource>			  
 			totalPublicIds += record.publishedIdentityEvidence.pnpIds.size() ;
 		}
 	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ元SFXと基本INFの組が、配置のない他領域から選ばれないことを確認する
+ * @param[in] copyInf 専用codecを通過した元行
+ * @param[in] peers 同じ親で既に使う全領域の元行
+ * @throws Failure 専用の元証拠が欠けるか、同じ配布物・基本INFを他領域でも提示しています
+ * @throws std::bad_alloc 一意集合の保持に必要な割当てができません
+ * @note 同じ元SFXの別音声INFと、同じINFの全Modelsの行を保持する
+ */
+//------------------------------------------------------------------------------
+void validateCopyInfAliases( const std::span<const IndexDistributionRecord>					copyInf,
+							const std::span<const std::span<const IndexDistributionRecord>> peers)
+{
+	// 元INFはASCIIの相対名なのでWindowsの名前比較と同じように大文字小文字を揃える
+	const auto infKey = []( const IndexDistributionRecord &record) {
+		auto path = record.publishedIdentityEvidence.infIdentity ;	// 区切りを検査済みの元相対名
+		std::ranges::transform( path, path.begin(), []( const char letter) {
+			return letter >= 'A' && letter <= 'Z' ? static_cast<char>( letter - 'A' + 'a') : letter ;
+		}) ;
+		return path ;
+	} ;
+	std::set<std::pair<IndexManifestSha256, std::string>> digests ;	// 専用の元本体とINF
+	std::set<std::pair<std::string_view, std::string>>	  urls ;	// 同じ元URLも別名比較に使う
+	// 専用領域内では同じ元配布の全Modelsを保持し、比較には元配布とINFの組を登録する
+	for( const auto &record : copyInf) {
+		const auto path = infKey( record) ;	// 共有SFXの別INFを区別する
+		require( record.copyInfEvidence && record.packageEvidence.calculatedHash.sha256 &&
+					record.acquisitionDescriptor,
+				IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE) ;
+		digests.emplace( *record.packageEvidence.calculatedHash.sha256, path) ;
+		urls.emplace( record.acquisitionDescriptor->payloadUrl, path) ;
+	}
+
+	// 既に使う領域に元SFXとINFの組が存在すれば専用欄だけを拒否する
+	for( const auto records : peers) {
+		// 参照行も、同じ本体とINFが分かる場合は矛盾の比較に含める
+		for( const auto &record : records) {
+			const auto	path	   = infKey( record) ;				// 普通の音声INFと表示INFの区別を維持する
+			const auto &package	   = record.packageEvidence ;		// 既知の公開値と計算値
+			const auto &descriptor = record.acquisitionDescriptor ;	// 元URLからの別名
+			require( !(package.calculatedHash.sha256 &&
+					  digests.contains( {*package.calculatedHash.sha256, path})) &&
+						!(package.publishedHash.sha256 &&
+						  digests.contains( {*package.publishedHash.sha256, path})) &&
+						!(descriptor && urls.contains( {descriptor->payloadUrl, path})),
+					IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE) ;
+		}
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 旧索引と追加欄の原参照、共通上限、取得候補の元期限を検査します
+ * @param[in] baseSources 同じassetの旧本文を構造検査した取得元集合です
+ * @param[in] baseRecords 同じassetの旧本文を構造検査したレコード集合です
+ * @param[in] additional 同assetの追加欄を構造検査した値です
+ * @param[in] expiresAtUtc 追加欄の署名に結合した最短期限です
+ * @param[in] nowUtc 確認済みの現在UTCです
+ * @param[in] area 追加レコードを読んだ元領域です
+ * @param[in] peerSources 同じ親v2の検査済みCatalog欄の取得元です。別配布以外は空です
+ * @param[in] peerRecords 同じ親v2の検査済みCatalog欄の元行です。別配布以外は空です
+ * @throws Failure 両領域で値が矛盾するか、必要な取得根拠が欠けています
+ * @throws std::bad_alloc 共通参照集合の割当てに失敗しました
+ */
+//------------------------------------------------------------------------------
+void validateSupplementCollection( const std::span<const IndexRecordSource>			  baseSources,
+								  const std::span<const IndexDistributionRecord>	  baseRecords,
+								  const signed_index_detail::DecodedIndexRecordsData &additional,
+								  const std::chrono::sys_seconds					  expiresAtUtc,
+								  const std::chrono::sys_seconds nowUtc, const RecordArea area,
+								  const std::span<const IndexRecordSource>		 peerSources = {},
+								  const std::span<const IndexDistributionRecord> peerRecords = {})
+{
+	require( !additional.records.empty(), IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE) ;
+	// 元本文、既存欄、追加行を同じ容量と元識別子の検査に渡します
+	const std::array regions{IndexRecordCollectionView{baseSources, baseRecords},
+							 IndexRecordCollectionView{peerSources, peerRecords},
+							 IndexRecordCollectionView{additional.sources, additional.records}} ;
+	validateRecordCollections( regions, area == RecordArea::CATALOG_OVERFLOW) ;
 
 	auto earliest = std::chrono::sys_seconds::max() ;	// 追加行だけの元期限の最小値です
+	auto latest	  = std::chrono::sys_seconds::min() ;	// 専用索引が結べる最長の元期限です
 	// 追加欄の全配布物で元証拠の現在の有効性を再確認します
 	for( const auto &record : additional.records) {
 		require( signed_index_detail::isInspectedIndexAcquisition(
@@ -3163,13 +3511,267 @@ void validateSupplementCollection( const std::span<const IndexRecordSource>			  
 			}
 		}
 
-		earliest = std::min( earliest, record.acquisitionDescriptor->attestation->validUntilUtc) ;
+		const auto validUntil =
+			record.acquisitionDescriptor->attestation->validUntilUtc ;	// 同行の変更しない元期限です
+		earliest = std::min( earliest, validUntil) ;
+		latest	 = std::max( latest, validUntil) ;
+		// 二段リンク規約の専用本文は元INFと公開可能な規約だけを受理します
+		if( area == RecordArea::LINKED_TERMS) {
+			validateLinkedTermsRecord( record) ;
+		}
 	}
 
-	require( earliest == expiresAtUtc, IndexRecordsStatus::SUPPLEMENT_EXPIRY_MISMATCH) ;
-	validateScopedAliases( baseRecords, additional.records) ;
+	const bool parentBound = area == RecordArea::LINKED_TERMS || area == RecordArea::COPY_INF ||
+							 // 別配布は行別期限の最長まで利用できます
+							 area == RecordArea::CATALOG_OVERFLOW ;
+	require( parentBound ? expiresAtUtc <= latest : earliest == expiresAtUtc,
+			IndexRecordsStatus::SUPPLEMENT_EXPIRY_MISMATCH) ;
+	validateScopedAliases( baseRecords, additional.records,
+						  area == RecordArea::CATALOG_OVERFLOW
+							  ? peerRecords
+							  : std::span<const IndexDistributionRecord>{}) ;
 	validateWixAliases( baseRecords, additional.records) ;
+	// 親の本文とCatalog欄の両方を、規約を持つ元配布に照らします
+	if( area == RecordArea::LINKED_TERMS) {
+		validateLinkedTermsAliases( baseRecords, peerRecords, additional.records) ;
+	}
+
+	// 同じ元SFXとINFが配置のない公開領域から選ばれるのを防ぐ
+	if( area == RecordArea::COPY_INF) {
+		const std::array peers{baseRecords, peerRecords} ;	// 同じ親と内蔵のCatalog欄
+		validateCopyInfAliases( additional.records, peers) ;
+	}
 }
+
+/** @brief 同じCatalog詳細・元配布物・適用範囲を代表する比較値です */
+using CatalogPublicationGroupKey =
+	std::tuple<std::string_view, IndexManifestSha256, IndexManifestSha256,
+			   std::optional<IndexTargetOs>, ServerIndexRelease, std::uint8_t, std::uint32_t> ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ公式配布の完全な対象集合を比較するための組を識別します
+ * @param[in] record 共通codecを通過した元配布行です
+ * @return 同じ適用範囲を比較する値です。公式範囲と元配布を識別できない場合は空です
+ * @note 元配布行の寿命内だけ戻り値を使います
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::optional<CatalogPublicationGroupKey> catalogPublicationGroupKey(
+	const IndexDistributionRecord &record)
+{
+	const auto &scope  = record.catalogHardwareScope ;					// 元の公式対象です
+	const auto &digest = record.packageEvidence.calculatedHash.sha256 ;	// 同じ元配布のハッシュです
+	// 元識別子が欠ける配布を他の組と合併しません
+	if( !scope || !digest) {
+		return std::nullopt ;
+	}
+
+	const auto platform = catalogAliasPlatform( record) ;	// 元の適用OSです
+	// 元のOS条件が分からない行は有効な範囲へ加えません
+	if( !platform) {
+		return std::nullopt ;
+	}
+
+	const auto minimumBuild = readClientMinimumBuildScope( record) ;	// 同じOSの元最低ビルドです
+	return CatalogPublicationGroupKey{
+		scope->detailsUrl,		  scope->detailsSha256, *digest,
+		record.targetOs.value,	  platform->first,		platform->second,
+		minimumBuild.minimumBuild} ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 既存のDCと追加配布に同じ公式対象の組を重ねないことを検査します
+ * @param[in] parentRecords 元発行時点で検査済みの親DC行です
+ * @param[in] separateRecords 同じ親に結合し公式配布の検査に合格した追加配布行です
+ * @throws Failure 同じ組を重ねたか、元証拠が比較できません
+ * @throws std::bad_alloc 有限な比較値を確保できません
+ */
+//------------------------------------------------------------------------------
+void validateSeparateCatalogGroups( const std::span<const IndexDistributionRecord> parentRecords,
+								   const std::span<const IndexDistributionRecord> separateRecords)
+{
+	std::set<CatalogPublicationGroupKey> parentGroups ;	// 親で確定した比較用の組です
+	// 旧追加欄で公開済みの組を比較表へ登録します
+	for( const auto &record : parentRecords) {
+		const auto key = catalogPublicationGroupKey( record) ;	// 親に結合する元対象です
+		require( key.has_value(), IndexRecordsStatus::CATALOG_SCOPE_CONFLICT) ;
+		parentGroups.insert( *key) ;
+	}
+
+	// 元配布・OSが同じ組を新旧へ分けたり重ねたりしないよう検査します
+	for( const auto &record : separateRecords) {
+		const auto key = catalogPublicationGroupKey( record) ;	// 子だけに属する元対象です
+		require( key && !parentGroups.contains( *key), IndexRecordsStatus::CATALOG_SCOPE_CONFLICT) ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 公開する公式Catalog v3行の原配布と、同じ適用範囲の全公式対象を確認します
+ * @param[in] originalSources 共通codecで元取得元を検査した集合です
+ * @param[in] records 共通codecで元バイトと取得条件を検査した原行です
+ * @throws Failure 公開用途外、配布根拠の不一致又は公式対象の未収録です
+ * @throws std::bad_alloc 同じ配布物・適用範囲の比較値を確保できません
+ */
+//------------------------------------------------------------------------------
+void validatePublicationCatalogScope( const std::span<const IndexRecordSource>		originalSources,
+									 const std::span<const IndexDistributionRecord> records)
+{
+	std::map<std::string_view, const IndexRecordSource *> sources ;	// 共通検査済み原取得元です
+	// 両領域の検査を通過した元sourceをIDで参照します
+	for( const auto &source : originalSources) {
+		sources.emplace( source.sourceId, &source) ;
+	}
+
+	constexpr auto invalid = IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE ;	// 公開外の元理由です
+	// 全原行の配布証拠と同じ公式対象の元Modelsへの結合を検査します
+	for( const auto &record : records) {
+		require( record.recordSchemaVersion == 3U && record.catalogHardwareScope &&
+					!signed_index_detail::indexRecordHasPrivateTerms( record),
+				invalid) ;
+		const auto &scope	   = *record.catalogHardwareScope ;		// 同行が持つ元公式詳細です
+		const auto &descriptor = *record.acquisitionDescriptor ;	// 共通codecで確定済みの取得記述です
+		const auto &attestation = *descriptor.attestation ;			// 元観測・期限と出典です
+		const auto &evidence	= record.packageEvidence ;			// 原配布ファイルの長さとハッシュです
+		const auto	source		= sources.find( record.sourceId) ;	// 同じ行が宣言した取得元です
+		require( source != sources.end() && !attestation.manualReview && !descriptor.route.empty() &&
+					evidence.size.value && *evidence.size.value <= descriptor.maximumBytes &&
+					evidence.calculatedHash.sha256 &&
+					evidence.calculatedHash.evidenceSha256 == evidence.calculatedHash.sha256 &&
+					evidence.calculatedHash.evidenceUrl == descriptor.route.back().url &&
+					(!evidence.publishedHash.sha256 ||
+					 evidence.publishedHash.sha256 == evidence.calculatedHash.sha256),
+				invalid) ;
+		const auto &origin = *source->second ;			// 同一配布の公式起点、原配布導線とそのハッシュです
+		const auto &route  = descriptor.route.front() ;	// 同じ配布元の初回取得導線です
+		require( origin.distributionPage.starts_with( origin.officialOrigin) &&
+					origin.officialEvidence.evidenceSha256 == route.evidenceSha256 &&
+					route.evidenceUrl == attestation.authorityEvidenceUrl &&
+					route.evidenceSha256 == attestation.authorityEvidenceSha256 &&
+					(scope.detailsUrl != route.evidenceUrl ||
+					 scope.detailsSha256 == route.evidenceSha256),
+				invalid) ;
+		require( catalogAliasPlatform( record).has_value(), invalid) ;
+	}
+
+	const auto groups = signed_index_detail::completePublicationCatalogGroups(
+		records,
+		// 全原行を同じ原配布とOS範囲で比較します
+		std::chrono::sys_seconds::min()) ;
+	std::size_t complete{} ;	// 公式対象が全てそろっている原行数です
+	// 署名候補では、完全な組に属さなかった原行が一件でもあれば拒否します
+	for( const auto &group : groups) {
+		complete += group.size() ;
+	}
+
+	require( complete == records.size(), IndexRecordsStatus::CATALOG_SCOPE_CONFLICT) ;
+}
+
+} // namespace
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 検査済みCatalog二行を同じ索引に入れた場合の対象競合を確認します
+ * @param[in] retained 合成対象に残る以前の元Catalog行です
+ * @param[in] incoming 同じ配布物から検査した今回の元Catalog行です
+ * @return 共通の対象検査が二行の併存を拒否する場合trueです
+ * @note 元行を持ち替えず、実際の共通検査へ同じ入力を渡します
+ */
+//------------------------------------------------------------------------------
+bool signed_index_detail::catalogAssemblyScopeConflict( const IndexDistributionRecord &retained,
+													   const IndexDistributionRecord &incoming)
+{
+	try {
+		validateScopedAliases( {}, std::span{&retained, 1U}, std::span{&incoming, 1U}) ;
+		return false ;
+	} catch( const Failure &failure) {
+		// 共通検査のCatalog競合だけを今回の系列に限定します
+		if( failure.status == IndexRecordsStatus::CATALOG_SCOPE_CONFLICT) {
+			return true ;
+		}
+
+		throw ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 原配布とOS範囲ごとに、元公式対象を満たす有効なCatalog行を選びます
+ * @param[in] records 共通codecで構造を検査したCatalog行です
+ * @param[in] cutoff 構成する各行の元期限がこの時刻より後の場合だけ利用します
+ * @return 同じ公式対象を満たす一組ごとの元行位置です。不完全な組は返しません
+ * @note 原取得元との照合、公開用途や欄全体の重複の検査は署名前の共通検査で行います
+ */
+//------------------------------------------------------------------------------
+std::vector<std::vector<std::size_t>> signed_index_detail::completePublicationCatalogGroups(
+	const std::span<const IndexDistributionRecord> records, const std::chrono::sys_seconds cutoff)
+{
+	/** @brief 同じ配布物と適用条件が収録する有効な公式対象です */
+	struct Coverage {
+		/// 公式Catalog詳細にある全対象の比較用表記です
+		std::set<std::string>	 expected ;
+		/// 元Modelsの完全Hardware IDから解決した有効な対象です
+		std::set<std::string>	 covered ;
+		/// 同じ組に属する有効な原行位置です
+		std::vector<std::size_t> positions ;
+		/// 別行の元配布全対象に食い違いが見つかった場合trueです
+		bool					 conflicting{} ;
+	} ;
+	std::map<CatalogPublicationGroupKey, Coverage> scopes ;	// 別配布物やOS範囲の対象は併合しません
+	// 元配布とOS範囲ごとに、期限内かつ元取得証拠を持つ行の位置だけを集約します
+	for( std::size_t pos = 0U; pos < records.size(); ++pos) {
+		const auto &record	   = records[pos] ;					// 現在評価する元行です
+		const auto &descriptor = record.acquisitionDescriptor ;	// 原確認時刻を含む取得条件です
+		// 期限切れ又は根拠が欠ける行に、対象集合を補う役割を与えません
+		if( !descriptor || !descriptor->attestation ||
+		   descriptor->attestation->validUntilUtc <= cutoff) {
+			continue ;
+		}
+
+		const auto key = catalogPublicationGroupKey( record) ;	// 元配布と同じ適用範囲です
+		// 元配布を比較できない行を有効な別範囲へ足しません
+		if( !key) {
+			continue ;
+		}
+
+		const auto &scope			 = *record.catalogHardwareScope ;	// 同行が持つ元公式詳細です
+		const auto [entry, inserted] = scopes.try_emplace( *key) ;		// 同じ配布組の集約先です
+		std::set<std::string> expected ;								// 同じ公式詳細の全対象を元表記の大小を問わず比較します
+		// 配布対象の元リスト全件を比較用集合へ記録します
+		for( const auto &id : scope.packageHardwareIds) {
+			expected.insert( pnpIdComparisonKey( id)) ;
+		}
+
+		// 最初の元行で公式の対象全体を確定し、同じ詳細の別行も同じ集合に結びます
+		if( inserted) {
+			entry->second.expected = std::move( expected) ;
+		} else {
+			entry->second.conflicting |= entry->second.expected != expected ;
+		}
+
+		entry->second.positions.push_back( pos) ;
+		// 完全Hardware IDとして元Modelsで照合した位置からだけ対象を加えます
+		for( const auto &id : scope.hardwareIds) {
+			entry->second.covered.insert( pnpIdComparisonKey( id)) ;
+		}
+	}
+
+	std::vector<std::vector<std::size_t>> result ;	// 公式の全対象を維持できる原行位置です
+	// 別OSや別配布物で埋めず、同じ組の元Modelsで全公式対象が残るかを確認します
+	for( auto &entry : scopes) {
+		const auto &coverage = entry.second ;	// 同じ元配布の公式全対象と現在の一致です
+		// 正確に全対象がそろう組だけを、原行の位置を保ったまま渡します
+		if( !coverage.conflicting && !coverage.expected.empty() &&
+		   coverage.covered == coverage.expected) {
+			result.push_back( std::move( entry.second.positions)) ;
+		}
+	}
+
+	return result ;
+}
+
+namespace {
 
 //------------------------------------------------------------------------------
 /**
@@ -3248,6 +3850,64 @@ signed_index_detail::DecodedIndexRecords signed_index_detail::decodePendingColle
 	scope.publishedAtUtc  = nowUtc ;
 	scope.expiresAtUtc	  = expiry ;
 	return decodeSupplementValues( scope, utf8, {}, {}, expiry, nowUtc, RecordArea::SUPPLEMENT) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 通常収集の追加欄を再検査し、二段リンク規約の専用用途に適合する元行を選びます
+ * @param[in] utf8 局所世代1の追加欄の展開原バイトです
+ * @param[in] earliest 元の全行の最短期限です
+ * @param[in] checked 元行の取得根拠を評価する確認済みUTCです
+ * @return 共通検査と専用用途検査が成功したときの原行と、その行が参照する原取得元です。該当なしは成功と空集合を返します
+ * @note 正常完了と発行根拠の判定は呼出し側が行います。この値は認証や公開の権限を持ちません
+ */
+//------------------------------------------------------------------------------
+signed_index_detail::DecodedIndexRecords signed_index_detail::decodePendingLinkedTermsIndexRows(
+	const std::span<const std::byte> utf8, const std::chrono::sys_seconds earliest,
+	const std::chrono::sys_seconds checked) noexcept
+{
+	auto pending =
+		// 元の全行を検査した値です
+		decodePendingCollectorSupplement( utf8, earliest, checked) ;
+	// 元の追加欄を検査できなければ、部分的な選択結果を返しません
+	if( !pending.data) {
+		return pending ;
+	}
+
+	try {
+		auto &data = *pending.data ;	// 原バイトを持つ取得元とレコードをそのまま選別します
+		// 取得条件を確認済みの元行から二段リンク用途だけを残し、専用の全条件を再検査します
+		std::erase_if( data.records, []( const IndexDistributionRecord &record) {
+			// 別用途の行は元追加欄に保持され、専用索引への選択から外れます
+			if( !hasLinkedTermsProfile( record.acquisitionDescriptor->terms)) {
+				return true ;
+			}
+
+			validateLinkedTermsRecord( record) ;
+			return false ;
+		}) ;
+
+		std::set<std::string_view> usedSources ;	// 選択済みの元行が参照する取得元IDです
+		// 選別後の元行から借用し、取得元の選別が終わるまで参照を保持します
+		for( const auto &record : data.records) {
+			usedSources.insert( record.sourceId) ;
+		}
+
+		// 元取得元の順序と原バイトを維持し、専用の選択と無関係な参照だけを外します
+		std::erase_if( data.sources, [&usedSources]( const IndexRecordSource &source) {
+			return !usedSources.contains( source.sourceId) ;
+		}) ;
+		data.quality = {data.sources.size(), data.records.size(), 0U, data.records.size(), 0U} ;
+		return pending ;
+	} catch( const Failure &failure) {
+		return {failure.status, failure.error, std::nullopt} ;
+	} catch( const std::bad_alloc &) {
+		return {IndexRecordsStatus::OUT_OF_MEMORY, static_cast<NativeError>( E_OUTOFMEMORY),
+				std::nullopt} ;
+	} catch( ...) {
+		return {IndexRecordsStatus::INTERNAL_FAILURE, static_cast<NativeError>( E_UNEXPECTED),
+				std::nullopt} ;
+	}
 }
 
 //------------------------------------------------------------------------------
@@ -3482,9 +4142,7 @@ bool signed_index_detail::indexRecordHasPrivateTerms( const IndexDistributionRec
 	}
 
 	const auto &terms = record.acquisitionDescriptor->terms ;	// 元署名記述子の規約
-	return terms.archiveNotice ||
-		   (terms.textDocument && terms.textDocument->htmlExtraction &&
-			terms.textDocument->htmlExtraction->profile == LINKED_STATIC_TERMS_PROFILE) ;
+	return terms.archiveNotice || hasLinkedTermsProfile( terms) ;
 }
 
 //------------------------------------------------------------------------------
@@ -3579,9 +4237,10 @@ IndexSupplementRecordsResult readSignedIndexSupplementRecords(
 /**
  * @brief 認証済みの追加欄から端末で使う原レコードと元領域を読み取ります
  * @param[in] base 同じassetの旧本文の元署名と展開内容を確認したreceiptです
- * @param[in] nowUtc 展開・各行の検査に用いる確認済み現在UTCです
- * @return 両欄の共通検査に成功した場合だけ元展開SHA-256と元期限を含む検査結果です
- * @note 対象付き行の端末照合と取得許可は後段で別途確認します。旧公開用は専用入口を使用します
+ * @param[in] nowUtc 現行の署名付きマニフェストと追加欄の利用期限を判定する確認済みUTCです
+ * @return 共通検査に成功した追加欄の原行、元展開SHA-256、元最短期限、期限の適用方式と独立した公式Catalog公開用途の合格結果です
+ * @note v2の期限内では、以前の発行時点を使って元欄の構造を確認できます
+ * 公開用途の検査が不成立でも共通検査結果を保持します。取得・導入では実現在UTCでその行の資格を確認します
  */
 //------------------------------------------------------------------------------
 IndexConsumerSupplementResult readSignedIndexConsumerSupplement(
@@ -3589,17 +4248,771 @@ IndexConsumerSupplementResult readSignedIndexConsumerSupplement(
 	const std::optional<std::chrono::sys_seconds> nowUtc) noexcept
 {
 	const auto &asset	  = base.assetBytes() ;				// 旧本文と同じ署名と転送hashの根拠です
-	const auto	transport = asset.readSupplement( nowUtc) ;	// 追加欄そのものの運搬と元展開byteです
+	const auto &manifest  = asset.manifest().data() ;		// 同じ署名済み原発行時刻と期限です
+	auto		transport = asset.readSupplement( nowUtc) ;	// 実現在UTCによる元欄の検査です
+	const bool	inspectAtPublication =
+		manifest.schemaVersion == 2U && transport.status == IndexAssetSupplementStatus::EXPIRED &&
+		nowUtc && *nowUtc < manifest.expiresAtUtc ;	// v2の期限内で追加欄だけが先に期限へ到達しました
+	const auto structuralTime = inspectAtPublication ? std::optional{manifest.publishedAtUtc}
+													 : nowUtc ;	// 構造検査に限るUTCです
+	// 欄の最短期限後も原署名・全行の範囲・最短期限の結合を発行時点で検査します
+	if( inspectAtPublication) {
+		transport = asset.readSupplement( structuralTime) ;
+	}
+
 	// 両欄の原レコードと取得元の共通検査結果です
 	IndexConsumerSupplementResult result{signed_index_detail::decodeIndexSupplementRecordsData(
-		asset.manifest().data(), base.sources(), base.records(), transport, nowUtc)} ;
+		manifest, base.sources(), base.records(), transport, structuralTime)} ;
+	// 共通検査済みの公式Catalog v3専用欄だけに、行別の利用期限を適用します
+	result.individualRecordExpiry =
+		manifest.schemaVersion == 2U &&
+		result.contents.status == IndexRecordsStatus::SCHEMA_VALIDATED &&
+		std::ranges::all_of( result.contents.records, []( const IndexDistributionRecord &record) {
+			return record.recordSchemaVersion == 3U && record.catalogHardwareScope &&
+				   !signed_index_detail::indexRecordHasPrivateTerms( record) ;
+		}) ;
+	// 構造拒否や他形式を従来の欄期限到達後の候補へ戻さず、本文の読取りへ進みます
+	if( inspectAtPublication && !result.individualRecordExpiry) {
+		IndexConsumerSupplementResult expired ;	// 従来の期限到達と空の追加欄を保持します
+		expired.contents.transportStatus = IndexAssetSupplementStatus::EXPIRED ;
+		return expired ;
+	}
+
 	// 両領域を検査した元行を、端末の個別照合へ渡します
 	if( result.contents.status == IndexRecordsStatus::SCHEMA_VALIDATED) {
-		result.expandedSha256 = transport.expandedSha256 ;
-		result.expiresAtUtc	  = transport.expiresAtUtc ;
+		result.expandedSha256	 = transport.expandedSha256 ;
+		result.expiresAtUtc		 = transport.expiresAtUtc ;
+		result.expandedSizeBytes = transport.expanded.size() ;
+	}
+
+	const auto issued =
+		manifest.publishedAtUtc ;	// 時間依存の配布確認をやり直す署名済み原発行UTCです
+	// 署名済みv2のDCで、共通検査に合格した全原行の配布根拠が元発行時点にも有効な場合だけ公開用途を調べます
+	if( manifest.schemaVersion == 2U &&
+	   result.contents.status == IndexRecordsStatus::SCHEMA_VALIDATED &&
+	   !result.contents.records.empty() &&
+	   std::ranges::all_of( result.contents.records, [issued]( const auto &record) {
+		   return record.recordSchemaVersion == 3U && record.catalogHardwareScope &&
+				  signed_index_detail::isInspectedIndexAcquisition( record, issued, false) ;
+	   })) {
+		try {
+			validatePublicationCatalogScope( result.contents.sources, result.contents.records) ;
+			result.publicationCatalogVerified = true ;
+		} catch( ...) {
+			// 公開用途の判定を拒否し、共通検査済み原行と従来の行別期限は保持します
+			result.publicationCatalogVerified = false ;
+		}
 	}
 
 	return result ;
+}
+
+namespace {
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 専用GZipの元バイト、親の通常本文とCatalog欄、全配布行を共通規則で検査します
+ * @tparam ManifestData 別配布用途を区別するマニフェストの値型です
+ * @tparam ReadCatalog 子の圧縮検査後に親のDC運搬範囲を取得する呼出し型です
+ * @param[in] data 親v2に照合した専用マニフェストの値です
+ * @param[in] gzip 専用マニフェストに結合する元圧縮バイトです
+ * @param[in] parent 同じ親の原マニフェストを検査した値です
+ * @param[in] parentExpandedBytes 同じ親の通常本文の展開バイト数です
+ * @param[in] parentSources 同じ親の通常本文の元取得元です
+ * @param[in] parentRecords 同じ親の通常本文の全原行です
+ * @param[in] nowUtc 親と専用索引の期限を評価する確認済みUTCです
+ * @param[in] area 子の署名用途に対応する原レコード領域です
+ * @param[in] readCatalog 親GZipのDC運搬検査を親の元発行時点で一回実行する同期処理です
+ * @return 専用索引の元行、元展開ハッシュ、排他的期限です。失敗は専用索引に閉じます
+ * @pre 親v2のGZip、通常本文の構造、専用マニフェストとの結合を検査済みです
+ * @note 元発行時に全行の証拠を検査します。署名・取得・公開の権限は発行しません
+ */
+//------------------------------------------------------------------------------
+template <typename ManifestData, typename ReadCatalog>
+[[nodiscard]] IndexConsumerSupplementResult readParentBoundIndexData(
+	const ManifestData &data, const std::span<const std::byte> gzip,
+	const IndexManifestData &parent, const std::size_t parentExpandedBytes,
+	const std::span<const IndexRecordSource>	   parentSources,
+	const std::span<const IndexDistributionRecord> parentRecords,
+	const std::chrono::sys_seconds nowUtc, const RecordArea area,
+	const ReadCatalog &readCatalog) noexcept
+{
+	IndexConsumerSupplementResult result ;	// 専用領域の検査に失敗しても親の元行は変更しません
+	// 現在UTCで親と専用索引の期限を守り、発行時点の構造検査だけを後段で行います
+	if( nowUtc < data.publishedAtUtc || nowUtc >= data.expiresAtUtc ||
+	   nowUtc >= parent.expiresAtUtc) {
+		result.contents.transportStatus = nowUtc < data.publishedAtUtc
+											  ? IndexAssetSupplementStatus::NOT_YET_VALID
+											  : IndexAssetSupplementStatus::EXPIRED ;
+		return result ;
+	}
+
+	// 別配布と配置付きSFXは、DC欄込みの親と子を合わせて子の展開前に検査する
+	if( (area == RecordArea::CATALOG_OVERFLOW || area == RecordArea::COPY_INF) &&
+	   (parent.asset.sizeBytes > index_capacity::GZIP_BYTES ||
+		gzip.size() > index_capacity::GZIP_BYTES - parent.asset.sizeBytes)) {
+		result.contents.transportStatus = IndexAssetSupplementStatus::GZIP_REJECTED ;
+		result.contents.status			= IndexRecordsStatus::INDEX_SIZE_LIMIT ;
+		result.contents.error			= HRESULT_FROM_WIN32( ERROR_FILE_TOO_LARGE) ;
+		return result ;
+	}
+
+	// 専用GZipは付加ヘッダーのない単一memberだけを受理します
+	if( gzip.size() < 18U || gzip[3] != std::byte{}) {
+		result.contents.transportStatus = IndexAssetSupplementStatus::GZIP_REJECTED ;
+		return result ;
+	}
+
+	try {
+		IndexManifestData scope ;	// 共通byte codecに渡す専用の署名値です
+		scope.asset			  = data.asset ;
+		scope.assetGeneration = data.generation ;
+		scope.publishedAtUtc  = data.publishedAtUtc ;
+		scope.expiresAtUtc	  = data.expiresAtUtc ;
+		const auto bytes	  = signed_index_detail::decodeIndexAssetData(
+			 scope, gzip, nowUtc) ;	// 専用圧縮byteの検査です
+		// 元長と署名ハッシュを照合した後にだけ専用本文を検査します
+		if( !bytes.data) {
+			result.contents.transportStatus =
+				bytes.status == IndexAssetBytesStatus::HASH_MISMATCH ||
+						bytes.status == IndexAssetBytesStatus::CRYPTO_FAILURE
+					? IndexAssetSupplementStatus::HASH_FAILURE
+					: IndexAssetSupplementStatus::GZIP_REJECTED ;
+			result.contents.error = bytes.error ;
+			return result ;
+		}
+
+		result.contents.transportStatus = IndexAssetSupplementStatus::BYTE_VALIDATED ;
+		const auto catalogBytes			= readCatalog() ;	// 同じ親の発行時点のDCです
+		const auto remaining			= INDEX_ASSET_EXPANDED_MAX_BYTES -
+							   // 他領域に使える展開枠です
+							   parentExpandedBytes ;
+		require( catalogBytes.expanded.size() <= remaining &&
+					bytes.data->expanded.size() <= remaining - catalogBytes.expanded.size(),
+				IndexRecordsStatus::INDEX_SIZE_LIMIT) ;
+		IndexSupplementRecordsResult catalog ;	// 親に存在する公開Catalog欄の全元行です
+		// 欄が存在すれば元発行時点で共通の公開用途まで照合して衝突検査へ渡します
+		if( catalogBytes.status != IndexAssetSupplementStatus::ABSENT) {
+			catalog = signed_index_detail::decodePublicationCatalogRecordsData(
+				parent, parentSources, parentRecords, catalogBytes, parent.publishedAtUtc) ;
+			require( catalog.status == IndexRecordsStatus::SCHEMA_VALIDATED, catalog.status) ;
+		}
+
+		auto decoded = decodeIndexRecords( scope, bytes.data->expanded, data.publishedAtUtc,
+										  area) ;	// 原発行時点の専用本文です
+		result.contents.status = decoded.status ;
+		result.contents.error  = decoded.error ;
+		// 元JSON又は原行を検査できない場合は元診断だけを返します
+		if( !decoded.data) {
+			return result ;
+		}
+
+		require( decoded.data->records.size() == data.recordCount,
+				IndexRecordsStatus::QUALITY_MISMATCH) ;
+		validateSupplementCollection( parentSources, parentRecords, *decoded.data, data.expiresAtUtc,
+									 data.publishedAtUtc, area, catalog.sources, catalog.records) ;
+		// Catalog別配布には旧追加欄と同じ公式全対象・元配布の公開用途検査を適用します
+		if( area == RecordArea::CATALOG_OVERFLOW) {
+			validatePublicationCatalogScope( decoded.data->sources, decoded.data->records) ;
+			validateSeparateCatalogGroups( catalog.records, decoded.data->records) ;
+			result.publicationCatalogVerified = true ;
+		}
+
+		result.contents.sources		  = std::move( decoded.data->sources) ;
+		result.contents.records		  = std::move( decoded.data->records) ;
+		result.expandedSha256		  = bytes.data->expandedSha256 ;
+		result.expiresAtUtc			  = data.expiresAtUtc ;
+		result.individualRecordExpiry = true ;
+		result.expandedSizeBytes	  = bytes.data->expanded.size() ;
+		result.separateGzipSizeBytes  = gzip.size() ;
+	} catch( const Failure &failure) {
+		result.contents.status = failure.status ;
+		result.contents.error  = failure.error ;
+	} catch( const std::bad_alloc &) {
+		result.contents.status = IndexRecordsStatus::OUT_OF_MEMORY ;
+		result.contents.error  = static_cast<NativeError>( E_OUTOFMEMORY) ;
+	} catch( ...) {
+		result.contents.status = IndexRecordsStatus::INTERNAL_FAILURE ;
+		result.contents.error  = static_cast<NativeError>( E_UNEXPECTED) ;
+	}
+
+	return result ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 認証済みの子と同じ親の原バイトに別配布本文を結びます
+ * @tparam ManifestData 親と署名を検査した子マニフェストの値型です
+ * @param[in] data 署名と親を照合した子マニフェストです
+ * @param[in] gzip 同じ子の元圧縮バイトです
+ * @param[in] base 親の署名、元圧縮と本文を検査した不変値です
+ * @param[in] nowUtc 親と子を使用する確認済みUTCです
+ * @param[in] area 子の署名に対応する本文の用途です
+ * @return 親との再照合と本文検査に成功した子の元行と元期限です
+ */
+//------------------------------------------------------------------------------
+template <typename ManifestData>
+[[nodiscard]] IndexConsumerSupplementResult readAuthenticatedParentBoundIndexData(
+	const ManifestData &data, const std::span<const std::byte> gzip,
+	const IndexRecordsSchemaReceipt &base, const std::chrono::sys_seconds nowUtc,
+	const RecordArea area) noexcept
+{
+	const auto &baseAsset = base.assetBytes() ;				// 通常本文と結合した親の元GZipです
+	const auto &parent	  = baseAsset.manifest().data() ;	// 子を認証した同じ親の値を再確認します
+	// マニフェスト認証時と異なる親で本文を受理しません
+	if( parent.schemaVersion != 2U || parent.manifestSha256 != data.baseManifestSha256 ||
+	   parent.asset.sha256 != data.baseAssetSha256 || baseAsset.hasScopedModelsFrame()) {
+		IndexConsumerSupplementResult result ;	// 親の不一致では専用の原行を返しません
+		result.contents.transportStatus = IndexAssetSupplementStatus::BINDING_MISMATCH ;
+		return result ;
+	}
+
+	// 親の認証済み圧縮と時刻を呼出し中だけ借用してCatalog欄を読みます
+	return readParentBoundIndexData(
+		data, gzip, parent, baseAsset.expandedBytes().size(), base.sources(), base.records(),
+		nowUtc, area,
+		[&baseAsset, &parent] { return baseAsset.readSupplement( parent.publishedAtUtc) ; }) ;
+}
+
+} // namespace
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 二段リンク規約専用の署名と親v2に結合したGZipから元レコードを読みます
+ * @param[in] manifest 専用用途の認証済みマニフェストです
+ * @param[in] gzip 認証済みマニフェストに結合する元圧縮バイトです
+ * @param[in] base 同じ親の通常本文を検査した不変receiptです
+ * @param[in] nowUtc 親と専用索引を使用する確認済みUTCです
+ * @return 専用索引の元行、元展開ハッシュ、排他的期限です。失敗は専用索引に閉じます
+ * @note 元発行時に全行の証拠を検査し、各行の現在の期限は端末照合・取得時に確認します
+ */
+//------------------------------------------------------------------------------
+IndexConsumerSupplementResult readSignedLinkedTermsIndex(
+	const AuthenticatedLinkedTermsIndexManifest &manifest, const std::span<const std::byte> gzip,
+	const IndexRecordsSchemaReceipt &base, const std::chrono::sys_seconds nowUtc) noexcept
+{
+	return readAuthenticatedParentBoundIndexData( manifest.data(), gzip, base, nowUtc,
+												 RecordArea::LINKED_TERMS) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 公式Catalogの子署名と親v2に結合したGZipから公開資格を持つ元レコードを読みます
+ * @param[in] manifest Catalog別配布用途の認証済みマニフェストです
+ * @param[in] gzip 認証済みマニフェストに結合する子の元圧縮バイトです
+ * @param[in] base 同じ親の通常本文を検査した不変値です
+ * @param[in] nowUtc 親と子を使用する確認済みUTCです
+ * @return 元発行時点で公式全対象と親との結合に合格した原行・領域・排他的期限です
+ * @note 個別行の現在の期限は選択・取得時に確認します
+ */
+//------------------------------------------------------------------------------
+IndexConsumerSupplementResult readSignedCatalogOverflowIndex(
+	const AuthenticatedCatalogOverflowIndexManifest &manifest,
+	const std::span<const std::byte> gzip, const IndexRecordsSchemaReceipt &base,
+	const std::chrono::sys_seconds nowUtc) noexcept
+{
+	return readAuthenticatedParentBoundIndexData( manifest.data(), gzip, base, nowUtc,
+												 RecordArea::CATALOG_OVERFLOW) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 配置付きSFX専用領域の元GZipを親の原バイトと照合して読みます
+ * @param[in] manifest 同じ親に対して独立署名を検査した専用マニフェスト
+ * @param[in] gzip 専用マニフェストと照合する元GZip
+ * @param[in] base 署名、元GZip、通常本文まで検査した同じ親v2
+ * @param[in] nowUtc 親と専用索引の原期限を検査する現在UTC
+ * @return 元v2行と配置を照合した専用領域。失敗時は元診断
+ * @note 構造の照合だけを行い、端末適合性や取得・導入の権限を発行しない
+ */
+//------------------------------------------------------------------------------
+IndexConsumerSupplementResult readSignedCopyInfIndex(
+	const AuthenticatedCopyInfIndexManifest &manifest, const std::span<const std::byte> gzip,
+	const IndexRecordsSchemaReceipt &base, const std::chrono::sys_seconds nowUtc) noexcept
+{
+	return readAuthenticatedParentBoundIndexData( manifest.data(), gzip, base, nowUtc,
+												 RecordArea::COPY_INF) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元バイトと固有用途を検査した全領域を共通の容量と競合規則へ照合します
+ * @param[in] base 同じ親の通常本文です
+ * @param[in] gzipBytes DC欄を含む親の実圧縮長です
+ * @param[in] expandedBytes 親の本文だけの実展開長です
+ * @param[in] dc 同じ親GZipにある検査済み追加欄です。不在時は空です
+ * @param[in] linked 同じ親に結んだ検査済み二段規約です。不在時は空です
+ * @param[in] overflow 同じ親に結んだ公式Catalogの検査済み別配布です
+ * @param[in] asus 同じ親に結ぶ機種別の検査済み原行です
+ * @param[in] asusGzipBytes 機種別の実圧縮長です。不在時は0です
+ * @param[in] asusExpandedBytes 機種別の実展開長です。不在時は0です
+ * @param[in] copyInf 同じ親で検査した配置付きSFX専用領域。不在時は空です
+ * @return 既存領域に追加できる場合はSCHEMA_VALIDATEDです。合計超過・競合では理由を返します
+ * @note 各領域の元データを変更せず、候補の現在期限や導入許可は発行しません
+ */
+//------------------------------------------------------------------------------
+static IndexRecordsStatus checkSeparateIndexRegions(
+	const IndexRecordCollectionView &base, std::size_t gzipBytes, std::size_t expandedBytes,
+	const IndexConsumerSupplementResult &dc, const IndexConsumerSupplementResult &linked,
+	const IndexConsumerSupplementResult			  &overflow,
+	const std::span<const AsusModelZipIndexRecord> asus, const std::size_t asusGzipBytes,
+	const std::size_t asusExpandedBytes, const IndexConsumerSupplementResult &copyInf = {}) noexcept
+{
+	try {
+		const bool hasCopyInf = !copyInf.contents.records.empty() ;	// 今回追加する配置付きの元行
+		// Catalog欄がある場合、または既存のCatalog専用入口の場合は従来の用途を確認する
+		if( !hasCopyInf || !overflow.contents.records.empty()) {
+			require( overflow.publicationCatalogVerified &&
+						overflow.contents.status == IndexRecordsStatus::SCHEMA_VALIDATED &&
+						!overflow.contents.records.empty(),
+					IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE) ;
+		}
+
+		require( gzipBytes <= index_capacity::GZIP_BYTES &&
+					expandedBytes <= index_capacity::EXPANDED_BYTES,
+				IndexRecordsStatus::INDEX_SIZE_LIMIT) ;
+		// 展開領域すべてと別配布GZipを既存の索引枠に収めます
+		for( const auto *part : {&dc, &linked, &overflow, &copyInf}) {
+			require( part->expandedSizeBytes <= index_capacity::EXPANDED_BYTES - expandedBytes &&
+						part->separateGzipSizeBytes <= index_capacity::GZIP_BYTES - gzipBytes,
+					IndexRecordsStatus::INDEX_SIZE_LIMIT) ;
+			expandedBytes += part->expandedSizeBytes ;
+			gzipBytes += part->separateGzipSizeBytes ;
+		}
+
+		require( asusGzipBytes <= index_capacity::GZIP_BYTES - gzipBytes &&
+					asusExpandedBytes <= index_capacity::EXPANDED_BYTES - expandedBytes,
+				IndexRecordsStatus::INDEX_SIZE_LIMIT) ;
+
+		const std::array regions{
+			base, IndexRecordCollectionView{dc.contents.sources, dc.contents.records},
+			IndexRecordCollectionView{linked.contents.sources, linked.contents.records},
+			IndexRecordCollectionView{overflow.contents.sources, overflow.contents.records},
+			IndexRecordCollectionView{copyInf.contents.sources,
+									  copyInf.contents.records}} ;	// 同じ親の各元領域
+		validateRecordCollections( regions, true, asus) ;
+		validateScopedAliases( linked.contents.records, overflow.contents.records) ;
+		validateLinkedTermsAliases( {}, overflow.contents.records, linked.contents.records) ;
+		// 同じ形式で配布とINFを持つ他領域を確認し、機種別ZIPは合計枠へ算入する
+		if( hasCopyInf) {
+			const std::array peers{base.records, std::span{dc.contents.records},
+								   std::span{linked.contents.records},
+								   std::span{overflow.contents.records}} ;	// 従来の全配布行
+			validateCopyInfAliases( copyInf.contents.records, peers) ;
+		}
+
+		return IndexRecordsStatus::SCHEMA_VALIDATED ;
+	} catch( const Failure &failure) {
+		return failure.status ;
+	} catch( const std::bad_alloc &) {
+		return IndexRecordsStatus::OUT_OF_MEMORY ;
+	} catch( ...) {
+		// 合算検査ができない場合は別配布の受理を停止します
+		return IndexRecordsStatus::INTERNAL_FAILURE ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Catalog別配布を追加する前に元本文と既存の補足領域との合計と競合を検査します
+ * @param[in] base 同じ親の通常本文の認証済み不変値です
+ * @param[in] dc 同じ親GZipにある検査済み追加欄です。不在時は空です
+ * @param[in] linked 同じ親に結んだ検査済み二段規約です。不在時は空です
+ * @param[in] overflow 同じ親に結んだ公式Catalogの検査済み別配布です
+ * @param[in] asus 同じ親に結んだ認証済み機種別索引です。不在時はnullptrです
+ * @return 既存領域に追加できる場合はSCHEMA_VALIDATEDです。合計超過・競合では理由を返します
+ * @note 各領域の元データを変更せず、候補の現在期限や導入許可は発行しません
+ */
+//------------------------------------------------------------------------------
+IndexRecordsStatus validateCatalogOverflowCoexistence(
+	const IndexRecordsSchemaReceipt &base, const IndexConsumerSupplementResult &dc,
+	const IndexConsumerSupplementResult &linked, const IndexConsumerSupplementResult &overflow,
+	const AuthenticatedAsusModelZipIndex *asus) noexcept
+{
+	const auto &asset = base.assetBytes() ;	// DCの圧縮バイトも含む認証済みの親です
+	// 機種別の認証値も今回の同じ親v2で検査したものだけを合算します
+	if( asus && (asus->manifest().baseManifestSha256 != asset.manifest().data().manifestSha256 ||
+				asus->manifest().baseAssetSha256 != asset.manifest().data().asset.sha256)) {
+		return IndexRecordsStatus::INDEX_SIZE_LIMIT ;
+	}
+
+	return checkSeparateIndexRegions(
+		{base.sources(), base.records()}, asset.manifest().data().asset.sizeBytes,
+		asset.expandedBytes().size(), dc, linked, overflow,
+		asus ? asus->records() : std::span<const AsusModelZipIndexRecord>{},
+		asus ? asus->manifest().asset.sizeBytes : 0U, asus ? asus->expandedSizeBytes() : 0U) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 配置付きSFX専用本文と、既に認証した全索引領域との併存を確認する
+ * @param[in] base 同じ親の認証済み通常本文
+ * @param[in] dc 親と同じGZip内で検査した追加欄。不在時は空
+ * @param[in] linked 同じ親に結んだ二段規約。不在時は空
+ * @param[in] overflow 同じ親に結んだ公式Catalog別配布。不在時は空
+ * @param[in] copyInf 同じ親に結んだ配置付きSFX専用本文
+ * @param[in] asus 同じ親に結んだ認証済み機種別ZIP。不在時はnullptr
+ * @return 全容量・原参照と配布の重複検査に合格した場合はSCHEMA_VALIDATED
+ * @note 既存領域を変更せず、元行の個別期限や導入資格は呼出し側で別に判定する
+ */
+//------------------------------------------------------------------------------
+IndexRecordsStatus validateCopyInfCoexistence( const IndexRecordsSchemaReceipt	   &base,
+											  const IndexConsumerSupplementResult  &dc,
+											  const IndexConsumerSupplementResult  &linked,
+											  const IndexConsumerSupplementResult  &overflow,
+											  const IndexConsumerSupplementResult  &copyInf,
+											  const AuthenticatedAsusModelZipIndex *asus) noexcept
+{
+	// 専用codecの成功と行ごとの期限を持つ非空の専用本文だけを合算する
+	if( copyInf.contents.status != IndexRecordsStatus::SCHEMA_VALIDATED ||
+	   !copyInf.individualRecordExpiry || copyInf.contents.records.empty()) {
+		return IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE ;
+	}
+
+	const auto &asset = base.assetBytes() ;	// DCの圧縮を既に含む親の認証済み元バイト
+	// 他の親で認証した機種別ZIPを同じ容量に取り込まない
+	if( asus && (asus->manifest().baseManifestSha256 != asset.manifest().data().manifestSha256 ||
+				asus->manifest().baseAssetSha256 != asset.manifest().data().asset.sha256)) {
+		return IndexRecordsStatus::INDEX_SIZE_LIMIT ;
+	}
+
+	return checkSeparateIndexRegions(
+		{base.sources(), base.records()}, asset.manifest().data().asset.sizeBytes,
+		asset.expandedBytes().size(), dc, linked, overflow,
+		asus ? asus->records() : std::span<const AsusModelZipIndexRecord>{},
+		asus ? asus->manifest().asset.sizeBytes : 0U, asus ? asus->expandedSizeBytes() : 0U,
+		copyInf) ;
+}
+
+namespace {
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 別配布マニフェストと本文を署名前に親索引の原配布と照合します
+ * @tparam ManifestData 別配布用途を区別するマニフェストの値型です
+ * @tparam DecodeManifest 親に結合する指定用途の未認証マニフェストを検査する呼出し型です
+ * @param[in] raw 専用の署名対象となる原UTF-8です
+ * @param[in] gzip 専用の元圧縮バイトです
+ * @param[in] parent 原マニフェスト、既知の鍵IDとハッシュを保持する親v2の値です
+ * @param[in] parentGzip 同じ親のマニフェストに結合する元圧縮バイトです
+ * @param[in] nowUtc 親、専用索引と専用の全行の期限を評価する確認済みUTCです
+ * @param[out] firstExpiresAtUtc nullでなければ、全検査成功時だけ最短の元行・親・子の期限を書き込みます
+ * @param[in] area 指定用途の別配布本文の領域です
+ * @param[in] decodeManifest 専用マニフェストと元親を照合する同期処理です
+ * @param[out] validatedContents 指定時は成功した本文と実サイズを返します
+ * @return 親と専用領域の検査を完了した場合の未認証マニフェストです。失敗時はnulloptです
+ * @pre 呼出し側で親の配布用途と専用の各原行の発行根拠を確認します
+ * @note 元配布の構造と結合、全行の現在の元期限を検査し、署名・公開・取得を許可しません
+ */
+//------------------------------------------------------------------------------
+template <typename ManifestData, typename DecodeManifest>
+[[nodiscard]] std::optional<ManifestData> validateUnsignedParentBoundIndexData(
+	const std::string_view raw, const std::span<const std::byte> gzip,
+	const IndexManifestData &parent, const std::span<const std::byte> parentGzip,
+	const std::chrono::sys_seconds nowUtc, std::chrono::sys_seconds *firstExpiresAtUtc,
+	const RecordArea area, const DecodeManifest &decodeManifest,
+	IndexConsumerSupplementResult *validatedContents = nullptr) noexcept
+{
+	try {
+		const auto manifest = signed_index_detail::decodeIndexManifestData(
+			parent.manifestBytes, parent.keyId,
+			nowUtc) ;	// 親の原UTF-8を再解釈し、DTOだけを信頼しません
+		// 呼出しで指定した親v2と原マニフェスト、原圧縮の結合を確認します
+		if( parent.schemaVersion != 2U || !manifest.data || manifest.data->schemaVersion != 2U ||
+		   manifest.data->manifestSha256 != parent.manifestSha256 ||
+		   manifest.data->asset.sha256 != parent.asset.sha256) {
+			return std::nullopt ;
+		}
+
+		const auto &verifiedParent = *manifest.data ;	// 同じ親の原バイトから得た値です
+		const auto	asset		   = signed_index_detail::decodeIndexAssetData(
+			  verifiedParent, parentGzip, nowUtc) ;	// 親の圧縮を原長・ハッシュ・展開上限へ照合します
+		// 親の実圧縮が不一致か、公開用途外のDM欄を含む場合は拒否します
+		if( !asset.data || !asset.data->scopedModelsFrame.empty()) {
+			return std::nullopt ;
+		}
+
+		const auto &parentAsset = *asset.data ;	// 親の元圧縮に結合した展開本文とDC欄です
+		const auto	records		= signed_index_detail::decodeIndexRecordsData(
+			 verifiedParent, parentAsset.expanded,
+			 nowUtc) ;	// 親の通常本文を構造と原ハッシュに照合します
+		// 通常本文の完全な元行を用意できない場合は衝突検査へ進めません
+		if( !records.data) {
+			return std::nullopt ;
+		}
+
+		auto data = decodeManifest( raw, verifiedParent,
+								   nowUtc) ;	// 子の原UTF-8、親の実ハッシュと時刻の照合結果です
+		// 子マニフェストが同じ親に結合しない場合は専用圧縮の展開へ進みません
+		if( !data) {
+			return std::nullopt ;
+		}
+
+		// 未認証の元圧縮から得たDCだけを借用し、子との共通検査中に元発行時点で解釈します
+		auto checked = readParentBoundIndexData(
+			*data, gzip, verifiedParent, parentAsset.expanded.size(), records.data->sources,
+			records.data->records, nowUtc, area, [&verifiedParent, &parentAsset] {
+				return signed_index_detail::decodeIndexSupplementFrame(
+					verifiedParent, parentAsset.supplementFrame, parentAsset.expanded.size(),
+					parentAsset.expandedSha256, verifiedParent.publishedAtUtc) ;
+			}) ;
+		// 新しい署名に含める全行は、元発行時の検査に加え現在UTCでも有効であることを要求します
+		if( checked.contents.status == IndexRecordsStatus::SCHEMA_VALIDATED &&
+		   std::ranges::all_of( checked.contents.records, [nowUtc]( const auto &record) {
+			   return signed_index_detail::isInspectedIndexAcquisition( record, nowUtc, false) ;
+		   })) {
+			// 再開用の期限を要求した場合だけ、原行と親・子の最短を返します
+			if( firstExpiresAtUtc) {
+				auto first = checked.expiresAtUtc ;	// 親と子の既存の上限です
+				// 直前の検査で取得証拠と原期限を確認した全行を比較します
+				for( const auto &row : checked.contents.records) {
+					first = std::min( first, row.acquisitionDescriptor->attestation->validUntilUtc) ;
+				}
+
+				*firstExpiresAtUtc = first ;
+			}
+
+			// 合算検査に必要な場合だけ同じ親と照合した本文を渡します
+			if( validatedContents) {
+				*validatedContents = std::move( checked) ;
+			}
+
+			return data ;
+		}
+	} catch( ...) {
+		// この入口は検査失敗をnulloptへ集約し、部分値や認証結果を返しません
+		return std::nullopt ;
+	}
+
+	return std::nullopt ;
+}
+
+} // namespace
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 二段リンク規約の原マニフェストと専用本文を署名前に親v2と照合します
+ * @param[in] raw 専用の署名対象となる原UTF-8です
+ * @param[in] gzip 専用の元圧縮バイトです
+ * @param[in] parent 原マニフェスト、既知の鍵IDとハッシュを保持する親v2の値です
+ * @param[in] parentGzip 同じ親のマニフェストに結合する元圧縮バイトです
+ * @param[in] nowUtc 親、子と全行の期限を評価する確認済みUTCです
+ * @param[out] firstExpiresAtUtc nullでなければ、全検査成功時だけ元行・親・子の最短期限を返します
+ * @return 親結合と原規約・内容検査に合格した未認証マニフェストです。失敗時はnulloptです
+ * @pre 呼出し側で親と各行の発行根拠を確認します
+ */
+//------------------------------------------------------------------------------
+std::optional<LinkedTermsIndexManifestData> validateUnsignedLinkedTermsIndex(
+	const std::string_view raw, const std::span<const std::byte> gzip,
+	const IndexManifestData &parent, const std::span<const std::byte> parentGzip,
+	const std::chrono::sys_seconds nowUtc, std::chrono::sys_seconds *firstExpiresAtUtc) noexcept
+{
+	return validateUnsignedParentBoundIndexData<LinkedTermsIndexManifestData>(
+		raw, gzip, parent, parentGzip, nowUtc, firstExpiresAtUtc, RecordArea::LINKED_TERMS,
+		signed_index_detail::decodeUnsignedLinkedTermsIndexManifestData) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 公式Catalogの原マニフェストと本文を署名前に親v2・親DCに照合します
+ * @param[in] raw 子の署名対象となる原UTF-8です
+ * @param[in] gzip 子の元圧縮バイトです
+ * @param[in] parent 原マニフェスト、既知の鍵IDとハッシュを保持する親v2の値です
+ * @param[in] parentGzip 同じ親のマニフェストに結合する元圧縮バイトです
+ * @param[in] nowUtc 親、子と全行の期限を評価する確認済みUTCです
+ * @param[out] firstExpiresAtUtc nullでなければ、全検査成功時だけ元行・親・子の最短期限を返します
+ * @return 親結合と公式Catalogの元配布・全対象に合格した未認証マニフェストです。失敗時はnulloptです
+ * @pre 呼出し側で親と各行の発行根拠を確認します
+ */
+//------------------------------------------------------------------------------
+std::optional<CatalogOverflowIndexManifestData> validateUnsignedCatalogOverflowIndex(
+	const std::string_view raw, const std::span<const std::byte> gzip,
+	const IndexManifestData &parent, const std::span<const std::byte> parentGzip,
+	const std::chrono::sys_seconds nowUtc, std::chrono::sys_seconds *firstExpiresAtUtc) noexcept
+{
+	return validateUnsignedParentBoundIndexData<CatalogOverflowIndexManifestData>(
+		raw, gzip, parent, parentGzip, nowUtc, firstExpiresAtUtc, RecordArea::CATALOG_OVERFLOW,
+		signed_index_detail::decodeUnsignedCatalogOverflowIndexManifestData) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 署名前に元親と配置付きSFX専用マニフェスト・GZipを照合する
+ * @param[in] raw 専用マニフェストの元UTF-8
+ * @param[in] gzip 専用の元GZip
+ * @param[in] parent 元マニフェスト・鍵ID・原ハッシュを保持する親v2
+ * @param[in] parentGzip 同じ親v2の元GZip
+ * @param[in] nowUtc 親、子、各行の原期限を検査する現在UTC
+ * @param[out] firstExpiresAtUtc nullでなければ、成功時だけ親・子・元行の最短期限を返す
+ * @return 専用本文と親の照合が成立した未認証値。失敗時は空
+ * @note 署名、公開、取得・導入の権限を発行しない
+ */
+//------------------------------------------------------------------------------
+std::optional<CopyInfIndexManifestData> validateUnsignedCopyInfIndex(
+	const std::string_view raw, const std::span<const std::byte> gzip,
+	const IndexManifestData &parent, const std::span<const std::byte> parentGzip,
+	const std::chrono::sys_seconds nowUtc, std::chrono::sys_seconds *firstExpiresAtUtc) noexcept
+{
+	return validateUnsignedParentBoundIndexData<CopyInfIndexManifestData>(
+		raw, gzip, parent, parentGzip, nowUtc, firstExpiresAtUtc, RecordArea::COPY_INF,
+		signed_index_detail::decodeUnsignedCopyInfIndexManifestData) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ発行の通常本文と各専用配布の原バイトを署名前に合算して検査します
+ * @param[in] parent 公開用v2の検査済み親です
+ * @param[in] parentGzip 同じ親の元GZipです
+ * @param[in] overflow Catalog別配布。不在時は両方空です
+ * @param[in] linked 二段規約の元配布です。不在時は両方空です
+ * @param[in] asus 機種別の元配布です。不在時は両方空です
+ * @param[in] copyInf 配置付きSFX専用配布。不在時は両方空です
+ * @param[in] nowUtc 署名前に確認したUTCです
+ * @return 親、各配布、合計容量、競合が全て成立した場合だけSCHEMA_VALIDATEDです
+ * @note 借用入力を変更せず、認証型と署名を発行しません
+ */
+//------------------------------------------------------------------------------
+static IndexRecordsStatus validateUnsignedCompanionCoexistence(
+	const IndexManifestData &parent, const std::span<const std::byte> parentGzip,
+	const IndexCompanionPublicationBytes &overflow, const IndexCompanionPublicationBytes &linked,
+	const IndexCompanionPublicationBytes &asus, const IndexCompanionPublicationBytes &copyInf,
+	const std::chrono::sys_seconds nowUtc) noexcept
+{
+	try {
+		auto remaining = index_capacity::GZIP_BYTES ;	// 親を含む全実圧縮の残量です
+		// 全領域を展開する前に全元GZipの実サイズを合算します
+		for( const auto gzip : {parentGzip, overflow.gzip, linked.gzip, asus.gzip, copyInf.gzip}) {
+			require( gzip.size() <= remaining, IndexRecordsStatus::INDEX_SIZE_LIMIT) ;
+			remaining -= gzip.size() ;
+		}
+
+		require( overflow.manifest.empty() == overflow.gzip.empty() &&
+					copyInf.manifest.empty() == copyInf.gzip.empty() &&
+					linked.manifest.empty() == linked.gzip.empty() &&
+					asus.manifest.empty() == asus.gzip.empty(),
+				IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE) ;
+		IndexConsumerSupplementResult child ;	// 共通用途検査に合格した別配布です
+		// 発行に含まれるCatalogだけを、親と元本文を照合して容量へ加えます
+		if( !overflow.manifest.empty()) {
+			require( validateUnsignedParentBoundIndexData<CatalogOverflowIndexManifestData>(
+						overflow.manifest, overflow.gzip, parent, parentGzip, nowUtc, nullptr,
+						RecordArea::CATALOG_OVERFLOW,
+						signed_index_detail::decodeUnsignedCatalogOverflowIndexManifestData, &child)
+						.has_value(),
+					IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE) ;
+		}
+
+		IndexConsumerSupplementResult placed ;	// 同じ親で検査した配置付きSFXの原行です
+		// 配置付きSFXがある場合は、親と元配置と全行の期限を検査します
+		if( !copyInf.manifest.empty()) {
+			require( validateUnsignedParentBoundIndexData<CopyInfIndexManifestData>(
+						copyInf.manifest, copyInf.gzip, parent, parentGzip, nowUtc, nullptr,
+						RecordArea::COPY_INF,
+						signed_index_detail::decodeUnsignedCopyInfIndexManifestData, &placed)
+						.has_value(),
+					IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE) ;
+		}
+
+		IndexConsumerSupplementResult rules ;	// 親と実バイトを照合した二段規約だけを渡します
+		// 二段規約を同時に発行する場合は、元親と本文を署名前に照合します
+		if( !linked.manifest.empty()) {
+			require( validateUnsignedParentBoundIndexData<LinkedTermsIndexManifestData>(
+						linked.manifest, linked.gzip, parent, parentGzip, nowUtc, nullptr,
+						RecordArea::LINKED_TERMS,
+						signed_index_detail::decodeUnsignedLinkedTermsIndexManifestData, &rules)
+						.has_value(),
+					IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE) ;
+		}
+
+		std::vector<AsusModelZipIndexRecord> models ;		// 同じ親に照合した機種別の元行です
+		std::size_t							 modelBytes{} ;	// 機種別の実展開長です
+		// 機種別の配布も親と元行を検査した場合だけ合算に使います
+		if( !asus.manifest.empty()) {
+			require( validateUnsignedAsusModelZipIndex( asus.manifest, asus.gzip, parent, nowUtc,
+													  &models, &modelBytes)
+						.has_value(),
+					IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE) ;
+		}
+
+		const auto asset =
+			// 親の実圧縮です
+			signed_index_detail::decodeIndexAssetData( parent, parentGzip, nowUtc) ;
+		require( asset.data.has_value(), IndexRecordsStatus::INVALID_INDEX) ;
+		const auto base = signed_index_detail::decodeIndexRecordsData( parent, asset.data->expanded,
+																	  nowUtc) ;	// 通常本文です
+		require( base.data.has_value(), base.status) ;
+		IndexConsumerSupplementResult dc ;	// 同じ親の従来欄と展開実サイズです
+		// 通常の親GZipに従来欄があるときだけ元行と実展開長を計上します
+		if( !asset.data->supplementFrame.empty()) {
+			const auto transport = signed_index_detail::decodeIndexSupplementFrame(
+				parent, asset.data->supplementFrame, asset.data->expanded.size(),
+				asset.data->expandedSha256, parent.publishedAtUtc) ;	// 親に付属する実領域です
+			dc.contents = signed_index_detail::decodePublicationCatalogRecordsData(
+				parent, base.data->sources, base.data->records, transport, parent.publishedAtUtc) ;
+			require( dc.contents.status == IndexRecordsStatus::SCHEMA_VALIDATED, dc.contents.status) ;
+			dc.expandedSizeBytes = transport.expanded.size() ;
+		}
+
+		return checkSeparateIndexRegions( {base.data->sources, base.data->records},
+										 parentGzip.size(), asset.data->expanded.size(), dc, rules,
+										 child, models, asus.gzip.size(), modelBytes, placed) ;
+	} catch( const Failure &failure) {
+		return failure.status ;
+	} catch( const std::bad_alloc &) {
+		return IndexRecordsStatus::OUT_OF_MEMORY ;
+	} catch( ...) {
+		return IndexRecordsStatus::INTERNAL_FAILURE ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 必須のCatalog別配布と親・既存補足領域の容量と競合を署名前に確認します
+ * @param[in] parent 公開用v2の検査済み親です
+ * @param[in] parentGzip 同じ親の元GZipです
+ * @param[in] overflow 必須のCatalog別配布です
+ * @param[in] linked 二段規約の元配布です。不在時は両方空です
+ * @param[in] asus 機種別の元配布です。不在時は両方空です
+ * @param[in] nowUtc 署名前に確認したUTCです
+ * @return 各本文、合計枠、元配布の競合に合格したときSCHEMA_VALIDATEDです
+ */
+//------------------------------------------------------------------------------
+IndexRecordsStatus validateUnsignedCatalogOverflowCoexistence(
+	const IndexManifestData &parent, const std::span<const std::byte> parentGzip,
+	const IndexCompanionPublicationBytes &overflow, const IndexCompanionPublicationBytes &linked,
+	const IndexCompanionPublicationBytes &asus, const std::chrono::sys_seconds nowUtc) noexcept
+{
+	return validateUnsignedCompanionCoexistence( parent, parentGzip, overflow, linked, asus, {},
+												nowUtc) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 配置付きSFXを含む発行候補の親・既存領域・専用領域を署名前に合算する
+ * @param[in] parent 検査済み公開用v2の親マニフェスト
+ * @param[in] parentGzip 同じ親の原GZip
+ * @param[in] copyInf 必須の配置付きSFX専用本文と元マニフェスト
+ * @param[in] overflow 公式Catalogの別配布。不在時は両方空
+ * @param[in] linked 二段規約用の別配布。不在時は両方空
+ * @param[in] asus 機種別の別配布。不在時は両方空
+ * @param[in] nowUtc 親・全配布・全行の期限を確認するUTC
+ * @return 端末と同じ親結合、合計容量、領域間の競合に合格した場合だけSCHEMA_VALIDATED
+ * @note 入力は呼出し中だけ借用し、認証型と署名を発行しない
+ */
+//------------------------------------------------------------------------------
+IndexRecordsStatus validateUnsignedCopyInfCoexistence(
+	const IndexManifestData &parent, const std::span<const std::byte> parentGzip,
+	const IndexCompanionPublicationBytes &copyInf, const IndexCompanionPublicationBytes &overflow,
+	const IndexCompanionPublicationBytes &linked, const IndexCompanionPublicationBytes &asus,
+	const std::chrono::sys_seconds nowUtc) noexcept
+{
+	// 専用本文の欠損をCatalog側だけの成功で補完しない
+	if( copyInf.manifest.empty() || copyInf.gzip.empty()) {
+		return IndexRecordsStatus::INVALID_SUPPLEMENT_PURPOSE ;
+	}
+
+	return validateUnsignedCompanionCoexistence( parent, parentGzip, overflow, linked, asus, copyInf,
+												nowUtc) ;
 }
 
 //------------------------------------------------------------------------------
@@ -3639,6 +5052,51 @@ IndexSupplementRecordsResult signed_index_detail::decodeIndexSupplementRecordsDa
 	}
 
 	return result ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 自動公開のDCを共通構造・公式Catalogの元配布証拠・全対象へ結びます
+ * @param[in] manifest 元圧縮と世代・内容を照合済みのマニフェストです
+ * @param[in] baseSources 同asset本文の元取得元です
+ * @param[in] baseRecords 同asset本文の元レコードです
+ * @param[in] transport 同assetの追加欄の運搬結果です
+ * @param[in] nowUtc 現在の署名評価時刻、又は認証した原発行UTCです
+ * @return 共通構造・用途・対象の成立時だけ公式Catalog候補の原行を返します
+ * @note 公開権限や取得資格を発行しません。Windows最低buildの検査は呼出しworkerのMTAです
+ */
+//------------------------------------------------------------------------------
+IndexSupplementRecordsResult signed_index_detail::decodePublicationCatalogRecordsData(
+	const IndexManifestData &manifest, const std::span<const IndexRecordSource> baseSources,
+	const std::span<const IndexDistributionRecord> baseRecords,
+	const IndexAssetSupplementResult			  &transport,
+	const std::optional<std::chrono::sys_seconds>  nowUtc) noexcept
+{
+	auto result = decodeIndexSupplementRecordsData( manifest, baseSources, baseRecords, transport,
+												   nowUtc) ;	// 同じ原バイトの構造と共通限界です
+	// 構造拒否の理由を追加の公開用途拒否へ置換しません
+	if( result.status != IndexRecordsStatus::SCHEMA_VALIDATED) {
+		return result ;
+	}
+
+	try {
+		validatePublicationCatalogScope( result.sources, result.records) ;
+		return result ;
+	} catch( const Failure &failure) {
+		return {transport.status, failure.status, failure.error, {}, {}} ;
+	} catch( const std::bad_alloc &) {
+		return {transport.status,
+				IndexRecordsStatus::OUT_OF_MEMORY,
+				static_cast<NativeError>( E_OUTOFMEMORY),
+				{},
+				{}} ;
+	} catch( ...) {
+		return {transport.status,
+				IndexRecordsStatus::INTERNAL_FAILURE,
+				static_cast<NativeError>( E_UNEXPECTED),
+				{},
+				{}} ;
+	}
 }
 
 //------------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 /**
  * @file signed_index_acquisition_adapter.h
  * @brief 保存署名索引を既存取得承認・一回grantと内容検査入力へ結びます
- * @version 01.19.00
+ * @version 01.20.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -42,6 +42,8 @@
  * Ver.01.17.00 Shunji Ogawa  2026/11/23  WiXの検査専用取得を元機器と実公式アンカーへ結合
  * Ver.01.18.00 Shunji Ogawa  2026/11/23  同じWiX取得票の照合と端末の再観測を分ける
  * Ver.01.19.00 Shunji Ogawa  2026/11/27  二段の公式規約を取得前の同意へ結ぶ
+ * Ver.01.19.01 Shunji Ogawa  2026/11/29  公式Catalog互換属性の取得前再観測を契約に追加
+ * Ver.01.20.00 Shunji Ogawa  2026/12/02  規約の再確認条件を元配布行に結合
  * </pre>
  *
  * @note 同workerで直列使用します。通常profileは配布鍵のrevision1取得認可を別登録します
@@ -435,11 +437,11 @@ private:
 		OfficialHttpClient &client, const HttpCancellationCallback &cancellation, bool recheck) ;
 	/**
 	 * @brief 承認済み操作で再確認が必要な規約の形式を判定する
-	 * @param[in] terms 同じ署名記述子の元規約
-	 * @return ZIP内の明示規約または二段リンク用の場合true
+	 * @param[in] record 元の取得記述と専用配布証拠に結ぶ認証済み配布行
+	 * @return ZIP内の明示規約、二段リンク用又は配置付きSFXの規約の場合true
 	 */
 	[[nodiscard]] static bool requiresApprovedTermsRecheck(
-		const IndexAcquisitionTerms &terms) noexcept ;
+		const IndexDistributionRecord &record) noexcept ;
 	/**
 	 * @brief 所有中の承認済み操作へ規約の再確認を結びます
 	 * @param[in,out] preparation 元承認状態を所有するsessionです。新しい承認は発行しません
@@ -480,7 +482,7 @@ private:
 	[[nodiscard]] NativeError reobservePlatformMachine( const IndexDistributionRecord &record,
 													   IndexLookupContext current) const ;
 	/**
-	 * @brief 元承認の機種、完全Hardware ID又は必須群を現在の属性から再確認する
+	 * @brief 元承認の機種、Hardware／Compatible ID又は必須群を現在の属性から再確認します
 	 * @param[in] record 同じ取得対象の元署名レコードです
 	 * @param[in] target 元承認の変更不可な取得対象です
 	 * @param[in] current 同じ操作・スキャン・インベントリです

@@ -2,7 +2,7 @@
 /**
  * @file signed_index_candidate_binding_tests.cpp
  * @brief 真署名索引から通常候補とfake指定導入へ接続する有限fixtureを検証します
- * @version 01.65.01
+ * @version 01.80.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -112,6 +112,28 @@
  * Ver.01.64.01 Shunji Ogawa  2026/11/26  宣言・分岐・反復のコメントの意図を補足
  * Ver.01.65.00 Shunji Ogawa  2026/11/27  署名索引のDisplay更新で付随INF欠落と登録後の検証を確認
  * Ver.01.65.01 Shunji Ogawa  2026/11/28  署名の原本文と追加欄に固有の期限を検査
+ * Ver.01.66.00 Shunji Ogawa  2026/11/28  Catalogの版別期限と取得の境界を通常経路で検査
+ * Ver.01.66.01 Shunji Ogawa  2026/11/29  署名済みCatalogと端末互換IDの凍結証拠を照合
+ * Ver.01.66.02 Shunji Ogawa  2026/11/29  互換属性の候補・取得・導入と属性変更を確認
+ * Ver.01.66.03 Shunji Ogawa  2026/11/29  Windows同梱版置換の順位、提供者と登録後の変化を確認
+ * Ver.01.67.00 Shunji Ogawa  2026/11/29  機種別索引の失敗から通常候補を隔離する対照を追加
+ * Ver.01.68.00 Shunji Ogawa  2026/11/29  機種別の完全Hardware・期限・通常画面の参照を回帰
+ * Ver.01.69.00 Shunji Ogawa  2026/11/29  選択した同一端末の現在クラスと完全IDの再照合を確認
+ * Ver.01.70.00 Shunji Ogawa  2026/11/29  ASUS検査専用の選択・直前再照合・残計画を検証
+ * Ver.01.70.01 Shunji Ogawa  2026/11/29  ASUSの利用者指定ZIPの選択境界を検証
+ * Ver.01.71.00 Shunji Ogawa  2026/11/29  専用規約索引の受信、端末別証拠と通常の同意前計画を検証
+ * Ver.01.72.00 Shunji Ogawa  2026/11/29  公式Catalog追加欄と専用規約行の同時照合と独立失敗を検証
+ * Ver.01.73.00 Shunji Ogawa  2026/11/29  公式Catalog別配布の容量・失効と通常照合を検証
+ * Ver.01.74.00 Shunji Ogawa  2026/11/29  Catalog別配布の匿名三入口と公開読戻しの期限を検証
+ * Ver.01.74.01 Shunji Ogawa  2026/11/29  同梱一覧の重複とWindowsの現用フラグの変化を検証
+ * Ver.01.75.00 Shunji Ogawa  2026/11/29  PCIブリッジの現用サービスと上位フィルターの追記競合を検証
+ * Ver.01.75.01 Shunji Ogawa  2026/11/30  公式Catalogの再観測と非表示対象の取得拒否を検証
+ * Ver.01.76.00 Shunji Ogawa  2026/12/01  通常索引の処理打切り時に機種別候補を保持する回帰を追加
+ * Ver.01.76.01 Shunji Ogawa  2026/12/02  継続計画から非表示の旧観測だけを除くことを検証
+ * Ver.01.77.00 Shunji Ogawa  2026/12/02  独立SoftwareComponentの通常署名索引による更新準備を検証
+ * Ver.01.78.00 Shunji Ogawa  2026/12/03  音声子と親の現在状態、現用順位と再読取りを検証
+ * Ver.01.79.00 Shunji Ogawa  2026/12/03  音声子の現用日時が同じ日付内で変わる対照を追加
+ * Ver.01.80.00 Shunji Ogawa  2026/12/04  Store関連付け更新でINFの版行以外の変更を拒否する回帰を追加
  * </pre>
  *
  * @note Worker内だけで直列使用し、公開設定から取得権限を生成しません
@@ -126,12 +148,16 @@
 #include "platform/official_download_grant.h"
 #include "platform/official_download_workspace.h"
 #include "platform/official_http_transport.h"
+#include "platform/public_index_readback.h"
 #include "platform/inf_dependency_native_internal.h"
 #include "platform/official_inf_models_native_internal.h"
 #include "platform/signed_index_acquisition_adapter.h"
 #include "platform/signed_index_acquisition_adapter_internal.h"
+#include "platform/signed_index_asus_model_zip.h"
+#include "platform/signed_index_manifest_internal.h"
 #include "platform/signed_index_record_lookup.h"
 #include "platform/signed_index_records.h"
+#include "platform/signed_index_refresh.h"
 #include "platform/storage_inf_effects_internal.h"
 #include "platform/windows_product_type.h"
 #include "core/restore_point_service.h"
@@ -1471,6 +1497,20 @@ struct NativeFixtureState {
 	std::set<std::wstring>				   originalSections ;
 	/// Windows側のCompatible IDへだけ返すopaque literalです。署名record/INF/結果DTOは変更しません
 	std::wstring						   opaqueCompatibleId ;
+	/// 現用ドライバーの一致順位を確認する人工MatchingDeviceIdです。空なら既定値です
+	std::wstring_view					   catalogCurrentMatch ;
+	/// 現用ノードの同梱属性を返す場合の有限な模擬入力です
+	bool								   currentInbox{} ;
+	/// 対象を登録した後に同梱属性の証拠が消える対照です
+	bool								   loseInboxAfterStage{} ;
+	/// 現用ノードの同じWindows APIが返す順位を指定します。空なら既定値です
+	std::optional<std::uint32_t>		   inboxFixtureCurrentRank ;
+	/// 同一属性で互換一覧に返すノードの数です
+	DWORD								   inboxFixtureCompatibleNodes{1U} ;
+	/// 同一属性の一覧の末尾でWindowsの現用フラグを持つノードの数です
+	DWORD								   inboxFixtureInstalledNodes{1U} ;
+	/// 登録後に現用フラグだけを失う対照です
+	bool								   loseInstalledFlagAfterStage{} ;
 	/// 第二端末のHardwareIdsに追加する人工IDです。空の場合は元の単一IDです
 	std::wstring_view					   additionalSecondDeviceHardwareId ;
 	/// 混在条件の明示fake WUA導入数です。通常OSのAPI呼出しを含みません
@@ -1497,6 +1537,16 @@ struct NativeFixtureState {
 	bool										   requiredRoles{} ;
 	/// 元AddComponentへ結合する人工SWCを含む場合trueです
 	bool										   componentChild{} ;
+	/// 最初から存在する人工SoftwareComponentだけを通常の現在行にします
+	bool										   independentComponent{} ;
+	/// 音声子と別インスタンスの親を再読取りする場合trueです
+	bool										   audioRelationship{} ;
+	/// 音声子の登録を残して現在の存在だけを失わせる場合trueです
+	bool										   audioChildAbsent{} ;
+	/// 音声子の元親が停止している場合trueです
+	bool										   audioParentStopped{} ;
+	/// 音声子の現用日時だけを同じ日付の1秒後へ変える場合trueです
+	bool										   audioCurrentDateChanged{} ;
 	/// 二つまでの必要SWC子の指定呼出し数です
 	std::array<std::uint32_t, 2U>				   childInstalls{} ;
 	/// 実Windows INFを使わない保護された登録rootの所有です
@@ -2386,10 +2436,11 @@ BOOL WINAPI enumInventory( [[maybe_unused]] HDEVINFO set, DWORD index, PSP_DEVIN
 			: (activeNative->nativeCase == SignedIndexBindingNativeCase::KNOWN_CLASS_MISMATCH &&
 					   activeNative->changed
 				   ? NET_CLASS
-			   : activeNative->storage ? fixtureStorageClass()
-			   : activeNative->display ? DISPLAY_CLASS
-			   : activeNative->network ? NET_CLASS
-									   : PORTS_CLASS) ;
+			   : activeNative->storage				? fixtureStorageClass()
+			   : activeNative->display				? DISPLAY_CLASS
+			   : activeNative->independentComponent ? COMPONENT_CLASS
+			   : activeNative->network				? NET_CLASS
+													: PORTS_CLASS) ;
 	// 初回端末のUnknownと既登録クラスを互換一覧構築前の元情報にします
 	if( declarativeCase()) {
 		device->ClassGuid = initialState() ? GUID_DEVCLASS_UNKNOWN : DECLARATIVE_CLASS ;
@@ -2464,6 +2515,12 @@ BOOL WINAPI openDevice( HDEVINFO set, PCWSTR instance, [[maybe_unused]] HWND par
 		return TRUE ;
 	}
 
+	// 独立したSoftwareComponentの再照会は最初のpresent列挙と同じnodeへ結びます
+	if( activeNative && activeNative->independentComponent && instance && flags == 0U &&
+	   std::wstring_view{instance} == L"SWC\\SYNTH_INDEPENDENT\\FIXTURE") {
+		return enumInventory( set, 0U, device) ;
+	}
+
 	// 第三の不足nodeは第一/第二deviceへaliasしません
 	if( activeNative &&
 	   activeNative->nativeCase == SignedIndexBindingNativeCase::INITIAL_SAME_ID_OTHER_INCOMPLETE &&
@@ -2515,6 +2572,9 @@ BOOL WINAPI instanceId( [[maybe_unused]] HDEVINFO set, PSP_DEVINFO_DATA device, 
 			: L"" ;	// 新三nodeだけの人工instanceです
 	const std::wstring_view value =
 		!dynamicValue.empty() ? std::wstring_view{dynamicValue}
+		: activeNative->audioRelationship && device && device->DevInst == 2U
+			? L"TESTBUS\\SYNTH_0002\\FIXTURE"
+		: activeNative->independentComponent ? L"SWC\\SYNTH_INDEPENDENT\\FIXTURE"
 		: device && device->DevInst == 5U &&
 				activeNative->nativeCase ==
 					SignedIndexBindingNativeCase::INITIAL_SAME_ID_OTHER_INCOMPLETE
@@ -2569,6 +2629,12 @@ CONFIGRET WINAPI nodeStatus( PULONG status, PULONG problem, [[maybe_unused]] DEV
 			activeNative->appliedDeviceInstalls[instance - 1U] != 0U))) ;	// 実fake API後だけです
 	*status	 = initial ? DN_HAS_PROBLEM : DN_STARTED | DN_DRIVER_LOADED ;
 	*problem = initial ? CM_PROB_FAILED_INSTALL : 0U ;
+	// 音声子の元親だけの停止を返し、子の現在状態と区別します
+	if( activeNative && activeNative->audioRelationship && activeNative->audioParentStopped &&
+	   instance == 2U) {
+		*status = DN_DRIVER_LOADED ;
+	}
+
 	// 第一自身だけの変化と異なり、第二自身の実問題変化は直前再検証へ残します
 	if( batchFaultApplies( SignedIndexBindingBatchFault::SECOND_STATE_CHANGED, instance)) {
 		*problem = CM_PROB_DISABLED ;
@@ -2614,6 +2680,11 @@ FILETIME date( bool candidate) noexcept
 	time.wYear	= 2026 ;
 	time.wMonth = 10 ;
 	time.wDay	= candidate ? 11 : 1 ;
+	// 音声子の現用日時にだけ、表示日では判別できない差を返します
+	if( !candidate && activeNative && activeNative->audioCurrentDateChanged) {
+		time.wSecond = 1 ;
+	}
+
 	// Windows表現へ変換した固定日付の所有出力
 	FILETIME result{} ;
 	SystemTimeToFileTime( &time, &result) ;
@@ -2783,10 +2854,11 @@ BOOL WINAPI property( [[maybe_unused]] HDEVINFO set, PSP_DEVINFO_DATA device, co
 					: (activeNative->nativeCase == SignedIndexBindingNativeCase::KNOWN_CLASS_MISMATCH &&
 					   activeNative->changed
 						   ? NET_CLASS
-					   : activeNative->storage ? fixtureStorageClass()
-					   : activeNative->display ? DISPLAY_CLASS
-					   : activeNative->network ? NET_CLASS
-											   : PORTS_CLASS) ;
+					   : activeNative->storage				? fixtureStorageClass()
+					   : activeNative->display				? DISPLAY_CLASS
+					   : activeNative->independentComponent ? COMPONENT_CLASS
+					   : activeNative->network				? NET_CLASS
+															: PORTS_CLASS) ;
 	// 端末のクラスはステージングで生じた対象クラス登録とは独立に保持します
 	if( declarativeCase()) {
 		guid = initialState() ? GUID_DEVCLASS_UNKNOWN : DECLARATIVE_CLASS ;
@@ -2815,6 +2887,8 @@ BOOL WINAPI property( [[maybe_unused]] HDEVINFO set, PSP_DEVINFO_DATA device, co
 	DEVPROP_BOOLEAN present =
 		((updated &&
 		  activeNative->nativeCase == SignedIndexBindingNativeCase::STORAGE_POST_ABSENT) ||
+		 (activeNative->audioRelationship && activeNative->audioChildAbsent && device &&
+		  device->DevInst == 1U) ||
 		 ((activeNative->nativeCase == SignedIndexBindingNativeCase::DISAPPEARED ||
 		   activeNative->nativeCase == SignedIndexBindingNativeCase::INITIAL_DISAPPEARED) &&
 		  activeNative->changed))
@@ -2824,6 +2898,7 @@ BOOL WINAPI property( [[maybe_unused]] HDEVINFO set, PSP_DEVINFO_DATA device, co
 	const std::wstring_view hardware =
 		scoped && device && device->DevInst == 1U && !scoped->originalHardwareId.empty()
 			? scoped->originalHardwareId
+		: activeNative->independentComponent ? L"SWC\\SYNTH_INDEPENDENT"
 		: !activeNative->distributionDevices.empty() && device && device->DevInst > 0U &&
 				device->DevInst <= activeNative->distributionDevices.size()
 			? std::wstring_view{activeNative->distributionDevices[device->DevInst - 1U].hardwareId}
@@ -2930,7 +3005,9 @@ BOOL WINAPI property( [[maybe_unused]] HDEVINFO set, PSP_DEVINFO_DATA device, co
 		else if( sameKey( *key, DEVPKEY_Device_Driver)) {
 			text = declarativeCase()	   ? L"{c054bd69-a76e-4caa-a915-e3ce9a285b62}\\0001"
 				   : activeNative->display ? L"{4d36e968-e325-11ce-bfc1-08002be10318}\\0001"
-										   : L"{4d36e978-e325-11ce-bfc1-08002be10318}\\0001" ;
+				   : activeNative->independentComponent
+					   ? L"{5c4c3332-344d-483c-8739-259e934c9cc8}\\0001"
+					   : L"{4d36e978-e325-11ce-bfc1-08002be10318}\\0001" ;
 		}
 		// 現在INF要求だけへ固定公開名を返します
 		else if( sameKey( *key, DEVPKEY_Device_DriverInfPath)) {
@@ -2939,6 +3016,11 @@ BOOL WINAPI property( [[maybe_unused]] HDEVINFO set, PSP_DEVINFO_DATA device, co
 						   !activeNative->appliedInfNames[device->DevInst - 1U].empty()
 					   ? activeNative->appliedInfNames[device->DevInst - 1U]
 					   : L"oemfixture.inf" ;
+		}
+		// 模擬した音声子の現在登録を、現用ノードと同じ名前の導入節で返します
+		else if( activeNative->audioRelationship && device && device->DevInst == 1U &&
+				sameKey( *key, DEVPKEY_Device_DriverInfSection)) {
+			text = L"Install" ;
 		}
 		// 現在版要求へ各試験modeの既知版を返します
 		else if( sameKey( *key, DEVPKEY_Device_DriverVersion)) {
@@ -2973,7 +3055,7 @@ BOOL WINAPI property( [[maybe_unused]] HDEVINFO set, PSP_DEVINFO_DATA device, co
 		// Class要求へNetまたはPortsの固定classを返します
 		else if( sameKey( *key, DEVPKEY_Device_Class)) {
 			text =
-				child				? L"SoftwareComponent"
+				child || activeNative->independentComponent ? L"SoftwareComponent"
 				: declarativeCase() ? (initialState() ? L"Unknown" : DECLARATIVE_NAME)
 				: activeNative->nativeCase == SignedIndexBindingNativeCase::INITIAL_CLASS_UNKNOWN
 					? L"Unknown"
@@ -3007,9 +3089,10 @@ BOOL WINAPI property( [[maybe_unused]] HDEVINFO set, PSP_DEVINFO_DATA device, co
 				*type = DEVPROP_TYPE_UINT32 ;
 			}
 		}
-		// matching ID要求へ人工Hardware IDを返します
+		// Catalogの互換属性を試す場合は、同じ役割の現用一致に固定します
 		else if( sameKey( *key, DEVPKEY_Device_MatchingDeviceId)) {
-			text = hardware ;
+			text = activeNative->catalogCurrentMatch.empty() ? hardware
+															 : activeNative->catalogCurrentMatch ;
 		}
 		// enumerator要求へ人工bus名を返します
 		else if( sameKey( *key, DEVPKEY_Device_EnumeratorName)) {
@@ -3030,6 +3113,11 @@ BOOL WINAPI property( [[maybe_unused]] HDEVINFO set, PSP_DEVINFO_DATA device, co
 				   SignedIndexBindingNativeCase::STORAGE_SHARED_WRONG_SERVICE) {
 				text = L"UnrelatedService" ;
 			}
+		}
+		// 音声子は自分と別の一台に結びます
+		else if( sameKey( *key, DEVPKEY_Device_Parent) && activeNative->audioRelationship && device &&
+				device->DevInst == 1U) {
+			text = L"TESTBUS\\SYNTH_0002\\FIXTURE" ;
 		}
 		// 元SWC子の親だけを返し、別deviceへaliasしません
 		else if( sameKey( *key, DEVPKEY_Device_Parent) && child) {
@@ -3191,7 +3279,8 @@ BOOL WINAPI buildDrivers( HDEVINFO set, [[maybe_unused]] PSP_DEVINFO_DATA device
 			: activeNative->network ? NET_CLASS
 									: PORTS_CLASS ;
 		// 必要roleのnative Classは同実INF byteから返します
-		if( activeNative->requiredRoles || activeNative->originalIntelArchive) {
+		if( activeNative->requiredRoles || activeNative->originalIntelArchive ||
+		   activeNative->independentComponent) {
 			std::array<wchar_t, 128U> name{} ;		// 有限返却名です
 			DWORD					  required{} ;	// NUL込み必要数です
 			// 役割別実INF未確認では成功nodeを生成しません
@@ -3300,7 +3389,8 @@ BOOL WINAPI enumDrivers( HDEVINFO set, [[maybe_unused]] PSP_DEVINFO_DATA device,
 							  batchFaultApplies( SignedIndexBindingBatchFault::SECOND_RANK_UNKNOWN,
 												device->DevInst) ;	// 第二の正式空終端です
 	const DWORD count =
-		candidate && storageOwnerPeer( device ? device->DevInst : 0U) &&
+		!candidate ? activeNative->inboxFixtureCompatibleNodes
+		: storageOwnerPeer( device ? device->DevInst : 0U) &&
 				activeNative->nativeCase ==
 					SignedIndexBindingNativeCase::STORAGE_SHARED_INCOMPATIBLE
 			? 0U
@@ -3314,7 +3404,7 @@ BOOL WINAPI enumDrivers( HDEVINFO set, [[maybe_unused]] PSP_DEVINFO_DATA device,
 		: activeNative->nativeCase == SignedIndexBindingNativeCase::RANK_ENUMERATION_LIMIT ? 512U
 		: activeNative->nativeCase == SignedIndexBindingNativeCase::RANK_TIE_THEN_BETTER
 			? 3U
-			: 2U ;	// candidate以外の現在nodeは一件のままです
+			: 2U ;	// 候補の件数は元試験条件を維持します
 	// 固定件数の後に元の正常終端または明示した途中障害を返します
 	if( index >= count) {
 		SetLastError( rankCase && activeNative->nativeCase ==
@@ -3396,7 +3486,7 @@ BOOL WINAPI enumDrivers( HDEVINFO set, [[maybe_unused]] PSP_DEVINFO_DATA device,
 									   : activeNative->currentProvider.c_str()) ;
 	wcscpy_s( driver->MfgName, L"Fixture Vendor") ;
 	wcscpy_s( driver->Description, L"Fixture Device") ;
-	driver->Reserved = rankCase ? static_cast<ULONG_PTR>( index) + 1U : 1U ;
+	driver->Reserved = rankCase || !candidate ? static_cast<ULONG_PTR>( index) + 1U : 1U ;
 	// 元tupleの一要素だけが異なる低rank nodeを同じ列挙へ混ぜます
 	if( rankCase && index == 1U) {
 		// Provider完全一致をrankの良さで補完しません
@@ -3444,11 +3534,15 @@ BOOL WINAPI enumDrivers( HDEVINFO set, [[maybe_unused]] PSP_DEVINFO_DATA device,
 				originalHash == expected->infSha256 ;
 		}
 
-		// 固定した入力条件だけを分離し、他対象や期待へ流用しません
+		const bool stagedCatalog = !activeNative->catalogCurrentMatch.empty() &&
+								   activeNative->stages != 0U &&
+								   std::wstring_view{activeNative->parameters[i].DriverPath} ==
+									   activeNative->stagedPaths[0].data() ;	// 同じ人工登録先です
+		// 同じCatalog INFの既知登録先も、元の実fixture INFから各directiveを読み取ります
 		if( !device ||
 		   device->DevInst == 0U ||	// 固定した原入力/負例だけを処理し、他条件の期待を変更しません
 		   device->DevInst > activeNative->distributionDevices.size() ||
-		   (!stagedOriginal &&
+		   (!stagedOriginal && !stagedCatalog &&
 			std::filesystem::path{activeNative->parameters[i].DriverPath}.filename().native() !=
 				std::filesystem::path{
 					activeNative->distributionDevices[device->DevInst - 1U].infIdentity}
@@ -3479,9 +3573,16 @@ BOOL WINAPI enumDrivers( HDEVINFO set, [[maybe_unused]] PSP_DEVINFO_DATA device,
 BOOL WINAPI driverDetail( HDEVINFO set, PSP_DEVINFO_DATA device, PSP_DRVINFO_DATA_W driver,
 						 PSP_DRVINFO_DETAIL_DATA_W detail, DWORD capacity, PDWORD required)
 {
-	const auto i	 = setIndex( set) ;	// この呼出しで選択した検索パラメーター
-	const bool model = declarativeCase() && i < 32U &&
-					   activeNative->parameters[i].DriverPath[0] ;	// 元行を持つ単一INFの照会
+	const auto i			= setIndex( set) ;	// この呼出しで選択した検索パラメーター
+	const bool catalogModel = activeNative && !activeNative->catalogCurrentMatch.empty() &&
+							  i < 32U &&
+							  activeNative->parameters[i].DriverPath[0] ;	// 元Catalog INFの一行です
+	const bool componentModel =
+		activeNative && activeNative->independentComponent && i < 32U &&
+		activeNative->parameters[i].DriverPath[0] ;	// 独立SoftwareComponentの元行です
+	const bool model = catalogModel || componentModel ||
+					   (declarativeCase() && i < 32U &&
+						activeNative->parameters[i].DriverPath[0]) ;	// 元行を持つ単一INFの照会
 	const bool nullRow =
 		model && activeNative->nativeCase ==
 					 SignedIndexBindingNativeCase::DECLARATIVE_NULL_ROW ;	// 無作用の元行
@@ -3494,14 +3595,19 @@ BOOL WINAPI driverDetail( HDEVINFO set, PSP_DEVINFO_DATA device, PSP_DRVINFO_DAT
 		L"TESTBUS\\SYNTH_0001\0TESTBUS\\SYNTH_COMPAT\0TESTBUS\\SYNTH_FALLBACK\0" ;	// 元行の二重終端
 	constexpr wchar_t reorderedIds[] =
 		L"TESTBUS\\SYNTH_0001\0TESTBUS\\SYNTH_FALLBACK\0TESTBUS\\SYNTH_COMPAT\0" ;	// 同じ文字数とID集合
-	constexpr wchar_t nullIds[] = L"TESTBUS\\SYNTH_NULL" ;							// 互換IDなしの一行
-	const auto		  ids		= nullRow	? std::span<const wchar_t>{nullIds}
-								  : reorder ? std::span<const wchar_t>{reorderedIds}
-											: std::span<const wchar_t>{kernelIds} ;	// APIで返す全可変領域
-	const DWORD		  bytes =
-		  model
-				  ? static_cast<DWORD>( offsetof( SP_DRVINFO_DETAIL_DATA_W, HardwareID) + ids.size_bytes())
-				  : sizeof( SP_DRVINFO_DETAIL_DATA_W) ;	// 二段階の両方で返す元byte長
+	constexpr wchar_t nullIds[]	   = L"TESTBUS\\SYNTH_NULL" ;						// 互換IDなしの一行
+	constexpr wchar_t catalogIds[] = L"TESTBUS\\SYNTH_0001" ;						// 元Catalog Modelsに唯一ある主IDです
+	constexpr wchar_t componentIds[] =
+		L"SWC\\SYNTH_INDEPENDENT" ;	// 独立SoftwareComponent Modelsの主IDです
+	const auto	ids = componentModel ? std::span<const wchar_t>{componentIds}
+					  : catalogModel ? std::span<const wchar_t>{catalogIds}
+					  : nullRow		 ? std::span<const wchar_t>{nullIds}
+					  : reorder		 ? std::span<const wchar_t>{reorderedIds}
+									 : std::span<const wchar_t>{kernelIds} ;	// APIで返す全可変領域
+	const DWORD bytes =
+		model
+			? static_cast<DWORD>( offsetof( SP_DRVINFO_DETAIL_DATA_W, HardwareID) + ids.size_bytes())
+			: sizeof( SP_DRVINFO_DETAIL_DATA_W) ;	// 二段階の両方で返す元byte長
 	// 必要detail byte長の出力先がある場合だけ値を返します
 	if( required) {
 		*required = bytes ;
@@ -3717,6 +3823,30 @@ BOOL WINAPI driverRank( HDEVINFO set, [[maybe_unused]] PSP_DEVINFO_DATA device,
 	}
 
 	params->Rank = activeNative->parameters[i].DriverPath[0] ? 1U : 0xFFFU ;
+	// 同梱属性は現在ノードの成功したWindows APIだけが返します
+	if( !activeNative->parameters[i].DriverPath[0]) {
+		params->Rank  = activeNative->inboxFixtureCurrentRank.value_or( params->Rank) ;
+		params->Flags = activeNative->currentInbox &&
+								(!activeNative->loseInboxAfterStage || activeNative->stages == 0U)
+							? DNF_INBOX_DRIVER
+							: 0U ;
+		const bool installed =
+			driver &&
+			driver->Reserved >
+				activeNative->inboxFixtureCompatibleNodes -
+					activeNative->inboxFixtureInstalledNodes ;	// 一覧の末尾を現用行として返します
+		// 現用フラグと同梱フラグを別に観測します
+		if( installed &&
+		   (!activeNative->loseInstalledFlagAfterStage || activeNative->stages == 0U)) {
+			params->Flags |= DNF_INSTALLEDDRIVER ;
+		}
+
+		// 現用行を同一属性の別行より後に置き、別行の順位と区別します
+		if( activeNative->inboxFixtureCompatibleNodes > 1U && driver && driver->Reserved == 1U) {
+			++params->Rank ;
+		}
+	}
+
 	// 子の元観測後だけ同候補nodeのWindows rankを変えます
 	if( device && device->DevInst >= 3U && activeNative->requiredChildEvidenceChanged &&
 	   activeNative->nativeCase == SignedIndexBindingNativeCase::REQUIRED_CHILD_RANK_CHANGED &&
@@ -8171,8 +8301,8 @@ void testUniqueWindowsRankBinding( TestContext							&context,
 			  << ", real OS changes=0\n" ;
 }
 
-/** @brief 選択端末の上位フィルターの二段階読取りを模擬する元データです */
-struct WifiBusFilterReadCase {
+/** @brief 選択端末の文字列プロパティの二段階読取りを模擬する元データです */
+struct HandlerPropertyReadCase {
 	/// 終端を含む原UTF-16データです
 	std::span<const wchar_t> value ;
 	/// 最初の容量照会の診断です
@@ -8188,6 +8318,39 @@ struct WifiBusFilterReadCase {
 	/// 検査が返す元観測状態です
 	MtdHandlerState			 expectedState{MtdHandlerState::PRESENT} ;
 } ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 一つの架空プロパティの容量照会又は元データ取得に応答する
+ * @param[in] fixture 読取りの元データと型・診断です
+ * @param[out] type 当該呼び出しの型です
+ * @param[out] buffer 容量照会ではnull、本取得では元バイトの出力です
+ * @param[in] capacity 出力容量のバイト数です
+ * @param[out] required 当該呼び出しの元容量です
+ * @return 本取得成功でTRUE、容量照会と元失敗では診断を設定してFALSEです
+ */
+//------------------------------------------------------------------------------
+BOOL readHandlerPropertyFixture( const HandlerPropertyReadCase &fixture, DEVPROPTYPE &type,
+								PBYTE buffer, DWORD capacity, DWORD &required)
+{
+	required = static_cast<DWORD>( fixture.value.size_bytes()) ;
+	// 最初の照会は元型と容量だけを観測します
+	if( !buffer) {
+		type = fixture.firstType ;
+		SetLastError( fixture.firstError) ;
+		return FALSE ;
+	}
+
+	// 正しい容量でも二回目が独立に失敗し得ることを確認します
+	if( capacity != required || fixture.secondError != ERROR_SUCCESS) {
+		SetLastError( capacity != required ? ERROR_INSUFFICIENT_BUFFER : fixture.secondError) ;
+		return FALSE ;
+	}
+
+	type = fixture.secondType ;
+	std::memcpy( buffer, fixture.value.data(), capacity) ;
+	return TRUE ;
+}
 
 //------------------------------------------------------------------------------
 /**
@@ -8214,24 +8377,9 @@ BOOL WINAPI wifiBusFilterFixtureProperty( HDEVINFO set, PSP_DEVINFO_DATA device,
 		return FALSE ;
 	}
 
-	const auto &fixture = *static_cast<const WifiBusFilterReadCase *>( set) ;	// 同期間だけ借用します
-	*required			= static_cast<DWORD>( fixture.value.size_bytes()) ;
-	// 最初の照会は元型と容量だけを観測します
-	if( !buffer) {
-		*type = fixture.firstType ;
-		SetLastError( fixture.firstError) ;
-		return FALSE ;
-	}
-
-	// 正しい容量でも二回目が独立に失敗し得ることを確認します
-	if( capacity != *required || fixture.secondError != ERROR_SUCCESS) {
-		SetLastError( capacity != *required ? ERROR_INSUFFICIENT_BUFFER : fixture.secondError) ;
-		return FALSE ;
-	}
-
-	*type = fixture.secondType ;
-	std::memcpy( buffer, fixture.value.data(), capacity) ;
-	return TRUE ;
+	const auto &fixture =
+		*static_cast<const HandlerPropertyReadCase *>( set) ;	// 同期間だけ借用します
+	return readHandlerPropertyFixture( fixture, *type, buffer, capacity, *required) ;
 }
 
 //------------------------------------------------------------------------------
@@ -8243,14 +8391,14 @@ BOOL WINAPI wifiBusFilterFixtureProperty( HDEVINFO set, PSP_DEVINFO_DATA device,
 //------------------------------------------------------------------------------
 void testWifiBusUpperFilters( TestContext &context)
 {
-	constexpr wchar_t	  EMPTY[]	   = L"" ;						// 単一終端で返る元の空値です
-	constexpr wchar_t	  EMPTY_PAIR[] = L"\0" ;					// 二重終端で返る元の空値です
-	constexpr wchar_t	  SINGLE[]	   = L"VWifiBus\0" ;			// 大小文字の異なる同じサービスです
-	constexpr wchar_t	  OTHER[]	   = L"fixture1\0" ;			// 同じ長さでも別のフィルターです
-	constexpr wchar_t	  MULTIPLE[]   = L"vwifibus\0fixture1\0" ;	// 置換で失われる別要素があります
-	constexpr wchar_t	  DUPLICATE[]  = L"vwifibus\0vwifibus\0" ;	// 単一に縮約できない元値です
-	constexpr wchar_t	  NO_TERMINATOR[] = L"vwifibus" ;			// 二重終端を欠いています
-	WifiBusFilterReadCase cases[]{
+	constexpr wchar_t		EMPTY[]		 = L"" ;					// 単一終端で返る元の空値です
+	constexpr wchar_t		EMPTY_PAIR[] = L"\0" ;					// 二重終端で返る元の空値です
+	constexpr wchar_t		SINGLE[]	 = L"VWifiBus\0" ;			// 大小文字の異なる同じサービスです
+	constexpr wchar_t		OTHER[]		 = L"fixture1\0" ;			// 同じ長さでも別のフィルターです
+	constexpr wchar_t		MULTIPLE[]	= L"vwifibus\0fixture1\0" ;	// 置換で失われる別要素があります
+	constexpr wchar_t		DUPLICATE[] = L"vwifibus\0vwifibus\0" ;	// 単一に縮約できない元値です
+	constexpr wchar_t		NO_TERMINATOR[] = L"vwifibus" ;			// 二重終端を欠いています
+	HandlerPropertyReadCase cases[]{
 		{{},
 		 ERROR_NOT_FOUND,
 		 ERROR_SUCCESS,
@@ -8304,6 +8452,313 @@ void testWifiBusUpperFilters( TestContext &context)
 	}
 }
 
+/** @brief 同じPCIブリッジの二つの架空プロパティと読取り回数です */
+struct PciBridgePropertyFixture {
+	/// 同期間だけ借用する選択端末です
+	PSP_DEVINFO_DATA		device ;
+	/// 現用サービスの元観測です
+	HandlerPropertyReadCase service ;
+	/// 上位フィルターの元観測です
+	HandlerPropertyReadCase filters ;
+	/// 現用サービスの読取り回数です
+	unsigned				serviceReads{} ;
+	/// 上位フィルターの読取り回数です
+	unsigned				filterReads{} ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同一の架空端末のサービスと上位フィルターだけを二段階で返す
+ * @param[in] set PCIブリッジの元観測を参照する同期中の架空handleです
+ * @param[in] device 観測対象の選択端末情報です
+ * @param[in] key 読み取るサービス又は上位フィルターのkeyです
+ * @param[out] type 当該呼び出しの型です。失敗時は書かない場合があります
+ * @param[out] buffer 容量照会ではnull、本取得では元バイトの出力です
+ * @param[in] capacity 出力容量のバイト数です
+ * @param[out] required 当該呼び出しの元容量です。検査失敗時は変更しません
+ * @param[in] flags 予約値0です
+ * @return 本取得成功でTRUE、容量照会と元失敗では診断を設定してFALSEです
+ */
+//------------------------------------------------------------------------------
+BOOL WINAPI pciBridgeFixtureProperty( HDEVINFO set, PSP_DEVINFO_DATA device, const DEVPROPKEY *key,
+									 DEVPROPTYPE *type, PBYTE buffer, DWORD capacity,
+									 PDWORD required, DWORD flags)
+{
+	// 無効な照会先や出力には架空データを返しません
+	if( !set || !device || !key || !type || !required || flags != 0U) {
+		SetLastError( ERROR_INVALID_PARAMETER) ;
+		return FALSE ;
+	}
+
+	auto &fixture = *static_cast<PciBridgePropertyFixture *>( set) ;	// 二段階読取りの間だけ借用します
+	// 別端末の同名サービスで選択端末の確認を代用させません
+	if( device == fixture.device) {
+		// 先に選択端末の現用サービスを問い合わせます
+		if( sameKey( *key, DEVPKEY_Device_Service)) {
+			++fixture.serviceReads ;
+			return readHandlerPropertyFixture( fixture.service, *type, buffer, capacity, *required) ;
+		}
+
+		// 上位フィルターはサービスを二段階で読んだ後だけ承認します
+		if( sameKey( *key, DEVPKEY_Device_UpperFilters) && fixture.serviceReads == 2U) {
+			++fixture.filterReads ;
+			return readHandlerPropertyFixture( fixture.filters, *type, buffer, capacity, *required) ;
+		}
+	}
+
+	SetLastError( ERROR_INVALID_PARAMETER) ;
+	return FALSE ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief PCIブリッジの現用サービス、元フィルター順と追記競合を決定的に検証する
+ * @param[in,out] context 同processの有限な検査集計です
+ * @note 端末の列挙、フィルター変更や導入APIは呼び出しません
+ */
+//------------------------------------------------------------------------------
+void testPciBridgeUpperFilters( TestContext &context)
+{
+	constexpr wchar_t PCI[]		   = L"PcI" ;			// 大小文字を区別しない現用サービスです
+	constexpr wchar_t NOT_PCI[]	   = L"pcx" ;			// 同じ長さの別サービスです
+	constexpr wchar_t PCI_PREFIX[] = L"pci_alt" ;		// pciと前方一致する別サービスです
+	constexpr wchar_t BAD_PCI[]	   = L"pci\0wrong" ;	// 途中NULを含む不正なサービス値です
+	constexpr wchar_t EMPTY[]	   = L"" ;				// 型付きの空を表す単一終端です
+	constexpr wchar_t EMPTY_PAIR[] = L"\0" ;			// 型付きの空を表す二重終端です
+	constexpr wchar_t FILTERS[] =
+		L"fixture-prior\0Test-Filter_20\0fixture-last\0" ;	// 既存の順と同名でない接頭辞です
+	constexpr wchar_t COLLISION[] =
+		L"fixture-prior\0tEsT-fIlTeR_2\0" ;	// 追記名と大小文字だけが異なります
+	constexpr wchar_t BAD_FILTERS[] =
+		L"fixture-prior\0\0fixture-last\0" ;					// 途中に不正な空要素があります
+	constexpr std::wstring_view	  APPENDED = L"Test-Filter_2" ;	// 元INFが追加する架空サービス名です
+	const HandlerPropertyReadCase pci{
+		.value		= PCI,
+		.firstType	= DEVPROP_TYPE_STRING,
+		.secondType = DEVPROP_TYPE_STRING} ;	// 有効な現用サービスの二段階応答です
+	const HandlerPropertyReadCase filterCases[]{
+		{{},
+		 ERROR_NOT_FOUND,
+		 ERROR_SUCCESS,
+		 DEVPROP_TYPE_EMPTY,
+		 DEVPROP_TYPE_EMPTY,
+		 ERROR_SUCCESS,
+		 MtdHandlerState::ABSENT},
+		{EMPTY, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, DEVPROP_TYPE_STRING_LIST,
+		 DEVPROP_TYPE_STRING_LIST, ERROR_SUCCESS, MtdHandlerState::EMPTY_LIST},
+		{EMPTY_PAIR, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, DEVPROP_TYPE_STRING_LIST,
+		 DEVPROP_TYPE_STRING_LIST, ERROR_SUCCESS, MtdHandlerState::EMPTY_LIST},
+		{FILTERS},
+		{COLLISION, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, DEVPROP_TYPE_STRING_LIST,
+		 DEVPROP_TYPE_STRING_LIST, ERROR_ALREADY_EXISTS},
+		{BAD_FILTERS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, DEVPROP_TYPE_STRING_LIST,
+		 DEVPROP_TYPE_STRING_LIST, ERROR_INVALID_DATA},
+		{FILTERS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, DEVPROP_TYPE_STRING_LIST,
+		 DEVPROP_TYPE_STRING, ERROR_INVALID_DATA},
+		{FILTERS, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_FOUND, DEVPROP_TYPE_STRING_LIST,
+		 DEVPROP_TYPE_STRING_LIST, ERROR_RETRY},
+		{{},
+		 ERROR_ACCESS_DENIED,
+		 ERROR_SUCCESS,
+		 DEVPROP_TYPE_EMPTY,
+		 DEVPROP_TYPE_EMPTY,
+		 ERROR_ACCESS_DENIED},
+	} ; // pciの確認後に許す上位フィルター値と固定拒否診断です
+	SP_DEVINFO_DATA device{} ;	// 二つのプロパティで共通の架空端末です
+	device.cbSize  = sizeof( device) ;
+	device.DevInst = 63U ;
+	// 上位フィルターの正常原値と拒否時の空出力を各条件で照合します
+	for( const auto &filters : filterCases) {
+		PciBridgePropertyFixture fixture{&device, pci,
+										 filters} ;	// この条件に限定した同端末の元観測です
+		MtdHandlerProperty		 observed ;			// 成功時に採用される上位フィルターの原値です
+		const auto				 error =
+			observePciBridgeUpperFilters( &fixture, device, pciBridgeFixtureProperty, APPENDED,
+										 observed) ;	// 本番readerの元結果です
+		DRIVERCRATE_EXPECT( context, error == HRESULT_FROM_WIN32( filters.expectedError)) ;
+		DRIVERCRATE_EXPECT( context,
+						   fixture.serviceReads == 2U &&
+							   fixture.filterReads ==
+								   (filters.firstError == ERROR_INSUFFICIENT_BUFFER ? 2U : 1U)) ;
+		// 正常な原観測は型と順序を含め、APIが返した元バイトから変わりません
+		if( filters.expectedError == ERROR_SUCCESS) {
+			DRIVERCRATE_EXPECT(
+				context, observed.state == filters.expectedState &&
+							 observed.type == filters.secondType &&
+							 std::ranges::equal( observed.bytes, std::as_bytes( filters.value))) ;
+		} else {
+			DRIVERCRATE_EXPECT( context, observed == MtdHandlerProperty{}) ;
+		}
+	}
+
+	const HandlerPropertyReadCase serviceCases[]{
+		{NOT_PCI, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, DEVPROP_TYPE_STRING,
+		 DEVPROP_TYPE_STRING, ERROR_NOT_SUPPORTED},
+		{PCI_PREFIX, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, DEVPROP_TYPE_STRING,
+		 DEVPROP_TYPE_STRING, ERROR_NOT_SUPPORTED},
+		{EMPTY, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, DEVPROP_TYPE_STRING, DEVPROP_TYPE_STRING,
+		 ERROR_NOT_SUPPORTED},
+		{{},
+		 ERROR_NOT_FOUND,
+		 ERROR_SUCCESS,
+		 DEVPROP_TYPE_EMPTY,
+		 DEVPROP_TYPE_EMPTY,
+		 ERROR_NOT_SUPPORTED},
+		{BAD_PCI, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, DEVPROP_TYPE_STRING,
+		 DEVPROP_TYPE_STRING, ERROR_INVALID_DATA},
+		{PCI, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, DEVPROP_TYPE_STRING,
+		 DEVPROP_TYPE_STRING_LIST, ERROR_INVALID_DATA},
+		{{},
+		 ERROR_ACCESS_DENIED,
+		 ERROR_SUCCESS,
+		 DEVPROP_TYPE_EMPTY,
+		 DEVPROP_TYPE_EMPTY,
+		 ERROR_ACCESS_DENIED},
+	} ; // 上位フィルターへ進めてはいけない現用サービスの条件です
+	// サービスの失敗時は上位フィルターを読まず、元の失敗と空出力を返します
+	for( const auto &service : serviceCases) {
+		PciBridgePropertyFixture fixture{
+			&device, service, {FILTERS}} ;	// フィルターは正常でも読取りを許しません
+		MtdHandlerProperty observed ;		// 拒否後も空である上位フィルターの出力です
+		const auto		   error =
+			observePciBridgeUpperFilters( &fixture, device, pciBridgeFixtureProperty, APPENDED,
+										 observed) ;	// サービスの読み取りで停止した結果です
+		DRIVERCRATE_EXPECT( context,
+						   error == HRESULT_FROM_WIN32( service.expectedError) &&
+							   fixture.serviceReads ==
+								   (service.firstError == ERROR_INSUFFICIENT_BUFFER ? 2U : 1U) &&
+							   fixture.filterReads == 0U && observed == MtdHandlerProperty{}) ;
+	}
+
+	constexpr std::wstring_view INVALID_NAMES[]{
+		L"",
+		L"PCI",
+		L"fixture\\name",
+		L"fixture/name",
+		L"fixture\tname",
+		L"%Unresolved%",
+		L"fixture.",
+		{L"fixture\0name", 12U}} ;	// 不正または予約済みの追記名です
+	// 不正な追記名ならどちらのプロパティも読みません
+	for( const auto name : INVALID_NAMES) {
+		PciBridgePropertyFixture fixture{
+			&device, pci, {FILTERS}} ;	// 入力拒否なら使われない元観測です
+		MtdHandlerProperty observed ;	// 入力拒否時の空出力です
+		const auto		   error =
+			observePciBridgeUpperFilters( &fixture, device, pciBridgeFixtureProperty, name,
+										 observed) ;	// 読取り前の入力検査結果です
+		DRIVERCRATE_EXPECT( context, error == E_INVALIDARG && fixture.serviceReads == 0U &&
+										fixture.filterReads == 0U &&
+										observed == MtdHandlerProperty{}) ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 音声子の現存、親の起動、現用順位と同じ元属性の再読取りを完全模擬表で検証します
+ * @param[in,out] context 試験結果を加える文脈です
+ * @note 実ドライバー、実端末、サービスの変更を呼びません
+ */
+//------------------------------------------------------------------------------
+void testAudioComponentRelationshipReads( TestContext &context)
+{
+	using driver_store_inf_detail::Access ;
+	using Stage = AudioComponentAuditStage ;
+	const std::wstring instance{L"SWC\\SYNTH_INDEPENDENT\\FIXTURE"} ;	// 模擬の子インスタンスです
+	constexpr std::wstring_view	 HARDWARE{L"SWC\\SYNTH_INDEPENDENT"} ;	// 同じ子の模擬主IDです
+	Stage						 stage{Stage::OBSERVED} ;				// 一回の確認で到達した段階です
+	std::optional<std::uint32_t> rank{1U} ;								// 失敗時の初期化も確認します
+	DRIVERCRATE_EXPECT( context, Access::observeAudioRead( instance, HARDWARE, stage, rank) ==
+										E_ACCESSDENIED &&
+									stage == Stage::NONE && !rank) ;
+
+	const auto scope = Access::create( calls()) ;	// 同じAPIの完全模擬表を関数完了まで保持します
+	DRIVERCRATE_EXPECT( context, scope && activeNative == nullptr) ;
+	// 不完全な表や既存scopeを本試験の固定状態で上書きしません
+	if( !scope || activeNative) {
+		return ;
+	}
+
+	NativeFixtureState native ;	// 一件の音声子とその親の元属性です
+	activeNative				   = &native ;
+	native.independentComponent	   = true ;
+	native.audioRelationship	   = true ;
+	native.multiple				   = true ;
+	native.inboxFixtureCurrentRank = 0U ;
+	native.audioChildAbsent		   = true ;
+	// 同じ前後読取りに対して診断段階と順位の所有を確認します。固定入力は関数完了まで生存します
+	const auto expect = [&]( const Stage expected, const std::function<void()> &before = {}) {
+		const auto error	= Access::observeAudioRead( instance, HARDWARE, stage, rank,
+													   before) ;	// 元読取りの診断です
+		const bool observed = expected == Stage::OBSERVED ;			// 前後一致時だけ数値順位を採用します
+		// 失敗時は人工の状態と診断値だけを表示します
+		if( stage != expected || (error == 0U) != observed) {
+			std::cout << "Audio device read expected/actual stage: " << static_cast<int>( expected)
+					  << '/' << static_cast<int>( stage) << ", HRESULT: " << error << '\n' ;
+		}
+
+		DRIVERCRATE_EXPECT( context, stage == expected && (error == 0U) == observed) ;
+		DRIVERCRATE_EXPECT( context, observed ? rank == 0U : !rank) ;
+	} ;
+
+	expect( Stage::CHILD) ;
+	native.audioChildAbsent	  = false ;
+	native.audioParentStopped = true ;
+	expect( Stage::PARENT) ;
+	native.audioParentStopped		  = false ;
+	native.inboxFixtureInstalledNodes = 0U ;
+	expect( Stage::SELECTION) ;
+	native.inboxFixtureInstalledNodes = 1U ;
+	expect( Stage::OBSERVED) ;
+	// 元属性の再読取りの直前だけ、既存の模擬子を取り外します
+	expect( Stage::RECHECK, [&native] { native.audioChildAbsent = true ; }) ;
+	native.audioChildAbsent = false ;
+	// 同じ表示日でも元のFILETIMEが変わった場合は、一時的な現用順位を採用しません
+	const auto changedDate = Access::observeAudioRead( instance, HARDWARE, stage, rank, [&native] {
+		native.audioCurrentDateChanged = true ;
+	}) ; // 元日時だけを変えた診断です
+	DRIVERCRATE_EXPECT( context, changedDate == HRESULT_FROM_WIN32( ERROR_RETRY) &&
+									stage == Stage::RECHECK && !rank) ;
+	native.audioCurrentDateChanged = false ;
+	// 子が同じまま元親だけを停止させ、親の再読取りを必須とします
+	expect( Stage::RECHECK, [&native] { native.audioParentStopped = true ; }) ;
+	DRIVERCRATE_EXPECT( context, native.stages == 0U && native.deviceInstalls[0] == 0U &&
+									native.deviceInstalls[1] == 0U) ;
+	activeNative = nullptr ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Store関連付け更新で版行以外の変更や曖昧な版行を拒否することを確認します
+ * @param[in,out] context 試験結果を加える文脈です
+ */
+//------------------------------------------------------------------------------
+void testStoreComponentInfVersionDelta( TestContext &context)
+{
+	using driver_store_inf_detail::Access ;
+	// 現用側の架空のINFで、元の版と関連付けを保持します
+	constexpr std::string_view OLD =
+		"[Version]\r\nDriverVer = 01/01/2026, 1.0.0.0\r\n[Package]\r\nSoftwareID = pfn://test\r\n" ;
+	// 候補側は版と日付だけが異なる元入力です
+	constexpr std::string_view NEW =
+		"[Version]\r\nDriverVer = 02/01/2026, 1.1.0.0\r\n[Package]\r\nSoftwareID = pfn://test\r\n" ;
+	DRIVERCRATE_EXPECT( context, Access::onlyDriverVerChanged( OLD, NEW)) ;
+	DRIVERCRATE_EXPECT( context, !Access::onlyDriverVerChanged( OLD, OLD)) ;
+	// 版行が変わっても別のPFNや行継続を許しません
+	DRIVERCRATE_EXPECT(
+		context,
+		!Access::onlyDriverVerChanged(
+			OLD,
+			"[Version]\r\nDriverVer = 02/01/2026, 1.1.0.0\r\n[Package]\r\nSoftwareID = pfn://other\r\n")) ;
+	DRIVERCRATE_EXPECT(
+		context,
+		!Access::onlyDriverVerChanged(
+			OLD,
+			"[Version]\r\nDriverVer = 02/01/2026, 1.1.0.0\\\r\n[Package]\r\nSoftwareID = pfn://test\r\n")) ;
+	DRIVERCRATE_EXPECT( context,
+					   !Access::onlyDriverVerChanged( OLD, NEW.substr( 0U, NEW.size() - 2U))) ;
+}
+
 //------------------------------------------------------------------------------
 /**
  * @brief 真署名reload・実HTTP fake・正常ZIPを通常本体へ接続します
@@ -8317,9 +8772,12 @@ void runSignedIndexCandidateBindingTests( TestContext						   &context,
 										 provider_worker_index_detail::Services services,
 										 const std::string_view zip, const bool network)
 {
-	// 通常一recordのPorts fixtureだけで新private個別観測の三条件を一回確認します
+	// 通常一recordのPorts fixtureだけで選択端末の個別観測を一回確認します
 	if( !network) {
+		testAudioComponentRelationshipReads( context) ;
+		testStoreComponentInfVersionDelta( context) ;
 		testWifiBusUpperFilters( context) ;
+		testPciBridgeUpperFilters( context) ;
 		testAuthenticatedSameIdDevices( context, services, zip) ;
 		testUniqueWindowsRankBinding( context, services, zip) ;
 	}
@@ -8518,19 +8976,24 @@ void runSignedIndexCandidateBindingTests( TestContext						   &context,
 									   reference->discoveryBus == current->discoveryBus) ;
 			}
 
+			const auto &original =
+				// 元署名の候補です
+				source.snapshot->schemaReceipt().records().front() ;
+			const bool inspected = original.inspectionStage ==
+								   IndexInspectionStage::CONTENT_INSPECTED ;	// 検査済みの参照です
+			const auto expectedDate = inspected && original.publishedDate.value
+										  ? std::wstring{original.publishedDate.value->begin(),
+														 original.publishedDate.value->end()}
+										  : std::wstring{} ;	// 署名した元日付だけを参照へ反映します
 			DRIVERCRATE_EXPECT(
-				context,
-				reference->version ==
-						(source.snapshot->schemaReceipt().records().front().inspectionStage ==
-								 IndexInspectionStage::CONTENT_INSPECTED
-							 ? L"1.2.3.4"
-							 : L"") &&
-					reference->provider.empty() && reference->driverDate.empty() &&
-					reference->displayDownloadSize.empty() &&
-					reference->maximumDownloadBytes == 0U && reference->packageIdentity.empty() &&
-					!reference->eulaAccepted && !reference->rebootMayBeRequired &&
-					!reference->browseOnly && reference->requiredExtensionCount == 0U &&
-					reference->requiredDriverComponentCount == 0U) ;
+				context, reference->version == (inspected ? L"1.2.3.4" : L"") &&
+							 reference->provider.empty() && reference->driverDate == expectedDate &&
+							 reference->displayDownloadSize.empty() &&
+							 reference->maximumDownloadBytes == 0U &&
+							 reference->packageIdentity.empty() && !reference->eulaAccepted &&
+							 !reference->rebootMayBeRequired && !reference->browseOnly &&
+							 reference->requiredExtensionCount == 0U &&
+							 reference->requiredDriverComponentCount == 0U) ;
 			DRIVERCRATE_EXPECT(
 				context, !reference->current && !reference->installable &&
 							 !reference->recommended && !reference->allContentCached &&
@@ -10903,6 +11366,189 @@ provider_worker_index_detail::Services makeServerP4PipelineServices(
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 現存する独立SoftwareComponentの通常更新準備と同版保留を確認します
+ * @param[in,out] context 候補発行と低位呼出しを検証する集計先です
+ * @param[in] store 同じ人工配布物に結合した署名済み索引です
+ * @param[in] nowUtc 署名と取得許可の有効期間内に固定した時刻です
+ * @param[in] zip 一つのSoftwareComponent INFに閉じた人工配布物です
+ * @note 実際のWindows変更を行わず、取得準備完了までを完全fakeで確認します
+ */
+//------------------------------------------------------------------------------
+void runIndependentComponentConsumerBinding( TestContext								&context,
+											const std::shared_ptr<SignedIndexStore> &store,
+											const std::chrono::sys_seconds			 nowUtc,
+											const std::string_view					 zip)
+{
+	// 同じ元配布物を、版が古い現存端末と既に同版の現存端末へ一度ずつ照合します
+	for( const bool sameVersion : {false, true}) {
+		const auto clock =
+			std::make_shared<std::chrono::sys_seconds>( nowUtc) ;	// 元署名の検査時刻です
+		unsigned sends{} ;											// 同workerの終端後だけ読み取る人工HTTP送信数です
+		auto	 services =
+			// 非通信の通常worker入力です
+			makeServerP4PipelineServices( store, clock, {}, {}) ;
+		services.hostPlatform = [] {
+			return WindowsHostPlatformObservation{WindowsHostObservationState::OBSERVED,
+												  WindowsHostPlatform{10U, 0U, 26200U, 9U, 1U, 0U},
+												  WindowsHostErrorDomain::NTSTATUS,
+												  WindowsHostObservationStage::VERSION, 0U} ;
+		} ; // 端末と同じ固定のWindows 11 x64観測です
+		const auto start = [store, clock, zip, &sends] {
+			// 人工Windows端末と同threadのHTTPを共に設定できなければ試験を止めます
+			if( !activeNative) {
+				throw std::runtime_error( "independent component native fixture unavailable") ;
+			}
+
+			activeNative->independentComponent	  = true ;
+			activeNative->p4ExplicitClientContext = true ;
+			static_cast<void>(
+				makeServerP4PipelineServices( store, clock, zip, [&sends] { ++sends ; })) ;
+		} ; // 元配布物と送信観測は停止まで生存します
+		// 現在版だけを変えた元端末と同じ署名を持つ試験workerです
+		auto bound = makeSignedIndexBindingWorker(
+			std::move( services), zip, false, false, false,
+			sameVersion ? SignedIndexBindingNativeCase::NORMAL_SAME_VERSION
+						: SignedIndexBindingNativeCase::NORMAL,
+			{}, start) ;
+		OperationController controller ;	// 元検索、選択と取得準備を受け付けます
+		ScanOptions			options ;		// 同一の通常Driver Storeと署名索引だけを検索します
+		options.useDefaultProviders = false ;
+		options.enabledProviderIds	= {std::wstring{DRIVER_STORE_PROVIDER_ID},
+									   std::wstring{SIGNED_INDEX_PROVIDER_ID}} ;
+		const auto scan				= controller.beginScan() ;	// この例の通常検索操作です
+		const bool scanning =
+			// 元操作を同じworkerが受付済みです
+			scan.accepted && bound.worker && bound.worker->requestScan( scan.operationId, options) ;
+		DRIVERCRATE_EXPECT( context, scanning) ;
+		// 操作を受け付けていなければ元イベントを待たず失敗を保持します
+		if( !scanning) {
+			continue ;
+		}
+
+		const auto scanned =
+			// 同じ元操作の検索終端です
+			waitEvent( *bound.worker, WorkerEventKind::SCAN_COMPLETED, scan.operationId) ;
+		DRIVERCRATE_EXPECT( context, scanned && scanned->scanResult.succeeded &&
+										scanned->preparationPlan &&
+										scanned->preparationPlan->targets.size() == 1U) ;
+		// 一台を指す元計画が発行されない場合、手製の参照で取得を成立させません
+		if( !scanned || !scanned->preparationPlan ||
+		   scanned->preparationPlan->targets.size() != 1U) {
+			continue ;
+		}
+
+		const auto &plan	   = *scanned->preparationPlan ;		// 元検索の取得計画です
+		const auto &target	   = plan.targets.front() ;				// 唯一の取得承認対象です
+		const auto &candidates = scanned->scanResult.candidates ;	// 同じ端末の検索行と現在行です
+		// そのまま選択へ渡す対象の表示参照です
+		const auto	reference = std::ranges::find( candidates, target.identity,
+												  &UpdateCandidate::preparationTargetIdentity) ;
+		const auto	current	  = std::ranges::find_if( candidates, []( const auto &candidate) {
+			   return candidate.current && candidate.providerId == DRIVER_STORE_PROVIDER_ID ;
+		   }) ; // 実検索による元現在行を借用します
+		const bool	hasReference =
+			// 現用の登録と同じ表示参照を確認した場合だけtrueです
+			target.deviceCount == 1U && reference != candidates.end() &&
+			current != candidates.end() && current->deviceObservation &&
+			current->deviceObservation->driverPresence == DeviceDriverPresence::REGISTERED &&
+			current->deviceObservation->scanSessionId == plan.scanSessionId &&
+			current->deviceObservation->deviceIdentity == reference->deviceIdentity &&
+			current->driverClass == L"SoftwareComponent" &&
+			current->version == (sameVersion ? L"1.0.0.0" : L"0.9.0.0") &&
+			!reference->installable && reference->version == L"1.0.0.0" ;
+		DRIVERCRATE_EXPECT( context, hasReference && sends == 0U) ;
+		// 元端末と同scanに結び付いた参照が成立する場合だけ、その参照を選択します
+		if( !hasReference) {
+			continue ;
+		}
+
+		const auto before = bound.observe() ;	// 取得後に到達する元Windows順位照会の基準です
+		DRIVERCRATE_EXPECT( context,
+						   controller.completeScan( scan.operationId, scanned->scanResult) &&
+							   controller.setPreparationPlan( scan.operationId, plan)) ;
+		OfficialPreparationApproval approval{
+			0U,
+			plan.scanSessionId,
+			plan.planId,
+			plan.limits,
+			{{target, true, false, false, false}}} ;	// 同じ元参照一件を本人が選択します
+		approval.installIntentIdentities.push_back( reference->identity) ;
+		const auto preparation = controller.beginPreparation( approval) ;	// 元選択に結ぶ準備操作です
+		const bool preparing   = preparation.accepted &&
+							   // workerが受付済みです
+							   bound.worker->requestPreparation( approval) ;
+		DRIVERCRATE_EXPECT( context, preparing) ;
+		// 元操作の受付失敗時に候補発行の終端はありません
+		if( !preparing) {
+			continue ;
+		}
+
+		// 元選択と取得に対応する準備終端です
+		const auto prepared = waitEvent( *bound.worker, WorkerEventKind::PREPARATION_COMPLETED,
+										preparation.operationId) ;
+		bound.worker->stop() ;
+		const auto observed = bound.observeAfterStop() ;	// Join済みの低位fakeだけを読みます
+		DRIVERCRATE_EXPECT( context, sends == 1U && observed.restoreBegins == 0U &&
+										observed.stages == 0U && observed.installs == 0U &&
+										bound.allNativeHandlesClosed()) ;
+		DRIVERCRATE_EXPECT( context,
+						   prepared && prepared->indexPreparation.items.size() == 1U &&
+							   prepared->indexPreparation.items.front().inputBound &&
+							   prepared->preparationResult.auditReports.size() == 1U &&
+							   prepared->preparationResult.installResolutions.size() == 1U) ;
+		// 元取得・監査・選択終端の欠測を同版保留として扱いません
+		if( !prepared || prepared->preparationResult.auditReports.size() != 1U ||
+		   prepared->preparationResult.installResolutions.size() != 1U) {
+			continue ;
+		}
+
+		const auto &report =
+			// 元一件の署名と順位の結果です
+			prepared->preparationResult.auditReports.front() ;
+		const auto &resolution =
+			// 元選択の導入準備区分です
+			prepared->preparationResult.installResolutions.front() ;
+		std::cout << "INDEPENDENT_COMPONENT_PREPARE sameVersion=" << sameVersion
+				  << " content=" << report.firstContentRejection
+				  << " publication=" << report.publication.firstError
+				  << " rank=" << observed.rankCalls - before.rankCalls << '\n' ;
+		DRIVERCRATE_EXPECT( context, report.acceptedInfCount == 1U &&
+										report.firstContentRejection == 0U &&
+										resolution.originalIdentity == reference->identity) ;
+		// 同版の元端末には候補も導入継続も発行しません
+		if( sameVersion) {
+			DRIVERCRATE_EXPECT( context,
+							   report.publishedCandidates.empty() &&
+								   resolution.state == PreparedInstallResolutionState::NOT_READY &&
+								   resolution.candidateIdentity.empty() &&
+								   observed.rankCalls == before.rankCalls) ;
+			continue ;
+		}
+
+		DRIVERCRATE_EXPECT( context, resolution.state == PreparedInstallResolutionState::READY &&
+										report.publishedCandidates.size() == 1U &&
+										observed.rankCalls > before.rankCalls) ;
+		// 同じ元参照の唯一の検証済み候補で、独立SoftwareComponentの役割を保持します
+		if( report.publishedCandidates.size() == 1U) {
+			const auto &candidate =
+				// 元選択に照合する検査済み候補です
+				report.publishedCandidates.front() ;
+			DRIVERCRATE_EXPECT(
+				context,
+				candidate.identity == resolution.candidateIdentity &&
+					candidate.deviceIdentity == reference->deviceIdentity &&
+					candidate.installable && candidate.action == DriverAction::UPDATE &&
+					candidate.assessment &&
+					candidate.assessment->installMethod == CandidateInstallMethod::STANDARD_INF &&
+					candidate.assessment->componentRole == CandidateComponentRole::COMPONENT &&
+					candidate.requiredExtensionCount == 0U &&
+					candidate.requiredDriverComponentCount == 0U) ;
+		}
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 規約と元ZIPを完全置換HTTPへ結びます
  * @param[in] bodies 配布ページ、規約文書、ZIPの原バイトです
  * @param[in] now 期限を検査する固定UTCです
@@ -11192,6 +11838,8 @@ public:
 	std::shared_ptr<std::chrono::sys_seconds>						clock ;
 	/// 実低位Windows状態です。実端末のIDを使いません
 	NativeFixtureState												native ;
+	/// 現用ドライバーの読取りを含む検索直後の累積順位API呼出し数です
+	std::uint32_t													scanRankCalls{} ;
 	/// 低位表をproviderより長く所有します
 	std::unique_ptr<driver_store_inf_detail::ScopedFixture>			drivers ;
 	/// CAT/全memberの実人工hashを所有します
@@ -11364,6 +12012,7 @@ public:
 		const auto callbacksBefore	= state.callbacks ;	// 元初回host観測の実差分だけです
 		auto	   scanned			= provider->scan( sessionId, options,
 													 []( const ProviderProgress &) {}) ;	// 完全低位captureです
+		scanRankCalls				= native.rankCalls ;
 		const auto index = signed_index_candidate_binding_detail::Access::cachedSummaryForFixture(
 			*provider) ;	// registry内の原一回だけを使い、resolverを再発行しません
 		std::cout << "P4_SCAN case=" << state.id << " scanned=" << scanned.succeeded
@@ -12480,6 +13129,12 @@ void runPlatformFirmwareConsumerHold( TestContext &context, std::shared_ptr<Sign
 							FIRMWARE_GROUP_CHANGED &&
 						driverStore.reobserveIndexHardwareId( origin, peer, PRIMARY) ==
 							FIRMWARE_GROUP_CHANGED) ;
+				// 存在と完全IDが一致しても、指定した元Classが異なれば使用できません
+				DRIVERCRATE_EXPECT( context, driverStore.reobserveIndexHardwareId(
+												origin, selected, PRIMARY, &PORTS_CLASS) == 0U &&
+												driverStore.reobserveIndexHardwareId(
+													origin, selected, PRIMARY, &NET_CLASS) ==
+													FIRMWARE_GROUP_CHANGED) ;
 				// 第1群の元IDが残っていても異なる公式群が追加されると再確認を求めます
 				run.native.additionalSecondDeviceHardwareId = OTHER_GROUP ;
 				DRIVERCRATE_EXPECT(
@@ -12515,11 +13170,20 @@ void runPlatformFirmwareConsumerHold( TestContext &context, std::shared_ptr<Sign
 				run.native.additionalSecondDeviceHardwareId = SAME_GROUP ;
 				const auto previousCase	  = run.native.nativeCase ;	// 再観測条件を元に戻す値です
 				const bool previousChange = run.native.changed ;	// 変更を加える前の状態です
-				run.native.nativeCase	  = SignedIndexBindingNativeCase::DISAPPEARED ;
+				run.native.nativeCase	  = SignedIndexBindingNativeCase::CLASS_GUID_FAILURE ;
 				run.native.changed		  = true ;
-				// 元HardwareIdsが残っても取り外された端末を取得対象へ復活させません
+				// 現在のClassGuidが読めない場合は元診断を保持し、クラス指定なしの呼出しは維持します
 				DRIVERCRATE_EXPECT(
-					context, driverStore.reobserveIndexHardwareId( origin, selected, PRIMARY) != 0U) ;
+					context,
+					driverStore.reobserveIndexHardwareId( origin, selected, PRIMARY, &PORTS_CLASS) ==
+							static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_ACCESS_DENIED)) &&
+						driverStore.reobserveIndexHardwareId( origin, selected, PRIMARY) == 0U) ;
+				run.native.nativeCase = SignedIndexBindingNativeCase::DISAPPEARED ;
+				// 元HardwareIdsが残っても取り外された端末を取得対象へ復活させません
+				DRIVERCRATE_EXPECT( context, driverStore.reobserveIndexHardwareId( origin, selected,
+																				 PRIMARY) != 0U &&
+												driverStore.reobserveIndexHardwareId(
+													origin, selected, PRIMARY, &PORTS_CLASS) != 0U) ;
 				run.native.nativeCase = previousCase ;
 				run.native.changed	  = previousChange ;
 			}
@@ -12916,6 +13580,106 @@ static void testCatalogInstallBoundaries( TestContext							 &context,
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 新旧Catalogの原参照と、非表示になった対象への取得前拒否を確認します
+ * @param[in,out] context 共通試験の集計先です
+ * @param[in] store 認証済みの原本文と追加欄を保持する隔離ストアです
+ * @param[in] now 検索と取得前判定に使う固定UTCです
+ * @param[in] body 通信表を初期化する人工配布バイトです
+ * @param[in] older 古い確認時刻を持つレコードの署名対象原文です
+ * @param[in] newer 新しい確認時刻を持つレコードの署名対象原文です
+ * @param[in] sameDistribution 同じ取得条件を持つ正例の場合にtrueです
+ */
+//------------------------------------------------------------------------------
+void runCatalogRenewedConsumerScan( TestContext &context, std::shared_ptr<SignedIndexStore> store,
+								   const std::chrono::sys_seconds now, const std::string_view body,
+								   const std::string_view older, const std::string_view newer,
+								   const bool sameDistribution)
+{
+	constexpr WindowsHostPlatform HOST{10U, 0U, 26100U, 9U, 1U, 0U} ;	// 人工Windows 11 x64です
+	ServerP4Harness				  run{std::move( store), now, body,
+						  sameDistribution ? "catalog-same-distribution" : "catalog-changed-limit",
+						  HOST} ;	// 通信と機器列挙は既存の低位fakeです
+	std::shared_ptr<const SignedIndexRecordLookup>
+		authenticatedLookup ;	// 元スキャンと発行者が共有する照合です
+	// 認証済みlookupを借用し、通常アプリと同じ不変の元照合を発行者に渡します
+	run.services.beginHostAcquisition = [&]( SignedIndexAcquisitionAdapter				  &issuer,
+											std::shared_ptr<const SignedIndexRecordLookup> source,
+											IndexLookupContext request, IndexScanHostSnapshot host,
+											WindowsHostPlatformObserver				observer,
+											std::optional<std::chrono::sys_seconds> time) {
+		authenticatedLookup = source ;
+		return signed_index_acquisition_detail::Access::beginHostFixture(
+			issuer, std::move( source), request, std::move( host), std::move( observer), time) ;
+	} ;
+	const auto plan = run.plan( context, 853374U) ;	// 最初の通常検索と取得計画です
+	DRIVERCRATE_EXPECT( context,
+					   authenticatedLookup &&
+						   authenticatedLookup->snapshot().consumerRecords().size() == 3U &&
+						   authenticatedLookup->snapshot().allowsCatalogCompatibleIds( 1U) &&
+						   authenticatedLookup->snapshot().allowsCatalogCompatibleIds( 2U)) ;
+	std::wstring oldHash ;	// 古い配布レコードの未変更原ハッシュです
+	std::wstring newHash ;	// 新しい配布レコードの未変更原ハッシュです
+	DRIVERCRATE_EXPECT( context, computeBytesSha256( older, oldHash) == 0U &&
+									computeBytesSha256( newer, newHash) == 0U && oldHash != newHash) ;
+	const auto original = std::ranges::find(
+		plan.targets, oldHash, &OfficialPreparationTarget::releaseIdentity) ;	// 古い発行元対象です
+	const auto fresh = std::ranges::find(
+		plan.targets, newHash, &OfficialPreparationTarget::releaseIdentity) ;	// 最新の発行元対象です
+	DRIVERCRATE_EXPECT( context, plan.targets.size() == 3U && original != plan.targets.end() &&
+									fresh != plan.targets.end()) ;
+	// どちらも元計画で適用可能な場合だけ表示と承認を検証します
+	if( original == plan.targets.end() || fresh == plan.targets.end()) {
+		return ;
+	}
+
+	DRIVERCRATE_EXPECT( context,
+					   std::ranges::count( run.displayedCandidates, original->identity,
+										  &UpdateCandidate::preparationTargetIdentity) ==
+							   (sameDistribution ? 0 : 1) &&
+						   std::ranges::count( run.displayedCandidates, fresh->identity,
+											  &UpdateCandidate::preparationTargetIdentity) == 1) ;
+	auto continuation = plan ;	// 取得操作後に組み直す元未選択対象のコピーです
+	++continuation.planId ;
+	run.provider->pruneUnpublishedIndexPreparationTargets( continuation) ;
+	DRIVERCRATE_EXPECT( context, std::ranges::count( continuation.targets, *original) ==
+										(sameDistribution ? 0 : 1) &&
+									std::ranges::count( continuation.targets, *fresh) == 1 &&
+									continuation.limits == plan.limits && run.state.sends == 0U) ;
+	// 同じ配布の正例では通常の明示取得の入口に非表示IDを渡します
+	if( !sameDistribution) {
+		return ;
+	}
+
+	OfficialPreparationSession preparation ;	// 同じ元planに結ぶ一回限りの取得承認です
+	DRIVERCRATE_EXPECT( context, preparation.initialize( plan) == OfficialPreparationError::NONE) ;
+	// 同じ元計画に結び付けた新しい操作です
+	OfficialPreparationApproval approval{853375U, plan.scanSessionId, plan.planId, plan.limits, {}} ;
+	// 同意不要の古い一件だけを選択した要求を、元の準備状態へ結び付けます
+	for( const auto &target : plan.targets) {
+		approval.decisions.push_back(
+			{target, target.identity == original->identity, false, false, false}) ;
+	}
+
+	bool	   entered{} ;	// 通常の取得前判定に到達したことを明示します
+	// 承認された対象を通常の取得前判定へ一度だけ渡します
+	const auto acquired = executeOfficialPreparation(
+		preparation, approval,
+		[&]( const OfficialPreparationTask &task, const PreparationCancellation &stop) {
+			entered				= true ;
+			const auto rejected = run.session.acquireForInspection( preparation, task, run.services,
+																   stop) ;	// 元の取得境界です
+			DRIVERCRATE_EXPECT( context, rejected.state == OfficialPreparationItemState::REJECTED &&
+											rejected.error == E_ACCESSDENIED) ;
+			return rejected ;
+		},
+		[] { return false ; }, []( const OfficialPreparationProgress &) {}) ;
+	DRIVERCRATE_EXPECT( context, acquired.approvalError == OfficialPreparationError::NONE &&
+									entered && run.state.sends == 0U && run.native.stages == 0U &&
+									run.native.installs == 0U) ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 本文とCatalog追加欄を通常スキャンの端末照合・取得と期限境界で検証します
  * @param[in,out] context 共通の試験集計です
  * @param[in] store 両欄の署名済み原転送byteを再読できる隔離ストアです
@@ -13151,6 +13915,936 @@ void runCatalogSupplementConsumerScan( TestContext &context, std::shared_ptr<Sig
 	testCatalogInstallBoundaries( context, store, nowUtc, expiry, baseZip, catalogZip) ;
 }
 
+//------------------------------------------------------------------------------
+/**
+ * @brief 署名済みの元表示と同じWindows同梱ドライバーの切替を通常経路で確認します
+ * @param[in,out] context 試験集計です
+ * @param[in] store 同じ公式Catalog行を読む隔離ストアです
+ * @param[in] nowUtc 同じ対象を表示して取得できる合成時計です
+ * @param[in] zip 検査済み候補に必要な人工配布物です
+ * @param[in] sha256 選択する元署名レコードのSHA-256です
+ * @note 通信とWindows変更は隔離fixtureで行います
+ */
+//------------------------------------------------------------------------------
+static void testCatalogWindowsInboxReplacement( TestContext							   &context,
+											   const std::shared_ptr<SignedIndexStore> &store,
+											   std::chrono::sys_seconds					nowUtc,
+											   std::string_view zip, const std::wstring &sha256)
+{
+	constexpr WindowsHostPlatform HOST{10U, 0U, 26100U, 9U, 1U, 0U} ;	// 試験用Windows 11 x64です
+	// 同梱フラグ、他社、厳密な順位改善と登録後の変化を個別に確認します
+	for( const std::string_view id :
+		{"inbox-better", "inbox-same-provider", "inbox-same-version", "inbox-tied", "inbox-worse",
+		 "inbox-no-flag", "inbox-changed-after-stage", "inbox-noninstalled-peer",
+		 "inbox-two-installed", "inbox-no-installed", "inbox-installed-lost-after-stage"}) {
+		// 最初の現用観測で置換を確認できる場合です
+		const bool expectsReplacement = id == "inbox-better" || id == "inbox-changed-after-stage" ||
+										id == "inbox-noninstalled-peer" ||
+										id == "inbox-installed-lost-after-stage" ;
+		const bool hasUniqueInstalled =
+			// 同じ属性の一覧からWindowsが唯一の現用を返す場合です
+			id != "inbox-two-installed" && id != "inbox-no-installed" ;
+		const bool sameVersion = id == "inbox-same-version" ;	// 実INFと現用の数値版が等しい場合です
+		ServerP4Harness run{store, nowUtc, zip, id,
+							HOST} ;	// 元配布と端末を独立した完全fakeで照合します
+		run.native.currentVersion = sameVersion ? L"1.0.0.0" : L"2.0.0.0" ;
+		run.native.currentInbox	  = id != "inbox-no-flag" ;
+		run.native.currentProvider =
+			id == "inbox-same-provider" ? L"Fixture Vendor" : L"Current Fixture Vendor" ;
+		run.native.inboxFixtureCurrentRank = id == "inbox-tied"	   ? 1U
+											 : id == "inbox-worse" ? 0U
+																   : 0xFFFU ;
+		run.native.loseInboxAfterStage	   = id == "inbox-changed-after-stage" ;
+		run.native.inboxFixtureCompatibleNodes =
+			id == "inbox-noninstalled-peer" || id == "inbox-two-installed" ? 2U : 1U ;
+		run.native.inboxFixtureInstalledNodes  = id == "inbox-no-installed"	   ? 0U
+												 : id == "inbox-two-installed" ? 2U
+																			   : 1U ;
+		run.native.loseInstalledFlagAfterStage = id == "inbox-installed-lost-after-stage" ;
+		run.services.httpTransport = [transport = run.services.httpTransport, clock = run.clock]() {
+			auto http	= transport() ;	// 合成時刻で同じ取得許可だけを通します
+			http.utcNow = [clock] {
+				return static_cast<std::uint64_t>( clock->time_since_epoch().count()) ;
+			} ;
+			return http ;
+		} ;
+
+		const auto plan	  = run.plan( context, 854210U) ;	// 通常スキャンが発行した実取得計画です
+		const auto target = std::ranges::find(
+			plan.targets, sha256,
+			&OfficialPreparationTarget::releaseIdentity) ;	// 署名済みの長期限の元候補を使います
+		DRIVERCRATE_EXPECT( context, target != plan.targets.end() && run.state.sends == 0U) ;
+		// 不足した元取得参照から人工同意を作りません
+		if( target == plan.targets.end()) {
+			continue ;
+		}
+
+		const auto reference = std::ranges::find(
+			run.displayedCandidates, target->identity,
+			&UpdateCandidate::preparationTargetIdentity) ;	// 同じ候補の現在版比較を見ます
+		DRIVERCRATE_EXPECT( context,
+						   reference != run.displayedCandidates.end() &&
+							   classifyPendingReferenceVersion( *reference, run.displayedCandidates,
+															   plan.scanSessionId) ==
+								   (sameVersion ? PendingReferenceVersion::NEWER
+												: PendingReferenceVersion::OLDER) &&
+							   reference->windowsInboxReplacement ==
+								   (run.native.currentInbox && hasUniqueInstalled && !sameVersion
+										? WindowsInboxReplacementState::PENDING_REVIEW
+										: WindowsInboxReplacementState::NONE) &&
+							   !reference->installable && !reference->recommended &&
+							   reference->defaultPreference == CandidateDefaultPreference::NONE) ;
+
+		OfficialPreparationSession preparation ;	// 同じ取得対象への手動選択だけを作ります
+		DRIVERCRATE_EXPECT( context, preparation.initialize( plan) == OfficialPreparationError::NONE) ;
+		// 同じ計画から選んだ一件だけの取得を承認する値です
+		OfficialPreparationApproval approval{
+			854211U, plan.scanSessionId, plan.planId, plan.limits, {}} ;
+		// 他の署名行を同じ承認で取得しません
+		for( const auto &item : plan.targets) {
+			approval.decisions.push_back(
+				{item, item.identity == target->identity, false, false, false}) ;
+		}
+
+		const auto executed = executeOfficialPreparation(
+			preparation, approval,
+			[&]( const OfficialPreparationTask &task, const PreparationCancellation &cancel) {
+				return run.session.acquireForInspection( preparation, task, run.services, cancel) ;
+			},
+			[] { return false ; },
+			[]( const OfficialPreparationProgress &) {}) ;	// 既存取得・内容検査です
+		const auto reports =
+			// Windows順位の実監査です
+			run.provider->preparationAuditReports( executed) ;
+		DRIVERCRATE_EXPECT( context, executed.approvalError == OfficialPreparationError::NONE &&
+										executed.controlError == 0U && run.state.sends == 1U &&
+										reports.size() == 1U && run.native.stages == 0U &&
+										run.native.installs == 0U) ;
+		// 監査自体の失敗を順位退行の成功に換算しません
+		if( reports.size() != 1U) {
+			continue ;
+		}
+
+		const auto &published =
+			// 同じ元取得に結合した実候補です
+			reports.front().publishedCandidates ;
+		DRIVERCRATE_EXPECT( context, published.size() == (id == "inbox-worse" ? 0U : 1U)) ;
+		// 実適用性が不成立の候補を検査済み切替へ進めません
+		if( published.size() != 1U) {
+			continue ;
+		}
+
+		const auto &candidate = published.front() ;	// 同じ選択と実INFの結果だけです
+		DRIVERCRATE_EXPECT( context,
+						   candidate.windowsInboxReplacement ==
+								   (expectsReplacement ? WindowsInboxReplacementState::VERIFIED
+													   : WindowsInboxReplacementState::NONE) &&
+							   candidate.action == (expectsReplacement ? DriverAction::UPDATE
+													: sameVersion	   ? DriverAction::REINSTALL
+																	   : DriverAction::DOWNGRADE) &&
+							   candidate.version == L"1.0.0.0") ;
+		// 旧版の対照では登録を行わず、通常更新に分類した候補だけを適用境界へ通します
+		if( !expectsReplacement) {
+			continue ;
+		}
+
+		const std::array selection{candidate.identity} ;	// 同じ実候補を明示選択します
+		DRIVERCRATE_EXPECT( context, run.provider->beginInstallOperation( 854312U, plan.scanSessionId,
+																		selection) == 0U) ;
+		const auto installed =
+			run.provider->install( plan.scanSessionId, selection, 0U, []( const ProviderProgress &) {
+			}) ; // Windows変更を行わない低位fakeです
+		const bool losesEvidence =
+			// 登録後に置換根拠が消えるケースでは実適用を呼びません
+			run.native.loseInboxAfterStage || run.native.loseInstalledFlagAfterStage ;
+		DRIVERCRATE_EXPECT( context, installed.succeeded == !losesEvidence &&
+										run.native.stages == 1U &&
+										run.native.installs == (losesEvidence ? 0U : 1U)) ;
+		std::cout << "CATALOG_INBOX case=" << id << " installError=" << installed.installError
+				  << " staged=" << run.native.stages << " applied=" << run.native.installs << '\n' ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief ASUS機種別の原署名を通常検索と明示した一件の検査取得に通します
+ * @param[in,out] context 共通の試験集計です
+ * @param[in] store 同じ親を再認証する隔離ストアです
+ * @param[in] index 親へ結んだ認証済みの二行です
+ * @param[in] cutoff 最初の行が期限に達した時点です
+ * @param[in] zip 既存低位署名表に使う本文の人工ZIPです
+ * @note 既存の模擬検査と製品のローカルZIPの入口を使用します。公式通信・導入は実行しません
+ */
+//------------------------------------------------------------------------------
+void runAsusModelZipConsumerScan( TestContext &context, std::shared_ptr<SignedIndexStore> store,
+								 const AuthenticatedAsusModelZipIndex &index,
+								 const std::chrono::sys_seconds cutoff, const std::string_view zip)
+{
+	const auto rows = index.records() ;	// 同じ署名で認証済みの短期限・長期限行です
+	// スキャン時点で失効する短期限行の位置です
+	const auto shortRow = std::ranges::find( rows, cutoff, &AsusModelZipIndexRecord::validUntilUtc) ;
+	const auto longRow	= std::ranges::find_if( rows, [cutoff]( const auto &row) {
+		 return row.validUntilUtc > cutoff ;
+	 }) ; // 元時刻で二行を区別します
+	DRIVERCRATE_EXPECT( context, shortRow != rows.end() && longRow != rows.end()) ;
+	// 期限を変えた二行の原署名証拠がなければ、取得を試みません
+	if( shortRow == rows.end() || longRow == rows.end()) {
+		return ;
+	}
+
+	std::wstring shortHash ;	// 短期限行の原バイトから独立に計算するSHA-256です
+	std::wstring longHash ;		// 長期限行の原バイトから独立に計算するSHA-256です
+	DRIVERCRATE_EXPECT( context, computeBytesSha256( shortRow->originalBytes, shortHash) == 0U &&
+									computeBytesSha256( longRow->originalBytes, longHash) == 0U &&
+									shortHash != longHash) ;
+	constexpr ScanSessionId SCAN	  = 853366U ;		// 独立した各検索に使う正のスキャンIDです
+	constexpr OperationId	OPERATION = SCAN + 101U ;	// 元検索に続く検査操作です
+	// 未設定の閲覧対照と、選択の後だけ一条件を変える独立した取得対照を実行します
+	for( const std::string_view id : {"asus-exact",
+									 "asus-other-board",
+									 "asus-other-os",
+									 "asus-compatible-only",
+									 "asus-non-unique",
+									 "asus-select-verified",
+									 "asus-select-major",
+									 "asus-select-minor",
+									 "asus-select-build",
+									 "asus-select-architecture",
+									 "asus-select-product",
+									 "asus-select-suite",
+									 "asus-select-other-board",
+									 "asus-select-other-board-os",
+									 "asus-select-other-class",
+									 "asus-select-other-hardware",
+									 "asus-select-absent",
+									 "asus-select-cancel",
+									 "asus-select-forged-target",
+									 "asus-select-stale-plan",
+									 "asus-select-stale-scan",
+									 "asus-select-row-expired",
+									 "asus-select-retain-expired",
+									 "asus-select-local-wrong-format",
+									 "asus-select-local-cancel",
+									 "asus-select-index-expired"}) {
+		const bool otherBoard = id == "asus-other-board" ;	// 同じOSで別の基板だけを観測します
+		const bool otherOs	  = id == "asus-other-os" ;		// 同じ基板で別のクライアントOSを観測します
+		const bool compatibleOnly =
+			// 互換属性だけを同じ公開IDへ結びます
+			id == "asus-compatible-only" ;
+		const bool nonUnique	 = id == "asus-non-unique" ;	// 同じ完全Hardware IDを持つ二台です
+		const bool expectedScope = !otherBoard && !otherOs ;	// 元行のWindows 10と基板の組です
+		const bool expectedReference =
+			expectedScope && !compatibleOnly && !nonUnique ;			// 全条件が揃う一例です
+		const bool configured = id.starts_with( "asus-select-") ;		// 検査入口を持つ配置を選びます
+		const bool localZip	  = id.starts_with( "asus-select-local-") ;	// 製品と同じZIP入口を使います
+		const bool success = id == "asus-select-verified" ;				// 元tupleのまま検査へ進む唯一の対照です
+		const bool rowExpiry = id == "asus-select-row-expired" ;		// 短期限の一行だけを選びます
+		const bool retentionExpiry =
+			// 未選択の短期限行を失効させます
+			id == "asus-select-retain-expired" ;
+		const bool	shortSelected = rowExpiry || retentionExpiry ;			// 短期限側の元対象を照合します
+		const bool	beforeCutoff  = success || shortSelected ;				// 二行が有効な時点に検索を固定します
+		const auto &row			  = shortSelected ? *shortRow : *longRow ;	// 操作で選ぶ原行です
+		const auto &rowHash = shortSelected ? shortHash : longHash ;		// 承認対象の原行ハッシュです
+		const unsigned references =
+			expectedReference ? (beforeCutoff ? 2U : 1U) : 0U ;	// 表示する元行の数です
+		bool					  boardChanged{} ;				// 明示承認後にだけ基板照会を変更します
+		unsigned				  inspectorCalls{} ;			// 完全fakeが選択された取得を受けた回数です
+		const WindowsHostPlatform host{10U, 0U, otherOs ? 26100U : 19045U,
+									   9U,	1U, 0U} ;	// 明示した同端末観測です
+		ServerP4Harness run{store, beforeCutoff ? cutoff - std::chrono::seconds{1} : cutoff, zip,
+							id, host} ;	// 通常CompositeとWindowsの低位fakeです
+		run.services.asusLocalZipInspection = localZip ;
+		// 一致する値をHardwareIdsから外し、互換属性にだけ残します
+		if( compatibleOnly) {
+			run.native.distributionDevices.push_back(
+				{L"TESTBUS\\OTHER_HARDWARE", L"fixture.inf", L"Models.NTamd64", L"1.0.0.0",
+				 L"{4d36e978-e325-11ce-bfc1-08002be10318}", L"Ports"}) ;
+			run.native.opaqueCompatibleId = L"TESTBUS\\SYNTH_0001" ;
+		}
+
+		// 別の端末インスタンスに同じ公開Hardware IDが見つかる対照です
+		if( nonUnique) {
+			run.native.multiple	  = true ;
+			run.native.nativeCase = SignedIndexBindingNativeCase::INDEX_NON_UNIQUE ;
+		}
+
+		run.services.asusBoard = [otherBoard, otherOs, id,
+								  &boardChanged]( AsusSupportPageRequest &board,
+												 bool &applicable) -> NativeError {
+			applicable	 = true ;
+			board.model	 = otherBoard || (boardChanged && id == "asus-select-other-board")
+							   ? L"Fixture Board X-11"
+							   : L"fixture board x-1" ;
+			board.osName = otherOs || (boardChanged && id == "asus-select-other-board-os")
+							   ? L"Windows 11 64-bit"
+							   : L"Windows 10 64-bit" ;
+			return 0 ;
+		} ; // スキャンと取得の間だけ、観測した元の基板型番・OSの値を変えます
+		run.services.refreshAsusModelZip = [&context,
+											&index]( const AuthenticatedIndexAssetBytes &parent,
+													const AuthenticatedAsusModelZipIndex *,
+													std::chrono::steady_clock::time_point,
+													const ProviderScanCancellation &) {
+			DRIVERCRATE_EXPECT( context, index.manifest().baseManifestSha256 ==
+											parent.manifest().data().manifestSha256) ;
+			return AsusModelZipRefreshResult{.status	 = IndexRefreshStatus::REFRESHED,
+											 .httpStatus = 200U,
+											 .sends		 = 2U,
+											 .index		 = index} ;
+		} ;
+		// 検査器が設定された経路だけで、選択後に渡された元行と操作を観測します
+		if( configured && !localZip) {
+			run.services.inspectAsusModelZip = [&]( const AsusModelZipIndexRecord &original,
+												   const OfficialPreparationTask &task,
+												   const PreparationCancellation &cancel) {
+				++inspectorCalls ;
+				DRIVERCRATE_EXPECT( context, original.originalBytes == row.originalBytes &&
+												original.recordId == row.recordId &&
+												task.target.releaseIdentity == rowHash &&
+												task.scanSessionId == SCAN && task.planId == 1U &&
+												task.operationId == OPERATION &&
+												!task.restrictedNetworkApproved &&
+												(!cancel || !cancel())) ;
+				return OfficialPreparationTransferResult{
+					OfficialPreparationItemState::ACQUIRED_FOR_INSPECTION, 0U,
+					original.acquisition.archiveBytes} ;
+			} ; // 同期取得まで生存する試験の観測値だけを借用します
+		}
+
+		const auto plan = run.plan( context, SCAN, 1U,
+								   beforeCutoff ? IndexScanStatus::COMPLETED
+												: IndexScanStatus::PARTIAL) ;	// 元検索の計画です
+		const auto scan = signed_index_candidate_binding_detail::Access::cachedSummaryForFixture(
+			*run.provider) ;	// 元計画と同じスキャンの非機密診断です
+		const auto isAsus = []( const UpdateCandidate &value) {
+			return value.identity.starts_with( L"index-asus-model-zip-reference-") ;
+		} ; // 通常画面の同じ参照だけを数えます
+		const auto candidate =
+			// 元端末に付いた閲覧行です
+			std::ranges::find_if( run.displayedCandidates, isAsus) ;
+		DRIVERCRATE_EXPECT( context,
+						   scan.asusModelZip && scan.asusModelZip->authenticatedRecords == 2U &&
+							   scan.totalRecords == 3U && scan.processedRecords == 3U &&
+							   scan.asusModelZip->scopedRecords == (expectedScope ? 2U : 0U) &&
+							   scan.asusModelZip->expiredRecords ==
+								   (expectedScope && !beforeCutoff ? 1U : 0U) &&
+							   scan.asusModelZip->nonUniqueRecords == (nonUnique ? 1U : 0U) &&
+							   scan.asusModelZip->matchedRecords == references &&
+							   std::ranges::count_if( run.displayedCandidates, isAsus) ==
+								   static_cast<std::ptrdiff_t>( references) &&
+							   inspectorCalls == 0U && run.state.sends == 0U &&
+							   run.native.stages == 0U && run.native.installs == 0U) ;
+		// 再照合と表示が成立した検査専用の計画対象数です
+		const auto inspectionTargets =
+			std::ranges::count( plan.targets, OfficialPreparationTerms::INSPECTION_ONLY,
+							   &OfficialPreparationTarget::terms) ;
+		DRIVERCRATE_EXPECT( context, inspectionTargets ==
+										static_cast<std::ptrdiff_t>( configured ? references : 0U)) ;
+		// 検査器を未設定の場合は、従来どおり元INF版の閲覧だけを許します
+		if( !configured) {
+			// 照合した一件に取得・導入の結合を発行しません
+			if( expectedReference && candidate != run.displayedCandidates.end()) {
+				DRIVERCRATE_EXPECT( context, candidate->version == L"1.2.3.10" &&
+												!candidate->installable &&
+												candidate->action == DriverAction::NONE &&
+												candidate->preparationTargetIdentity.empty() &&
+												candidate->inspectionTargetIdentity.empty()) ;
+				DRIVERCRATE_EXPECT(
+					context, std::ranges::none_of( plan.targets, [&candidate]( const auto &target) {
+						return target.identity == candidate->identity ;
+					})) ;
+			}
+
+			continue ;
+		}
+
+		const auto target = std::ranges::find(
+			plan.targets, rowHash,
+			&OfficialPreparationTarget::releaseIdentity) ;	// 署名した元バイトに結ぶ一件です
+		DRIVERCRATE_EXPECT( context, target != plan.targets.end()) ;
+		// 元計画の発行失敗を取得拒否の成功に数えません
+		if( target == plan.targets.end()) {
+			continue ;
+		}
+
+		const auto selected = std::ranges::find(
+			run.displayedCandidates, target->identity,
+			&UpdateCandidate::inspectionTargetIdentity) ;	// 当該元行を表示した一件です
+		DRIVERCRATE_EXPECT(
+			context, !target->identity.empty() && target->providerId == SIGNED_INDEX_PROVIDER_ID &&
+						 target->terms == OfficialPreparationTerms::INSPECTION_ONLY &&
+						 target->deviceCount == 1U &&
+						 target->maximumBytes == row.acquisition.archiveBytes &&
+						 selected != run.displayedCandidates.end() && isAsus( *selected) &&
+						 selected->identity != target->identity &&
+						 selected->version == row.deviceMatch.driverVersion &&
+						 selected->preparationTargetIdentity.empty() && !selected->installable &&
+						 !selected->recommended && selected->action == DriverAction::NONE) ;
+		const auto expectRetention = [&] {
+			auto retained = plan ;	// 消費済み又は失効した対象もあえて次計画へ渡します
+			++retained.planId ;
+			DRIVERCRATE_EXPECT( context, run.session.retainPreparationPlan( retained, run.services)) ;
+			DRIVERCRATE_EXPECT( context, retained.targets.size() + 1U == plan.targets.size()) ;
+			DRIVERCRATE_EXPECT( context, std::ranges::find( retained.targets, target->identity,
+														  &OfficialPreparationTarget::identity) ==
+											retained.targets.end()) ;
+			DRIVERCRATE_EXPECT(
+				context, std::ranges::find( retained.targets, retentionExpiry ? longHash : shortHash,
+										   &OfficialPreparationTarget::releaseIdentity) !=
+							 retained.targets.end()) ;
+			DRIVERCRATE_EXPECT(
+				context, std::ranges::all_of( retained.targets, [&plan]( const auto &item) {
+					return std::ranges::find( plan.targets, item) != plan.targets.end() ;
+				})) ;
+		} ; // 同ケースの元計画と元対象を借り、他の有効な原対象を照合します
+		// 実行していない対象も、元行の期限ちょうどで残計画から除外します
+		if( retentionExpiry) {
+			*run.clock = cutoff ;
+			expectRetention() ;
+			DRIVERCRATE_EXPECT( context, inspectorCalls == 0U && run.state.sends == 0U &&
+											run.native.stages == 0U && run.native.installs == 0U) ;
+			continue ;
+		}
+
+		auto requested = plan ;	// 元の対象を保持し、承認自体が有効な差し替え対照を作ります
+		// 対象IDを維持して、実際に予約される元上限だけを変えます
+		if( id == "asus-select-forged-target") {
+			++requested.targets[static_cast<std::size_t>( target - plan.targets.begin())]
+				  .maximumBytes ;
+		}
+
+		// 同じ元対象でも現在の計画以外から取得できるかを調べます
+		if( id == "asus-select-stale-plan") {
+			++requested.planId ;
+		}
+
+		OfficialPreparationSession	preparation ;	// 全対象の明示可否とactive claimを保持します
+		OfficialPreparationApproval approval{OPERATION,
+											 requested.scanSessionId,
+											 requested.planId,
+											 requested.limits,
+											 {}} ;	// 規約・導入意思・回線例外を含みません
+		// 同じ計画の他対象を残し、一件だけを検査として選びます
+		for( const auto &item : requested.targets) {
+			approval.decisions.push_back(
+				{item, item.identity == target->identity, false, false, false}) ;
+		}
+
+		DRIVERCRATE_EXPECT( context,
+						   preparation.initialize( requested) == OfficialPreparationError::NONE) ;
+		const auto reject = [&]( const OfficialPreparationTask &task) {
+			const auto denied =
+				run.session.acquireForInspection( preparation, task, run.services, [] {
+					return false ;
+				}) ; // 同じ入口で未承認・改変・再送を確認します
+			DRIVERCRATE_EXPECT( context, denied.state == OfficialPreparationItemState::REJECTED &&
+											denied.error != 0U && denied.byteCount == 0U) ;
+		} ; // 同じfixtureの生存中だけ元claim所有者を借用します
+		// 検査だけの操作には、元候補でも導入意思を添付できません
+		if( success && selected != run.displayedCandidates.end()) {
+			reject( {OPERATION, SCAN, plan.planId, *target, false}) ;
+			auto installApproval = approval ;	// 導入意思だけを加えた独立した承認です
+			installApproval.installIntentIdentities.push_back( selected->identity) ;
+			DRIVERCRATE_EXPECT( context,
+							   !run.session.acceptsAsusInspectionSelection( installApproval) &&
+								   preparation.approve( installApproval) ==
+									   OfficialPreparationError::INVALID_APPROVAL &&
+								   inspectorCalls == 0U) ;
+			auto mixedApproval = approval ;	// 検査専用の別行を同じ承認へ加えます
+			// 署名行ごとに対象が有効でも、単独検査の範囲を広げません
+			for( auto &decision : mixedApproval.decisions) {
+				decision.acquire =
+					decision.target.terms == OfficialPreparationTerms::INSPECTION_ONLY ;
+			}
+
+			DRIVERCRATE_EXPECT( context, !run.session.acceptsAsusInspectionSelection( mixedApproval)) ;
+			auto exceptionApproval = approval ;	// 選択対象への回線例外だけを加えます
+			// 元の一件だけへ例外を付加し、未選択の対象は変えません
+			for( auto &decision : exceptionApproval.decisions) {
+				decision.restrictedNetworkApproved = decision.acquire ;
+			}
+
+			DRIVERCRATE_EXPECT( context,
+							   !run.session.acceptsAsusInspectionSelection( exceptionApproval) &&
+								   run.session.acceptsAsusInspectionSelection( approval)) ;
+		}
+
+		DRIVERCRATE_EXPECT( context,
+						   preparation.approve( approval) == OfficialPreparationError::NONE) ;
+		const auto task = preparation.claimNext() ;	// 明示承認を消費した実active taskです
+		DRIVERCRATE_EXPECT( context, task && task->target.identity == target->identity) ;
+		// 実active claimを取得できないfixtureは、境界判定を確認できません
+		if( !task) {
+			continue ;
+		}
+
+		// 元taskの一項目をコピーで変えても、本人のactive claimとして受理しません
+		if( success) {
+			auto changedTask = *task ;	// 元ownerには触れず回線例外の有無だけを変えます
+			changedTask.restrictedNetworkApproved = true ;
+			reject( changedTask) ;
+			DRIVERCRATE_EXPECT( context, inspectorCalls == 0U) ;
+		}
+
+		boardChanged	   = true ;
+		run.state.platform = {
+			id == "asus-select-major" ? 11U : host.majorVersion,
+			id == "asus-select-minor" ? 1U : host.minorVersion,
+			id == "asus-select-build" ? 19044U : host.buildNumber,
+			id == "asus-select-architecture" ? std::uint16_t{12U} : host.nativeArchitecture,
+			id == "asus-select-product" ? std::uint8_t{3U} : host.productType,
+			id == "asus-select-suite" ? std::uint16_t{1U}
+									  : host.suiteMask} ;	// 一ケースにつき元host一項目だけを変えます
+		run.native.changed = true ;
+		// 元Hardware IDを維持したままクラスだけを別にします
+		if( id == "asus-select-other-class") {
+			run.native.nativeCase = SignedIndexBindingNativeCase::KNOWN_CLASS_MISMATCH ;
+		}
+		// 互換属性に元IDが残っていても、完全Hardware IDが消えた状態を検査します
+		else if( id == "asus-select-other-hardware") {
+			run.native.nativeCase		  = SignedIndexBindingNativeCase::INITIAL_PNP_CHANGED ;
+			run.native.opaqueCompatibleId = L"TESTBUS\\SYNTH_0001" ;
+		}
+		// 元Classと元IDを維持したまま、現在の存在だけを失わせます
+		else if( id == "asus-select-absent") {
+			run.native.nativeCase = SignedIndexBindingNativeCase::DISAPPEARED ;
+		}
+
+		// 元行と追加欄の排他的期限は時計を別々の境界に進めます
+		if( rowExpiry || id == "asus-select-index-expired") {
+			*run.clock = rowExpiry ? cutoff : index.manifest().expiresAtUtc ;
+		}
+
+		// 元スキャンを閉じても、承認済みtaskが取得能力を延命しません
+		if( id == "asus-select-stale-scan") {
+			run.session.invalidate() ;
+		}
+
+		const std::wstring_view localPath =
+			id == "asus-select-local-wrong-format"
+				? L"C:\\fixture.cab"
+				: (localZip ? L"C:\\fixture.zip" : L"") ;	// 読み取り前に停止すべき架空の入力です
+		// 別の入口へのパス持込みと、利用者指定を欠く製品操作を拒否します
+		if( localZip) {
+			DRIVERCRATE_EXPECT(
+				context,
+				run.session.acceptsAsusInspectionSelection( approval, localPath, true) &&
+					!run.session.acceptsAsusInspectionSelection( approval, {}, true) &&
+					!run.session.acceptsAsusInspectionSelection( approval, localPath, false)) ;
+		}
+
+		const auto acquired = run.session.acquireForInspection(
+			preparation, *task, run.services,
+			[id] { return id == "asus-select-cancel" || id == "asus-select-local-cancel" ; },
+			localPath) ;	// 元操作の取消しと、同じ一件へ指定した入力です
+		// 製品経路の取消しと形式違いを、単なる他の拒否に置き換えません
+		if( localZip) {
+			DRIVERCRATE_EXPECT( context,
+							   id == "asus-select-local-cancel"
+								   ? acquired.state == OfficialPreparationItemState::CANCELLED &&
+										 acquired.error == HRESULT_FROM_WIN32( ERROR_CANCELLED)
+								   : acquired.state == OfficialPreparationItemState::REJECTED &&
+										 acquired.error == E_INVALIDARG) ;
+		}
+
+		DRIVERCRATE_EXPECT(
+			context,
+			inspectorCalls == (success ? 1U : 0U) &&
+				(success
+					 ? acquired.state == OfficialPreparationItemState::ACQUIRED_FOR_INSPECTION &&
+						   acquired.error == 0U &&
+						   acquired.byteCount == row.acquisition.archiveBytes
+					 : acquired.state != OfficialPreparationItemState::ACQUIRED_FOR_INSPECTION &&
+						   acquired.error != 0U && acquired.byteCount == 0U)) ;
+		// 完了通知より前の同一active taskでも、検査器を二度呼びません
+		if( success) {
+			reject( *task) ;
+			DRIVERCRATE_EXPECT( context, inspectorCalls == 1U) ;
+		}
+
+		DRIVERCRATE_EXPECT(
+			context, preparation.complete( *task, acquired) && !preparation.claimNext() &&
+						 !signed_index_candidate_binding_detail::Access::inspectionInputForFixture(
+							 run.session, target->identity) &&
+						 run.state.sends == 0U && run.native.stages == 0U &&
+						 run.native.installs == 0U) ;
+		// 一件の消費だけで、別の有効な対象を落とさないことを確認します
+		if( success) {
+			expectRetention() ;
+		}
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じCatalog追加欄を署名版ごとの通常スキャン・取得期限で確認します
+ * @param[in,out] context 共通の試験集計です
+ * @param[in] store 指定版を再認証する隔離ストアです
+ * @param[in] independent 版2の行別期限を期待する場合trueです
+ * @param[in] shortExpiry 短いCatalog行の元期限です
+ * @param[in] longExpiry 本文と長いCatalog行の元期限です
+ * @param[in] longZip 取得に成功する長い行の元人工ZIPです
+ * @param[in] rows 本文、短いCatalog行、長いCatalog行の順の元バイトです
+ */
+//------------------------------------------------------------------------------
+void runCatalogIndependentExpiryScan( TestContext &context, std::shared_ptr<SignedIndexStore> store,
+									 const bool								 independent,
+									 const std::chrono::sys_seconds			 shortExpiry,
+									 const std::chrono::sys_seconds			 longExpiry,
+									 const std::string_view					 longZip,
+									 const std::array<std::string_view, 3U> &rows)
+{
+	constexpr WindowsHostPlatform HOST{10U, 0U, 26100U, 9U, 1U, 0U} ;	// Windows 11 x64の人工hostです
+	std::array<std::wstring, 3U>  hashes ;								// 各元行の承認計画identityです
+	// 全行の元byteから取得計画上で照合する個別のhashを計算します
+	for( std::size_t index = 0U; index < rows.size(); ++index) {
+		DRIVERCRATE_EXPECT( context, computeBytesSha256( rows[index], hashes[index]) == 0U) ;
+	}
+
+	// 元公開用途を保持する署名方式だけで、同梱版の切替を検査します
+	if( independent) {
+		testCatalogWindowsInboxReplacement( context, store, shortExpiry - std::chrono::seconds{1},
+										   longZip, hashes[2U]) ;
+	}
+
+	// 互換属性を保った場合と、送信前又は登録後に消えた場合を別々の完全fakeで確認します
+	for( const std::string_view id : {"compatible-stable", "compatible-removed-before-send",
+									 "compatible-removed-after-stage", "compatible-weaker-rank"}) {
+		const bool compatibleIdRemoved =
+			// 送信前に別IDを読みます
+			id == "compatible-removed-before-send" ;
+		const bool lostAfterStage =
+			// 登録後に別IDを読みます
+			id == "compatible-removed-after-stage" ;
+		const bool weaker =
+			// 現用はより具体的なHardware IDに一致します
+			id == "compatible-weaker-rank" ;
+		// 版1では追加欄の取得対象を作らないため、表示の対照だけを確認します
+		if( !independent && id != "compatible-stable") {
+			break ;
+		}
+
+		CatalogInstallFixture changed ;	// 元workerより長く登録後だけの属性差を所有します
+		ServerP4Harness		  compatible{store, shortExpiry - std::chrono::seconds{1}, longZip, id,
+									 HOST} ;	// 同一端末のCompatibleIdsだけを一致させます
+		compatible.services.httpTransport = [transport = compatible.services.httpTransport,
+											 clock	   = compatible.clock]() {
+			auto fake	= transport() ;	// 元配布だけを返す低位fakeです
+			fake.utcNow = [clock] {
+				return static_cast<std::uint64_t>( clock->time_since_epoch().count()) ;
+			} ;
+			return fake ;
+		} ;
+		compatible.native.distributionDevices.push_back(
+			{L"TESTBUS\\OTHER_HARDWARE", L"fixture.inf", L"Models.NTamd64", L"1.0.0.0",
+			 L"{4d36e978-e325-11ce-bfc1-08002be10318}", L"Ports"}) ;
+		compatible.native.opaqueCompatibleId = L"TESTBUS\\SYNTH_0001" ;
+		compatible.native.catalogCurrentMatch =
+			weaker ? L"TESTBUS\\OTHER_HARDWARE" : L"TESTBUS\\SYNTH_0001" ;
+		const auto compatiblePlan =
+			compatible.plan( context, 853364U, 1U,
+							IndexScanStatus::COMPLETED) ;	// 通常検索で凍結と取得前の選別まで進みます
+		DRIVERCRATE_EXPECT( context, compatible.lookup &&
+										compatiblePlan.targets.size() == (independent ? 3U : 1U) &&
+										compatible.state.sends == 0U &&
+										compatible.native.stages == 0U &&
+										compatible.native.installs == 0U) ;
+		// 互換属性の証拠を持つ署名済みv2だけが対象二行を保持することを確認します
+		if( compatible.lookup) {
+			const auto relations = compatible.lookup->relations() ;	// 同スキャンの凍結済み関係です
+			const auto verifiedCount = std::ranges::count_if( relations, []( const auto &relation) {
+				return relation.recordIndex != 0U && relation.deviceIdentity &&
+					   relation.deviceProof && relation.deviceProof->catalogCompatible() ;
+			}) ; // 元本文と完全Hardware ID限定の証拠は数えません
+			DRIVERCRATE_EXPECT( context, verifiedCount == (independent ? 2 : 0)) ;
+		}
+
+		const auto selected = std::ranges::find(
+			compatiblePlan.targets, hashes[2U],
+			&OfficialPreparationTarget::releaseIdentity) ;	// 同じ元Modelsの長期限行です
+		DRIVERCRATE_EXPECT( context, (selected != compatiblePlan.targets.end()) == independent) ;
+		// 版1や参照を発行できなかった場合に人工権限を補完しません
+		if( selected == compatiblePlan.targets.end()) {
+			continue ;
+		}
+
+		// 照合後の互換属性だけを変え、同じ元インスタンスと署名は維持します
+		if( compatibleIdRemoved) {
+			compatible.native.opaqueCompatibleId = L"TESTBUS\\OTHER_COMPATIBLE" ;
+		}
+
+		OfficialPreparationSession preparation ;	// 元選択と元配布への取得承認です
+		DRIVERCRATE_EXPECT( context, preparation.initialize( compatiblePlan) ==
+										OfficialPreparationError::NONE) ;
+		OfficialPreparationApproval approval{853365U,
+											 compatiblePlan.scanSessionId,
+											 compatiblePlan.planId,
+											 compatiblePlan.limits,
+											 {}} ;	// 同スキャンの一操作です
+		// 選択外の配布物を取得せず、当該一台へ結んだ一件だけに同意します
+		for( const auto &target : compatiblePlan.targets) {
+			approval.decisions.push_back(
+				{target, target.identity == selected->identity, false, false, false}) ;
+		}
+
+		const auto executed = executeOfficialPreparation(
+			preparation, approval,
+			[&]( const OfficialPreparationTask &task, const PreparationCancellation &cancel) {
+				return compatible.session.acquireForInspection( preparation, task,
+															   compatible.services, cancel) ;
+			},
+			[] { return false ; },
+			[]( const OfficialPreparationProgress &) {}) ;	// 同時実行なしの完全fakeです
+		const auto outcome =
+			// 選んだ一件の診断です
+			compatible.session.preparationSummary( approval.operationId) ;
+		DRIVERCRATE_EXPECT( context,
+						   executed.approvalError == OfficialPreparationError::NONE &&
+							   executed.controlError == 0U && outcome.items.size() == 1U &&
+							   outcome.items.front().targetIdentity == selected->identity &&
+							   outcome.items.front().inputBound == !compatibleIdRemoved &&
+							   outcome.items.front().acceptedInfCount ==
+								   (compatibleIdRemoved ? 0U : 1U) &&
+							   compatible.state.sends == (compatibleIdRemoved ? 0U : 1U) &&
+							   compatible.native.stages == 0U && compatible.native.installs == 0U) ;
+		// 送信前の拒否や検査が不成立の候補からドライバー導入を開始しません
+		if( compatibleIdRemoved || outcome.items.empty() || !outcome.items.front().inputBound) {
+			continue ;
+		}
+
+		const auto reports =
+			// 実照合後の元候補です
+			compatible.provider->preparationAuditReports( executed) ;
+		// 試験の元拒否位置を失わず、端末識別情報を出力しません
+		for( const auto &report : reports) {
+			std::cout << "CATALOG_COMPATIBLE case=" << id << " pairError=" << report.firstPairError
+					  << " bindError=" << report.publication.firstError
+					  << " bindReject=" << report.publication.bindingRejection
+					  << " published=" << report.publishedCandidates.size() << '\n' ;
+		}
+
+		// より弱い互換一致を数値版だけで更新候補にしません
+		if( weaker) {
+			DRIVERCRATE_EXPECT(
+				context, reports.size() == 1U && reports.front().publishedCandidates.empty() &&
+							 compatible.native.stages == 0U && compatible.native.installs == 0U) ;
+			continue ;
+		}
+
+		DRIVERCRATE_EXPECT(
+			context, reports.size() == 1U && reports.front().publishedCandidates.size() == 1U &&
+						 reports.front().publishedCandidates.front().installable &&
+						 reports.front().publishedCandidates.front().preparationTargetIdentity ==
+							 selected->identity) ;
+		// 発行条件を満たした一件だけを後続の指定導入へ渡します
+		if( reports.size() != 1U || reports.front().publishedCandidates.size() != 1U) {
+			continue ;
+		}
+
+		// 実機へ適用せず、同じ端末の属性が配置後に変わった場合を低位fakeで再現します
+		if( lostAfterStage) {
+			changed.compatibleId			 = L"TESTBUS\\OTHER_COMPATIBLE" ;
+			changed.changeIdsAfterStage		 = true ;
+			compatible.native.catalogInstall = &changed ;
+		}
+
+		const std::array selection{	// 同じ元候補だけを選びます
+								   reports.front().publishedCandidates.front().identity} ;
+		DRIVERCRATE_EXPECT( context, compatible.provider->beginInstallOperation(
+										853466U, compatiblePlan.scanSessionId, selection) == 0U) ;
+		const auto result = compatible.provider->install(
+			compatiblePlan.scanSessionId, selection, 0U,
+			[]( const ProviderProgress &) {}) ;	// 転送とWindowsへの作用は低位fakeに限定します
+		std::cout << "CATALOG_COMPATIBLE install=" << id
+				  << " downloadError=" << result.downloadError
+				  << " installError=" << result.installError
+				  << " stages=" << compatible.native.stages
+				  << " applied=" << compatible.native.installs
+				  << " changedReads=" << changed.changedCompatibleReads << '\n' ;
+		DRIVERCRATE_EXPECT( context, result.succeeded == !lostAfterStage &&
+										compatible.native.stages == 1U &&
+										compatible.native.installs == (lostAfterStage ? 0U : 1U) &&
+										(changed.changedCompatibleReads != 0U) == lostAfterStage) ;
+	}
+
+	// 境界での新スキャンと、直前に作った二つの独立した承認計画を検査します
+	for( const auto id : std::array<std::string_view, 3U>{
+			"catalog-expiry-scan", "catalog-expiry-short", "catalog-expiry-long"}) {
+		const bool freshScan = id == "catalog-expiry-scan" ;	// 期限ちょうどに新規スキャンします
+		// 版1は境界で旧本文だけを表示する対照として使います
+		if( !independent && !freshScan) {
+			break ;
+		}
+
+		ServerP4Harness run{store, freshScan ? shortExpiry : shortExpiry - std::chrono::seconds{1},
+							longZip, id, HOST} ;	// 長い行の原本文を返す独立した低位fakeです
+		unsigned		boardReads{} ;				// 親版とOSが成立した操作だけで基板を観測します
+		unsigned		asusFetches{} ;				// 条件一致した場合だけ専用入口を要求します
+		const bool		expectedAsusFetch =
+			independent && freshScan ;	// 版2の新規検索だけを取得対象にします
+		run.services.asusBoard = [&boardReads, freshScan]( AsusSupportPageRequest &board,
+														  bool &applicable) -> NativeError {
+			++boardReads ;
+			applicable = freshScan ;
+			// 対象の人工機種は同じクライアントOS観測にだけ結びます
+			if( applicable) {
+				board.model	 = L"Fixture ASUS Board" ;
+				board.osName = L"Windows 11 64-bit" ;
+			}
+
+			return 0 ;
+		} ;
+		run.services.refreshAsusModelZip =
+			[&context, &asusFetches](
+				const AuthenticatedIndexAssetBytes	 &parent,
+				const AuthenticatedAsusModelZipIndex *cached, std::chrono::steady_clock::time_point,
+				const ProviderScanCancellation &) -> AsusModelZipRefreshResult {
+			++asusFetches ;
+			DRIVERCRATE_EXPECT( context, parent.manifest().data().schemaVersion == 2U && !cached) ;
+			return {.status		= IndexRefreshStatus::HTTP_FAILED,
+					.error		= HRESULT_FROM_WIN32( ERROR_NOT_FOUND),
+					.httpStatus = 404U,
+					.sends		= 1U} ;
+		} ;
+		// 発行される取得許可と送信直前のHTTP検査で同じ合成時計を使います
+		run.services.httpTransport = [transport = run.services.httpTransport, clock = run.clock]() {
+			auto fake	= transport() ;	// 既存のDNS・HTTP応答を保持します
+			fake.utcNow = [clock]() {
+				return static_cast<std::uint64_t>( clock->time_since_epoch().count()) ;
+			} ;
+			return fake ;
+		} ;
+		const bool expiredRow = independent && freshScan ;	// v2の境界だけが失効行を分母へ残します
+		const auto expectedStatus = expiredRow ? IndexScanStatus::PARTIAL
+											   : IndexScanStatus::COMPLETED ;	// 元索引の終端区分です
+		const auto plan = run.plan( context, 853364U, 1U, expectedStatus) ;		// 同スキャンの元計画です
+		const auto scan = signed_index_candidate_binding_detail::Access::cachedSummaryForFixture(
+			*run.provider) ;	// 通常の元計画と同じスキャン結果です
+		DRIVERCRATE_EXPECT(
+			context, scan.asusModelZip && boardReads == (independent ? 1U : 0U) &&
+						 asusFetches == (expectedAsusFetch ? 1U : 0U) &&
+						 scan.asusModelZip->eligible == expectedAsusFetch &&
+						 scan.asusModelZip->httpStatus == (expectedAsusFetch ? 404U : 0U) &&
+						 scan.asusModelZip->refreshStatus ==
+							 (expectedAsusFetch ? std::optional{IndexRefreshStatus::HTTP_FAILED}
+												: std::nullopt)) ;
+		const std::size_t expectedRecords =
+			independent ? rows.size() : 1U ;	// 構造検査済み行の分母です
+		const std::size_t expectedTargets =
+			expectedRecords - (expiredRow ? 1U : 0U) ;	// 照合する有効行です
+		const auto references =
+			std::ranges::count_if( run.displayedCandidates, []( const auto &item) {
+				return item.identity.starts_with( L"index-reference-") ;
+			}) ; // 取得前に通常表示した候補数です
+		DRIVERCRATE_EXPECT(
+			context,
+			scan.status == expectedStatus && scan.storeStatus == IndexStoreStatus::SNAPSHOT_READY &&
+				scan.totalRecords == expectedRecords && scan.processedRecords == expectedRecords &&
+				scan.remainingRecords == 0U && scan.resolverCalls == expectedTargets &&
+				scan.matchedRelations == expectedTargets &&
+				plan.targets.size() == expectedTargets &&
+				static_cast<std::size_t>( references) == expectedTargets && run.state.sends == 0U &&
+				scan.error == 0U) ;
+		DRIVERCRATE_EXPECT( context, scan.supplementStatus ==
+										(independent ? IndexAssetSupplementStatus::BYTE_VALIDATED
+													 : IndexAssetSupplementStatus::EXPIRED)) ;
+		const auto target = [&]( const std::size_t index) {
+			return std::ranges::find( plan.targets, hashes[index],
+									 &OfficialPreparationTarget::releaseIdentity) ;
+		} ; // 同じ計画を借り、元行のhashに一致する承認対象だけを参照します
+		DRIVERCRATE_EXPECT( context,
+						   target( 0U) != plan.targets.end() &&
+							   (target( 1U) != plan.targets.end()) == (independent && !freshScan) &&
+							   (target( 2U) != plan.targets.end()) == independent && run.lookup) ;
+		// 不成立のスキャンを期限保護の成功に数えません
+		if( !run.lookup) {
+			continue ;
+		}
+
+		const auto &snapshot = run.lookup->snapshot() ;	// 元署名を再検査した同スキャンの所有値です
+		DRIVERCRATE_EXPECT( context, !snapshot.allowsCatalogCompatibleIds( 0U) &&
+										snapshot.allowsCatalogCompatibleIds( 1U) == independent &&
+										snapshot.allowsCatalogCompatibleIds( 2U) == independent &&
+										!snapshot.allowsCatalogCompatibleIds( 3U)) ;
+		const auto records =
+			// 署名本文と有効な構造を持つ追加欄の原行です
+			snapshot.consumerRecords() ;
+		DRIVERCRATE_EXPECT(
+			context, records.size() == expectedRecords &&
+						 snapshot.schemaReceipt().records().size() == 1U &&
+						 snapshot.schemaReceipt().assetBytes().manifest().data().schemaVersion ==
+							 (independent ? 2U : 1U)) ;
+		// 認証済みの元値を失わず、本文と追加欄の個別期限を返すことを確認します
+		for( std::size_t index = 0U; index < std::min( records.size(), rows.size()); ++index) {
+			DRIVERCRATE_EXPECT( context, records[index].originalBytes == rows[index] &&
+											snapshot.consumerRecordRegion( index).expiresAtUtc ==
+												(index == 1U ? shortExpiry : longExpiry)) ;
+		}
+
+		// 版2の新スキャンは短い行を照合せず、原位置に失効結果だけを残します
+		if( expiredRow) {
+			const auto relations = run.lookup->relations() ;	// 同スキャンの検査済み関係です
+			const auto shortRow	 = std::ranges::find_if( relations, []( const auto &relation) {
+				 return relation.recordIndex == 1U ;
+			 }) ; // 元短期限レコードから発行された関係です
+			DRIVERCRATE_EXPECT( context, shortRow != relations.end() &&
+											shortRow->reason ==
+												IndexRecordMatchReason::RECORD_REGION_EXPIRED &&
+											!shortRow->deviceIdentity && !shortRow->deviceProof &&
+											!shortRow->positiveProof) ;
+		}
+
+		// 新スキャンでは表示と計画だけを検証し、取得は境界直前の計画へ限定します
+		if( freshScan) {
+			continue ;
+		}
+
+		const bool shortClaim = id == "catalog-expiry-short" ;	// 短い行の元承認を選ぶ対照です
+		const auto selected	  = target( shortClaim ? 1U : 2U) ;	// 元計画から一つだけ選びます
+		// 元対象の欠損から人工の取得許可を補完しません
+		if( selected == plan.targets.end()) {
+			continue ;
+		}
+
+		*run.clock = shortExpiry ;					// 計画作成後、同じ時計を短い行の期限へ進めます
+		OfficialPreparationSession preparation ;	// 同じスキャンへの明示承認を保持します
+		DRIVERCRATE_EXPECT( context, preparation.initialize( plan) == OfficialPreparationError::NONE) ;
+		// 元スキャンと取得計画を同じ承認操作へ結びます
+		OfficialPreparationApproval approval{
+			853365U, plan.scanSessionId, plan.planId, plan.limits, {}} ;
+		// 各元対象の選択状態を元計画に結び、承認は選んだ一件だけに適用します
+		for( const auto &item : plan.targets) {
+			approval.decisions.push_back(
+				{item, item.identity == selected->identity, false, false, false}) ;
+		}
+
+		const auto acquired = executeOfficialPreparation(
+			preparation, approval,
+			[&]( const OfficialPreparationTask &task, const PreparationCancellation &cancel) {
+				return run.session.acquireForInspection( preparation, task, run.services, cancel) ;
+			},
+			[] { return false ; },
+			[]( const OfficialPreparationProgress &) {}) ;	// 通常承認と取得を使います
+		const auto summary =
+			// 選んだ一件の実結果です
+			run.session.preparationSummary( approval.operationId) ;
+		const NativeError expectedError =
+			shortClaim ? HRESULT_FROM_WIN32( ERROR_TIMEOUT) : S_OK ;	// 失効した選択の元診断です
+		DRIVERCRATE_EXPECT( context,
+						   acquired.approvalError == OfficialPreparationError::NONE &&
+							   acquired.controlError == 0U && summary.items.size() == 1U &&
+							   summary.items.front().targetIdentity == selected->identity &&
+							   summary.items.front().acquisitionError == expectedError &&
+							   summary.items.front().inputBound == !shortClaim &&
+							   summary.items.front().acceptedInfCount == (shortClaim ? 0U : 1U)) ;
+		DRIVERCRATE_EXPECT( context, run.state.sends == (shortClaim ? 0U : 1U) &&
+										run.native.stages == 0U && run.native.installs == 0U) ;
+		std::cout << "CATALOG_EXPIRY_CLAIM case=" << id << " fakeSends=" << run.state.sends
+				  << " items=" << summary.items.size() << '\n' ;
+	}
+}
+
 /** @brief 模擬したページ・本体の応答と送信先の実測をworker内に保持します */
 struct WixWorkerHttp {
 	/// 公式ページに返す現時点のHTMLです
@@ -13320,6 +15014,632 @@ static OfficialHttpTransport wixWorkerTransport( OfficialHttpTransport transport
 		return TRUE ;
 	} ; // 原バイトを共通HTTPと保護workspaceに渡します
 	return transport ;
+}
+
+/** @brief 通常検索の専用索引と規約ページに返す一つの人工応答です */
+struct LinkedTermsScanResponse {
+	/// 実HTTPクライアントが到達すべき接続先です
+	std::wstring_view host ;
+	/// GETに渡す固定パス又は元署名に結ぶパスです
+	std::wstring_view path ;
+	/// 現在の応答の借用原バイトです
+	std::string_view  body ;
+	/// 現在の応答のContent-Typeです
+	std::wstring_view contentType ;
+	/// 現在の応答の原HTTP statusです
+	DWORD			  status{200U} ;
+} ;
+
+/** @brief 所有済みの低位HTTPを専用索引と規約三応答に結びます */
+struct LinkedTermsScanHttp {
+	/// 送信される順序で対応する全ての許可済み応答です
+	std::array<LinkedTermsScanResponse, 5U> responses ;
+	/// 現在の接続先を次の要求と照合する値です
+	std::wstring							host ;
+	/// 実送信境界を通った要求数です
+	std::size_t								sends{} ;
+	/// 現在の本文の読取り済みバイト数です
+	std::size_t								offset{} ;
+	/// 許可したhost、パス、HTTPS GETの順序だけならtrueです
+	bool									expected{true} ;
+} ;
+
+thread_local LinkedTermsScanHttp
+							*activeLinkedTermsScanHttp{} ;	// 同スキャン中の応答表だけを借用します
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 既存の非通信低位表に専用索引と規約ページの固定応答を設定します
+ * @param[in] transport 全I/Oを代替済みの低位表です
+ * @param[in,out] fixture 呼出し中有効な応答と送信観測の所有者です
+ * @return 同じ低位表の接続、応答、再読を人工応答へ結び直した値です
+ */
+//------------------------------------------------------------------------------
+static OfficialHttpTransport linkedTermsScanTransport( OfficialHttpTransport transport,
+													  LinkedTermsScanHttp  &fixture)
+{
+	activeLinkedTermsScanHttp = &fixture ;
+	transport.connect = []( HINTERNET, LPCWSTR host, INTERNET_PORT port, DWORD) -> HINTERNET {
+		auto &http = *activeLinkedTermsScanHttp ;	// 同じ同期要求の観測先です
+		// HTTPS以外又は欠損値を受理しません
+		if( !host || port != INTERNET_DEFAULT_HTTPS_PORT) {
+			http.expected = false ;
+			SetLastError( ERROR_INVALID_PARAMETER) ;
+			return nullptr ;
+		}
+
+		http.host = host ;
+		return &http ;
+	} ;
+	transport.openRequest = []( HINTERNET, LPCWSTR method, LPCWSTR path, LPCWSTR, LPCWSTR, LPCWSTR *,
+							   DWORD flags) -> HINTERNET {
+		auto &http = *activeLinkedTermsScanHttp ;	// 次の要求に対応する応答表です
+		// 固定先と署名された規約導線の順番が違えば実送信前に拒否します
+		if( http.sends >= http.responses.size() || !method || std::wstring_view{method} != L"GET" ||
+		   !path || (flags & WINHTTP_FLAG_SECURE) == 0U ||
+		   http.host != http.responses[http.sends].host ||
+		   path != http.responses[http.sends].path) {
+			http.expected = false ;
+			SetLastError( ERROR_INVALID_PARAMETER) ;
+			return nullptr ;
+		}
+
+		return &http ;
+	} ;
+	transport.sendRequest = []( HINTERNET, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR) -> BOOL {
+		auto &http = *activeLinkedTermsScanHttp ;	// 原応答を一つずつ進めます
+		++http.sends ;
+		http.offset = 0U ;
+		return TRUE ;
+	} ;
+	transport.queryHeaders = []( HINTERNET, DWORD info, LPCWSTR, LPVOID output, LPDWORD size,
+								LPDWORD index) -> BOOL {
+		const auto &http	 = *activeLinkedTermsScanHttp ;			// 送信済みの現在応答です
+		const auto &response = http.responses[http.sends - 1U] ;	// 元HTTP headerを返します
+		// 各ヘッダーは一行で、複数行を仮造しません
+		if( index && *index != 0U) {
+			SetLastError( ERROR_WINHTTP_HEADER_NOT_FOUND) ;
+			return FALSE ;
+		}
+
+		// 数値statusはWindowsと同じDWORDで返します
+		if( info == (WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER)) {
+			*static_cast<DWORD *>( output) = response.status ;
+			*size						  = sizeof( DWORD) ;
+		} else {
+			// 元応答に宣言されたヘッダー値です
+			const auto value =
+				info == WINHTTP_QUERY_CONTENT_LENGTH ? std::to_wstring( response.body.size())
+				: info == WINHTTP_QUERY_CONTENT_TYPE ? std::wstring{response.contentType}
+													 : std::wstring{} ;
+			// 期限や転送など未設定のヘッダーは返しません
+			if( value.empty()) {
+				SetLastError( ERROR_WINHTTP_HEADER_NOT_FOUND) ;
+				return FALSE ;
+			}
+
+			// 終端を含むSDK受信バッファの必要バイト数です
+			const auto needed = static_cast<DWORD>( (value.size() + 1U) * sizeof( wchar_t)) ;
+			// 容量照会は同じ一行の読取りとして扱いません
+			if( !output || *size < needed) {
+				*size = needed ;
+				SetLastError( ERROR_INSUFFICIENT_BUFFER) ;
+				return FALSE ;
+			}
+
+			std::memcpy( output, value.c_str(), needed) ;
+			*size = needed - static_cast<DWORD>( sizeof( wchar_t)) ;
+		}
+
+		// ヘッダーを読み取れた場合だけ一行進めます
+		if( index) {
+			++*index ;
+		}
+
+		return TRUE ;
+	} ;
+	transport.queryAvailable = []( HINTERNET, LPDWORD available) -> BOOL {
+		const auto &http = *activeLinkedTermsScanHttp ;	// 同じ要求の残りバイト数です
+		*available = static_cast<DWORD>( http.responses[http.sends - 1U].body.size() - http.offset) ;
+		return TRUE ;
+	} ;
+	transport.readData = []( HINTERNET, LPVOID output, DWORD requested, LPDWORD read) -> BOOL {
+		auto	  &http = *activeLinkedTermsScanHttp ;				// 同じ応答の読取り位置を更新します
+		const auto body = http.responses[http.sends - 1U].body ;	// 現在の元応答です
+		// 応答から一回で渡せる有限バイト数です
+		const auto count = std::min<std::size_t>( requested, body.size() - http.offset) ;
+		// 要求サイズと残量の範囲だけ渡します
+		if( count != 0U) {
+			std::memcpy( output, body.data() + http.offset, count) ;
+		}
+
+		http.offset += count ;
+		*read = static_cast<DWORD>( count) ;
+		return TRUE ;
+	} ;
+	return transport ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Catalog別配布の発行読戻しへ固定三応答を渡し、原バイトと元行の有効期限を照合します
+ * @param[in,out] context 共通試験の集計先です
+ * @param[in] transport 全通信を置き換えた低位表です
+ * @param[in] trust この親子の署名に使用したRAM公開鍵です
+ * @param[in] parent 親の署名と実GZipを確認した不変値です
+ * @param[in] assetPath 子の署名と同じ固定Release assetのパスです
+ * @param[in] wire 同じ子の署名済み元envelopeです
+ * @param[in] gzip 同じ子の原圧縮バイトです
+ * @param[in] cutoff 短い元行がちょうど期限を迎える時刻です
+ */
+//------------------------------------------------------------------------------
+static void runCatalogOverflowPublicationReadback(
+	TestContext &context, const OfficialHttpTransport &transport,
+	const std::span<const signed_index_detail::TrustKey> trust,
+	const AuthenticatedIndexAssetBytes &parent, const std::wstring_view assetPath,
+	const std::string_view wire, const std::string_view gzip, const std::chrono::sys_seconds cutoff)
+{
+	const auto manifestPath = std::wstring( assetPath.substr( 0U, assetPath.rfind( L'/') + 1U)) +
+							  L"manifest.json" ;	// 同じ不変Releaseの固定署名ファイルです
+	const auto changed = std::string{wire} + ' ' ;	// 元署名が同じでも外側の原バイトは異なります
+	// 原三応答、第一応答の404、原envelope改変、応答中の個別期限と用途混在を比較します
+	for( const std::string_view id : {"exact", "missing", "changed", "expired", "mixed"}) {
+		const bool			missing = id == "missing" ;	// 固定ポインターが公開されていない対照です
+		LinkedTermsScanHttp http{
+			{{{L"raw.githubusercontent.com",
+			   L"/EnterOgawa/drivercrate/driver-index/index/current-catalog-overflow-v1.json",
+			   missing ? std::string_view{} : wire, L"text/plain; charset=utf-8",
+			   missing ? 404U : 200U},
+			  {L"github.com", manifestPath, id == "changed" ? std::string_view{changed} : wire,
+			   L"application/json"},
+			  {L"github.com", assetPath, gzip, L"application/gzip"}}}} ;	// 固定順でだけ応答します
+		public_index_readback_detail::Services services ;					// 実署名codecに人工I/Oだけを渡します
+		services.transport			   = linkedTermsScanTransport( transport, http) ;
+		services.trust				   = trust ;
+		services.catalogOverflowParent = &parent ;
+		services.requireCatalog		   = id == "mixed" ;
+		services.monotonicNow		   = [] { return std::chrono::steady_clock::time_point{} ; } ;
+		services.utcNow				   = [&http, id, cutoff] {
+			   return id == "expired" && http.sends == 3U ? cutoff : cutoff - std::chrono::seconds{1} ;
+		} ; // 同期中だけ送信数を借り、三応答後に短い元行だけ失効させます
+		const auto result = public_index_readback_detail::Access::forTest(
+			services, wire, gzip, 2000U) ;	// 製品と同じ原三応答・署名・本文検査です
+		activeLinkedTermsScanHttp = nullptr ;
+
+		const auto stage = id == "exact"	 ? PublicIndexFailureStage::NONE
+						   : id == "missing" ? PublicIndexFailureStage::CURRENT
+						   : id == "changed" ? PublicIndexFailureStage::MANIFEST_ASSET
+						   : id == "expired"
+							   ? PublicIndexFailureStage::TIME
+							   : PublicIndexFailureStage::ARGUMENTS ;	// 各入力の原失敗段階です
+		const auto sends =
+			id == "mixed" ? 0U
+						  : (missing ? 1U : (id == "changed" ? 2U : 3U)) ;	// 最初の失敗で止まります
+		DRIVERCRATE_EXPECT( context, http.expected && result.sends == sends && http.sends == sends &&
+										result.failureStage == stage &&
+										result.verified == (id == "exact")) ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 新しいCatalog別配布を同じ親の通常検索に通し、個別期限と失敗時の継続を確認します
+ * @param[in,out] context 共通試験の集計先です
+ * @param[in] store 親v2の元バイトを保持した隔離ストアです
+ * @param[in] trust 親と子を検査するRAM公開鍵です
+ * @param[in] index 認証済みの別配布原行です
+ * @param[in] manifest 認証済みの子マニフェストと固定配布情報です
+ * @param[in] wire 同じ子の署名済み外側です
+ * @param[in] gzip 同じ子の圧縮元バイトです
+ * @param[in] cutoff 短い元行がちょうど期限を迎える時刻です
+ * @param[in] zip 低位取得表を初期化する人工ZIPです
+ * @param[in] asus 同じ親の認証済み機種別索引です。不在時はnullptrです
+ */
+//------------------------------------------------------------------------------
+void runCatalogOverflowConsumerScan( TestContext &context, std::shared_ptr<SignedIndexStore> store,
+									std::span<const signed_index_detail::TrustKey> trust,
+									const IndexConsumerSupplementResult			  &index,
+									const CatalogOverflowIndexManifestData		  &manifest,
+									std::string_view wire, std::string_view gzip,
+									std::chrono::sys_seconds cutoff, std::string_view zip,
+									const AuthenticatedAsusModelZipIndex *asus)
+{
+	const auto assetPath = L"/EnterOgawa/drivercrate/releases/download/" +
+						   std::wstring( manifest.asset.tag.begin(), manifest.asset.tag.end()) +
+						   L"/catalog-overflow-index.json.gz" ;	// 子署名と同じ固定配布先です
+	auto damaged = std::string{gzip} ;							// 同じ長さを維持し、子GZipの元ハッシュだけを変えます
+	damaged.back() ^= 1 ;
+	// 元ポインター、元圧縮、合算境界と通常照合の打切りを同じ元親で比較します
+	for( const std::string_view id :
+		{"catalog-overflow", "catalog-overflow-404", "catalog-overflow-damaged",
+		 "catalog-overflow-capacity", "catalog-overflow-scan-budget"}) {
+		const bool missing	= id == "catalog-overflow-404" ;		// 固定ポインター不存在です
+		const bool broken	= id == "catalog-overflow-damaged" ;	// 元GZip改変です
+		const bool capacity = id == "catalog-overflow-capacity" ;	// 他領域と併存しない容量です
+		const bool scanBudget =
+			// 通常照合を一行で打ち切ります
+			id == "catalog-overflow-scan-budget" ;
+		// 署名済みの機種別索引がある場合だけ先行照合の保持を確認します
+		if( scanBudget && !asus) {
+			continue ;
+		}
+
+		const bool			accepted = !missing && !broken && !capacity ;	// 通常検索に使う場合です
+		LinkedTermsScanHttp http{
+			{{{L"raw.githubusercontent.com",
+			   L"/EnterOgawa/drivercrate/driver-index/index/current-catalog-overflow-v1.json",
+			   missing ? std::string_view{} : wire, L"text/plain; charset=utf-8",
+			   missing ? 404U : 200U},
+			  {L"github.com", assetPath, broken ? std::string_view{damaged} : gzip,
+			   L"application/gzip"}}}} ;	// 実HTTPを呼ばず、実際の固定パスを検査します
+		ServerP4Harness run{
+			store,
+			cutoff,
+			zip,
+			id,
+			{10U, 0U, scanBudget ? 19045U : 26100U, 9U, 1U, 0U}} ;	// 署名した機種のOSです
+		// 打切り対照では完全IDを持つ端末と、通常照合だけを制限する枠を使います
+		if( scanBudget) {
+			run.services.maximumRecords = 1U ;
+		} else {
+			run.native.distributionDevices.push_back(
+				{L"TESTBUS\\OTHER_HARDWARE", L"fixture.inf", L"Models.NTamd64", L"1.0.0.0",
+				 L"{4d36e978-e325-11ce-bfc1-08002be10318}", L"Ports"}) ;
+			run.native.opaqueCompatibleId = L"TESTBUS\\SYNTH_0001" ;
+		}
+
+		std::size_t asusCalls{} ;	// 同じ認証済み機種別の取得回数です
+		// 機種別索引がある場合はCatalogの成否と独立して保持します
+		if( asus) {
+			run.services.asusBoard = [scanBudget]( AsusSupportPageRequest &board, bool &applicable) {
+				applicable	 = true ;
+				board.model	 = L"fixture board x-1" ;
+				board.osName = scanBudget ? L"Windows 10 64-bit" : L"Windows 11 64-bit" ;
+				return NativeError{} ;
+			} ;
+			run.services.refreshAsusModelZip = [&, asus]( const AuthenticatedIndexAssetBytes &,
+														 const AuthenticatedAsusModelZipIndex *,
+														 std::chrono::steady_clock::time_point,
+														 const ProviderScanCancellation &) {
+				++asusCalls ;
+				return AsusModelZipRefreshResult{.status	 = IndexRefreshStatus::REFRESHED,
+												 .httpStatus = 200U,
+												 .sends		 = 2U,
+												 .index		 = *asus} ;
+			} ; // この検索中だけ認証済み元行と呼出数を借用します
+		}
+
+		const auto transport = run.services.httpTransport ;	// 全I/Oが模擬された既存の低位表です
+		run.services.refreshCatalogOverflow = [&]( const IndexRecordsSchemaReceipt	   &parent,
+												  std::chrono::steady_clock::time_point deadline,
+												  const ProviderScanCancellation &cancellation) {
+			signed_index_refresh_detail::Services refresh ;	// 同じRAM公開鍵と時計を使います
+			refresh.utcNow		 = run.services.utc ;
+			refresh.monotonicNow = run.services.monotonic ;
+			refresh.fixtureTrust = trust ;
+			OfficialHttpClient client{	// 実通信なしです
+									  linkedTermsScanTransport( transport(), http)} ;
+			return signed_index_refresh_detail::Access::fetchCatalogOverflow(
+				client, refresh, parent, deadline, cancellation) ;
+		} ;
+		// 圧縮と署名は正しいが、既存領域の展開実長により上限を超える対照を作ります
+		if( capacity) {
+			run.services.refreshLinkedTerms = []( const IndexRecordsSchemaReceipt &,
+												 std::chrono::steady_clock::time_point,
+												 const ProviderScanCancellation &) {
+				LinkedTermsRefreshResult linked ;	// 合算境界だけの模擬値です
+				linked.status						   = IndexRefreshStatus::REFRESHED ;
+				linked.index.emplace().contents.status = IndexRecordsStatus::SCHEMA_VALIDATED ;
+				linked.index->expandedSizeBytes		   = index_capacity::EXPANDED_BYTES ;
+				return linked ;
+			} ;
+		}
+
+		const auto plan =
+			run.plan( context, 853491U, 1U,
+					 scanBudget ? IndexScanStatus::BUDGET_EXHAUSTED
+								: IndexScanStatus::PARTIAL) ;	// 打切りと失効行を区別します
+		activeLinkedTermsScanHttp = nullptr ;
+		const auto scan = signed_index_candidate_binding_detail::Access::cachedSummaryForFixture(
+			*run.provider) ;	// 通常検索の数値だけを確認します
+		DRIVERCRATE_EXPECT(
+			context,
+			http.expected && http.sends == (missing ? 1U : 2U) && scan.catalogOverflow &&
+				scan.catalogOverflow->status == (missing	? IndexRefreshStatus::HTTP_FAILED
+												 : broken	? IndexRefreshStatus::ASSET_REJECTED
+												 : capacity ? IndexRefreshStatus::RECORDS_REJECTED
+															: IndexRefreshStatus::REFRESHED) &&
+				scan.catalogOverflow->authenticatedRecords == (accepted ? 2U : 0U) &&
+				scan.totalRecords == (accepted ? 5U : 3U) && run.native.stages == 0U &&
+				run.native.installs == 0U && run.lookup) ;
+		// 合算のため前倒しした取得を二度呼ばず、既存側の認証件数を保持します
+		if( asus) {
+			DRIVERCRATE_EXPECT( context, asusCalls == 1U && scan.asusModelZip &&
+											scan.asusModelZip->authenticatedRecords ==
+												asus->records().size()) ;
+		}
+
+		// 通常照合の残件があっても、完全IDに適合した有効な機種別候補を表示します
+		if( scanBudget) {
+			const auto references =
+				std::ranges::count_if( run.displayedCandidates, []( const auto &candidate) {
+					return candidate.identity.starts_with( L"index-asus-model-zip-reference-") &&
+						   candidate.version == L"1.2.3.10" && !candidate.installable ;
+				}) ; // 署名済みの同機種で有効な一候補だけです
+			DRIVERCRATE_EXPECT( context,
+							   scan.processedRecords == 1U && scan.remainingRecords == 4U &&
+								   scan.asusModelZip && scan.asusModelZip->scopedRecords == 2U &&
+								   scan.asusModelZip->expiredRecords == 1U &&
+								   scan.asusModelZip->matchedRecords == 1U && references == 1) ;
+			continue ;
+		}
+
+		// 元本文と既存DCの位置を維持し、元ハッシュを持つ長期限行だけを取得前計画へ渡します
+		if( accepted && run.lookup && run.lookup->snapshot().consumerRecords().size() == 5U) {
+			const auto &snapshot = run.lookup->snapshot() ;	// 同じ検索の認証済み元領域です
+			runCatalogOverflowPublicationReadback( context, transport(), trust,
+												  snapshot.schemaReceipt().assetBytes(), assetPath,
+												  wire, gzip, cutoff) ;
+			const auto	 region = snapshot.consumerRecordRegion( 3U) ;	// 子の長期限行です
+			std::wstring longHash ;										// 長い行の取得対象の照合値です
+			std::wstring shortHash ;									// 期限に達した行の照合値です
+			DRIVERCRATE_EXPECT(
+				context,
+				computeBytesSha256( index.contents.records[0U].originalBytes, longHash) == 0U &&
+					computeBytesSha256( index.contents.records[1U].originalBytes, shortHash) == 0U &&
+					snapshot.allowsCatalogCompatibleIds( 3U) &&
+					region.indexSha256 == index.expandedSha256 &&
+					region.expiresAtUtc == index.expiresAtUtc &&
+					snapshot.consumerRecordRegion( 4U).expiresAtUtc == cutoff &&
+					std::ranges::find( plan.targets, longHash,
+									  &OfficialPreparationTarget::releaseIdentity) !=
+						plan.targets.end() &&
+					std::ranges::find( plan.targets, shortHash,
+									  &OfficialPreparationTarget::releaseIdentity) ==
+						plan.targets.end()) ;
+		}
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 親と専用索引を通常検索に渡し、失敗時の本文継続と規約対象の照合を確認します
+ * @param[in,out] context 共通の試験集計です
+ * @param[in] store 親v2を元署名とGZipで保存した隔離ストアです
+ * @param[in] trust 同じ親子を検証するRAM公開鍵です
+ * @param[in] index 専用索引の原行・ハッシュ・期限の照合用です
+ * @param[in] wire 専用ポインターの元署名バイトです
+ * @param[in] gzip 専用索引の元圧縮バイトです
+ * @param[in] now 短期限行がちょうど失効した信頼UTCです
+ * @param[in] bodies 配布ページ、規約一覧、規約全文の元HTMLです
+ * @param[in] zip 偽署名表の初期化に使う人工ZIPです
+ * @param[in] catalog 親に含めた公式Catalog一行の原認証です。本文だけの対照ではnullptrです
+ * @note 通常の検索と計画生成だけを使います。HTTPと端末は隔離fixtureです
+ */
+//------------------------------------------------------------------------------
+void runLinkedTermsConsumerScan( TestContext &context, std::shared_ptr<SignedIndexStore> store,
+								std::span<const signed_index_detail::TrustKey> trust,
+								const IndexConsumerSupplementResult &index, std::string_view wire,
+								std::string_view gzip, std::chrono::sys_seconds now,
+								const std::array<std::string, 3U> &bodies, std::string_view zip,
+								const IndexConsumerSupplementResult *catalog)
+{
+	std::wstring gzipHash ;	// 専用署名が要求する固定asset pathの元圧縮ハッシュです
+	DRIVERCRATE_EXPECT( context, computeBytesSha256( gzip, gzipHash) == 0U) ;
+	const auto assetPath = L"/EnterOgawa/drivercrate/releases/download/index-linked-terms-v1-8-" +
+						   gzipHash + L"/linked-terms-index.json.gz" ;	// 元版と同じ固定先です
+	auto damaged = std::string{gzip} ;									// 宣言実長を維持して元ハッシュだけを変えます
+	damaged.back() ^= 1 ;
+	const std::size_t parentCount = catalog ? 2U : 1U ;	// 親本文と存在する場合のCatalog一行です
+	// 同じ親で正常、互換属性のみ、ポインター404、元圧縮破損の四つを独立検索します
+	for( const std::string_view id : {"linked-terms-exact", "linked-terms-compatible-only",
+									 "linked-terms-404", "linked-terms-damaged"}) {
+		const bool missing = id == "linked-terms-404" ;		// ポインターで配布不存在を返します
+		const bool broken  = id == "linked-terms-damaged" ;	// 二応答目で元圧縮と不一致です
+		const bool compatibleOnly =
+			// 完全IDは互換属性だけです
+			id == "linked-terms-compatible-only" ;
+		const bool attached = !missing && !broken ;			// 元署名と元圧縮の両方を認証できます
+		const bool related	= attached && !compatibleOnly ;	// 一意の完全Hardware IDを持つ条件です
+		// 一検索で使用する固定の専用索引と規約応答です
+		LinkedTermsScanHttp http{
+			{{{L"raw.githubusercontent.com",
+			   L"/EnterOgawa/drivercrate/driver-index/index/current-linked-terms-v1.json",
+			   missing ? std::string_view{} : wire, L"text/plain; charset=utf-8",
+			   missing ? 404U : 200U},
+			  {L"github.com", assetPath, broken ? std::string_view{damaged} : gzip,
+			   L"application/gzip"},
+			  {L"vendor.example", L"/support", bodies[0U], L"text/html; charset=utf-8"},
+			  {L"vendor.example", L"/directory", bodies[1U], L"text/html; charset=utf-8"},
+			  {L"vendor.example", L"/license", bodies[2U], L"text/html; charset=utf-8"}}}} ;
+		// 通常検索と二台分の低位端末観測を所有します
+		ServerP4Harness run{store,
+							now,
+							zip,
+							catalog ? std::string{id} + "-catalog" : std::string{id},
+							{10U, 0U, 26100U, 9U, 1U, 0U}} ;
+		run.native.distributionDevices = {
+			{compatibleOnly ? L"TESTBUS\\OTHER_HARDWARE" : L"TESTBUS\\SYNTH_0001", L"fixture.inf",
+			 L"Models.NTamd64", L"1.0.0.0", L"{4d36e978-e325-11ce-bfc1-08002be10318}", L"Ports"},
+			{L"TESTBUS\\SYNTH_0002", L"fixture.inf", L"Models.NTamd64", L"1.0.0.0",
+			 L"{4d36e978-e325-11ce-bfc1-08002be10318}", L"Ports"}} ;
+		// 公式Catalogだけが照合する別端末を通常列挙へ追加します
+		if( catalog) {
+			run.native.distributionDevices.push_back(
+				{L"TESTBUS\\SYNTH_0003", L"fixture.inf", L"Models.NTamd64", L"1.0.0.0",
+				 L"{4d36e978-e325-11ce-bfc1-08002be10318}", L"Ports"}) ;
+		}
+
+		run.native.opaqueCompatibleId = L"TESTBUS\\SYNTH_0001" ;
+		const auto existingTransport  = run.services.httpTransport ;	// 既存の完全非通信表を借ります
+		run.services.httpTransport	  = [&, existingTransport] {
+			   return linkedTermsScanTransport( existingTransport(), http) ;
+		} ; // 同じ応答表を専用索引と規約読取りの両方で使用します
+		run.services.refreshLinkedTerms = [&]( const IndexRecordsSchemaReceipt	   &parent,
+											  std::chrono::steady_clock::time_point deadline,
+											  const ProviderScanCancellation	   &cancellation) {
+			signed_index_refresh_detail::Services refresh ;	// RAM公開鍵と同じ試験時計を使います
+			refresh.utcNow		 = run.services.utc ;
+			refresh.monotonicNow = run.services.monotonic ;
+			refresh.fixtureTrust = trust ;
+			OfficialHttpClient client{	// 完全fakeで実専用取得を起動します
+									  run.services.httpTransport()} ;
+			return signed_index_refresh_detail::Access::fetchLinkedTerms( client, refresh, parent,
+																		 deadline, cancellation) ;
+		} ; // 実署名のcodecまで通して、通常検索に同じ親へ結合した結果を返します
+
+		const auto expectedScan = attached
+									  ? IndexScanStatus::PARTIAL
+									  : IndexScanStatus::COMPLETED ;		// 短期限の専用行は未判定です
+		const auto plan = run.plan( context, 853389U, 1U, expectedScan) ;	// 元参照と同意前計画です
+		activeLinkedTermsScanHttp = nullptr ;
+		const auto scan = signed_index_candidate_binding_detail::Access::cachedSummaryForFixture(
+			*run.provider) ;	// 同じ検索から返された専用側を含む数値診断です
+		DRIVERCRATE_EXPECT(
+			context, scan.status == expectedScan && scan.error == 0U &&
+						 scan.totalRecords == parentCount + (attached ? 2U : 0U) &&
+						 scan.linkedTerms &&
+						 scan.linkedTerms->status == (missing  ? IndexRefreshStatus::HTTP_FAILED
+													  : broken ? IndexRefreshStatus::ASSET_REJECTED
+															   : IndexRefreshStatus::REFRESHED) &&
+						 scan.linkedTerms->httpStatus == (missing ? 404U : 200U) &&
+						 scan.linkedTerms->sends == (missing ? 1U : 2U) &&
+						 scan.linkedTerms->authenticatedRecords == (attached ? 2U : 0U) &&
+						 (scan.linkedTerms->error == 0U) == attached) ;
+		DRIVERCRATE_EXPECT( context, http.expected &&
+										http.sends == (missing	 ? 1U
+													   : related ? 5U
+																 : 2U) &&
+										run.native.stages == 0U && run.native.installs == 0U &&
+										plan.targets.size() == parentCount + (related ? 1U : 0U) &&
+										run.lookup) ;
+		const auto base = std::ranges::find(
+			plan.targets, L"fixture-source (https://vendor.example/)",
+			&OfficialPreparationTarget::eulaSourceSubject) ;	// 補足の結果に依存しない本文です
+		DRIVERCRATE_EXPECT( context,
+						   base != plan.targets.end() && base->deviceCount == 1U &&
+							   base->terms == OfficialPreparationTerms::CONFIRMED_NO_CONSENT) ;
+		// 元lookupが成立した場合だけ、残る各領域と目印を確認します
+		if( !run.lookup) {
+			continue ;
+		}
+
+		const auto &snapshot  = run.lookup->snapshot() ;		// 通常検索が保持した認証済みの元領域です
+		const auto	rows	  = snapshot.consumerRecords() ;	// 親の各行の後に専用二行を保持します
+		const auto	relations = run.lookup->relations() ;		// 同検索から得た原端末照合です
+		const auto	wantedRows =
+			parentCount + (attached ? 2U : 0U) ;	// 元取得と認証に対応する期待件数です
+		DRIVERCRATE_EXPECT( context,
+						   rows.size() == wantedRows && index.contents.records.size() == 2U) ;
+		// 認証した元行が揃ったときだけ各位置の元ハッシュと元期限を比較します
+		if( rows.size() != wantedRows || index.contents.records.size() != 2U) {
+			continue ;
+		}
+
+		const auto baseRegion = snapshot.consumerRecordRegion( 0U) ;	// 親本文の独立領域です
+		// 専用側の404・改変・端末不一致でも、公式Catalogの元行・関係・取得計画を保持します
+		if( catalog) {
+			const auto	region = snapshot.consumerRecordRegion( 1U) ;	// Catalog追加欄の独立領域です
+			const auto &row	   = rows[1U] ;								// 同じ親の公開用途を通った元行です
+			// 元行だけに結び付くCatalog端末の照合結果です
+			const auto	relation =
+				std::ranges::find( relations, 1U, &IndexRecordRelation::recordIndex) ;
+			std::wstring rowHash ;	// Catalog元行のハッシュから固有の取得対象を確認します
+			DRIVERCRATE_EXPECT( context, computeBytesSha256( row.originalBytes, rowHash) == 0U) ;
+			const auto target = std::ranges::find(
+				plan.targets, rowHash,
+				&OfficialPreparationTarget::releaseIdentity) ;	// 同じ元行の通常取得対象です
+			DRIVERCRATE_EXPECT(
+				context,
+				scan.supplementStatus == IndexAssetSupplementStatus::BYTE_VALIDATED &&
+					scan.supplementRecordsStatus == IndexRecordsStatus::SCHEMA_VALIDATED &&
+					snapshot.allowsCatalogCompatibleIds( 1U) && !snapshot.isLinkedTermsRecord( 1U) &&
+					row.catalogHardwareScope &&
+					row.originalBytes == catalog->contents.records.front().originalBytes &&
+					region.indexSha256 == catalog->expandedSha256 &&
+					region.indexSha256 != baseRegion.indexSha256 &&
+					region.indexSha256 != index.expandedSha256 &&
+					region.expiresAtUtc == catalog->expiresAtUtc &&
+					baseRegion.expiresAtUtc > region.expiresAtUtc &&
+					region.expiresAtUtc > index.expiresAtUtc && relation != relations.end() &&
+					relation->state == IndexRecordMatchState::MATCHED && relation->deviceIdentity &&
+					relation->deviceProof && !relation->deviceProof->catalogCompatible() &&
+					target != plan.targets.end() && target->deviceCount == 1U &&
+					target->terms == OfficialPreparationTerms::CONFIRMED_NO_CONSENT &&
+					target->eulaSourceSubject ==
+						L"catalog-source (https://www.catalog.update.microsoft.com/)") ;
+		}
+
+		// 専用取得失敗時は親由来の行だけで通常処理を終了します
+		if( !attached) {
+			continue ;
+		}
+
+		const auto childRegion = snapshot.consumerRecordRegion( parentCount) ;	// 長期限の専用行です
+		const std::size_t earlyIndex = parentCount + 1U ;						// 短期限の専用行の元位置です
+		const auto earlyRegion = snapshot.consumerRecordRegion( earlyIndex) ;	// 短期限の専用領域です
+		DRIVERCRATE_EXPECT(
+			context,
+			!snapshot.isLinkedTermsRecord( 0U) && snapshot.isLinkedTermsRecord( parentCount) &&
+				snapshot.isLinkedTermsRecord( earlyIndex) &&
+				!snapshot.allowsCatalogCompatibleIds( parentCount) &&
+				rows[parentCount].originalBytes == index.contents.records[0U].originalBytes &&
+				rows[earlyIndex].originalBytes == index.contents.records[1U].originalBytes &&
+				baseRegion.indexSha256 == snapshot.schemaReceipt().indexSha256() &&
+				childRegion.indexSha256 == index.expandedSha256 &&
+				earlyRegion.indexSha256 == index.expandedSha256 &&
+				baseRegion.indexSha256 != childRegion.indexSha256 &&
+				baseRegion.expiresAtUtc > childRegion.expiresAtUtc &&
+				childRegion.expiresAtUtc == index.expiresAtUtc && earlyRegion.expiresAtUtc == now) ;
+		// 長期限行の認証済み端末関係です
+		const auto linked =
+			std::ranges::find( relations, parentCount, &IndexRecordRelation::recordIndex) ;
+		// 短期限行の元失効を保持する関係です
+		const auto early =
+			std::ranges::find( relations, earlyIndex, &IndexRecordRelation::recordIndex) ;
+		DRIVERCRATE_EXPECT( context,
+						   early != relations.end() &&
+							   early->reason == IndexRecordMatchReason::RECORD_REGION_EXPIRED &&
+							   !early->deviceIdentity && !early->deviceProof) ;
+		// 互換属性だけの確定不一致は通常検索の件数に集約され、端末関係を発行しません
+		if( !related) {
+			DRIVERCRATE_EXPECT( context,
+							   linked == relations.end() && scan.definitiveNoRelationIds == 1U) ;
+		} else {
+			DRIVERCRATE_EXPECT( context, linked != relations.end() && linked->publicIdIndex == 0U &&
+											linked->state == IndexRecordMatchState::MATCHED &&
+											linked->deviceIdentity && linked->deviceProof &&
+											!linked->deviceProof->catalogCompatible() &&
+											scan.definitiveNoRelationIds == 0U) ;
+		}
+
+		const auto target =
+			std::ranges::find( plan.targets, OfficialPreparationTerms::ACCEPTANCE_REQUIRED,
+							  &OfficialPreparationTarget::terms) ;	// 全文を持つ明示同意対象です
+		// 互換属性だけの端末へは同意対象を作りません
+		if( !related) {
+			DRIVERCRATE_EXPECT( context, target == plan.targets.end()) ;
+			continue ;
+		}
+
+		std::wstring rowHash ;	// 元行のハッシュで計画が同じ元配布を指すことを確認します
+		DRIVERCRATE_EXPECT( context,
+						   computeBytesSha256( rows[parentCount].originalBytes, rowHash) == 0U &&
+							   target != plan.targets.end() && target->releaseIdentity == rowHash &&
+							   target->deviceCount == 1U &&
+							   target->eulaRevision.starts_with( L"DriverCrate content SHA-256: ") &&
+							   target->eulaText.find( L"Fixture license") != std::wstring::npos) ;
+		// 本文の欠損から手製の参照を作らず、元計画に結び付いた表示行だけを確認します
+		if( target != plan.targets.end()) {
+			// 同意対象につながる表示行だけを探します
+			const auto reference = std::ranges::find( run.displayedCandidates, target->identity,
+													 &UpdateCandidate::preparationTargetIdentity) ;
+			DRIVERCRATE_EXPECT( context, reference != run.displayedCandidates.end() &&
+											reference->identity.starts_with( L"index-reference-") &&
+											!reference->installable &&
+											reference->version == L"1.2.3.4") ;
+		}
+	}
 }
 
 //------------------------------------------------------------------------------
@@ -14977,12 +17297,13 @@ void runServerP4PipelineCase( TestContext &context, std::shared_ptr<SignedIndexS
 		return result ;
 	} ;
 	OfficialPreparationPlan plan = run.plan( context, 85305U) ;	// 新native-owned三IDです
+	const auto scanRankCalls	 = run.scanRankCalls ;			// 元検索と取得検査の順位読取りを区別します
 	DRIVERCRATE_EXPECT( context, run.adapter && run.lookup) ;
 	// generic Serverは取得計画前の拒否だけを期待します
 	if( caseId == "P4_C17_GENERIC_SERVER") {
-		DRIVERCRATE_EXPECT( context, plan.targets.empty() && run.state.sends == 0U &&
-										run.state.callbacks == 1U && run.native.rankCalls == 0U &&
-										run.state.minted == 0U) ;
+		DRIVERCRATE_EXPECT(
+			context, plan.targets.empty() && run.state.sends == 0U && run.state.callbacks == 1U &&
+						 run.native.rankCalls == scanRankCalls && run.state.minted == 0U) ;
 		std::cout << "P4_PIPELINE case=" << caseId << " targets=0 sends=" << run.state.sends
 				  << " candidates=0 tokens=0 provider=" << run.native.installs << '\n' ;
 		signed_index_candidate_binding_detail::Access::observePublication( nullptr, nullptr) ;
@@ -15181,8 +17502,9 @@ void runServerP4PipelineCase( TestContext &context, std::shared_ptr<SignedIndexS
 		*run.clock = nowUtc + std::chrono::minutes{1} ;	// 当該原attestation期限だけです
 	}
 
-	run.state.phase		 = 1U ;
-	run.state.phaseCalls = 0U ;
+	const auto beforeAuditRankCalls = run.native.rankCalls ;	// lease失効用の再検索を含む基準です
+	run.state.phase					= 1U ;
+	run.state.phaseCalls			= 0U ;
 	// 元auditを同じ位置で一回だけ呼び、例外時も同じ例外をそのまま再送します
 	auto reports = [&]() {
 		try {
@@ -15236,12 +17558,12 @@ void runServerP4PipelineCase( TestContext &context, std::shared_ptr<SignedIndexS
 							  : caseId == "P4_C11_EXPIRED_RECORD"
 								  ? HRESULT_FROM_WIN32( ERROR_TIMEOUT)
 								  : E_ACCESSDENIED ;	// 元実装の固定codeです
-		DRIVERCRATE_EXPECT( context,
-						   run.state.callbacks == beforeAuditCallbacks && reports.size() == 1U &&
-							   reports.front().contentError == expected && candidates.empty() &&
-							   run.state.minted == 0U && run.native.rankCalls == 0U &&
-							   run.adapter->hostDecision( run.original.context)->state ==
-								   IndexHostGateState::ALLOW_UNVERIFIED) ;
+		DRIVERCRATE_EXPECT(
+			context, run.state.callbacks == beforeAuditCallbacks && reports.size() == 1U &&
+						 reports.front().contentError == expected && candidates.empty() &&
+						 run.state.minted == 0U && run.native.rankCalls == beforeAuditRankCalls &&
+						 run.adapter->hostDecision( run.original.context)->state ==
+							 IndexHostGateState::ALLOW_UNVERIFIED) ;
 		// 取得旧contextを再開始しても所有元を新scanから補いません
 		if( caseId == "P4_C10_EXPIRED_NATIVE_LEASE") {
 			DRIVERCRATE_EXPECT(
@@ -15258,10 +17580,10 @@ void runServerP4PipelineCase( TestContext &context, std::shared_ptr<SignedIndexS
 								 caseId.starts_with( "P4_C05_") ;
 	// 内容の正常前提と原identity不一致を独立に確認します
 	if( contentMismatch || caseId == "P4_C12_SHARED_AMBIGUOUS_RECORDS") {
-		DRIVERCRATE_EXPECT( context, reports.size() == 1U &&
-										reports.front().acceptedInfCount == 1U &&
-										reports.front().contentError == 0U && candidates.empty() &&
-										run.native.rankCalls == 0U && run.state.minted == 0U) ;
+		DRIVERCRATE_EXPECT( context,
+						   reports.size() == 1U && reports.front().acceptedInfCount == 1U &&
+							   reports.front().contentError == 0U && candidates.empty() &&
+							   run.native.rankCalls == scanRankCalls && run.state.minted == 0U) ;
 		// 二つの完全一致を先頭へ丸めない元拒否を確認します
 		if( caseId == "P4_C12_SHARED_AMBIGUOUS_RECORDS") {
 			DRIVERCRATE_EXPECT( context,
@@ -15276,7 +17598,7 @@ void runServerP4PipelineCase( TestContext &context, std::shared_ptr<SignedIndexS
 	// 署名又はSYS欠損は候補/rank/tokenへ進めません
 	if( caseId == "P4_C06_CAT_REJECT" || caseId == "P4_C07_MISSING_SYS") {
 		DRIVERCRATE_EXPECT( context, candidates.empty() && run.state.minted == 0U &&
-										run.native.rankCalls == 0U &&
+										run.native.rankCalls == scanRankCalls &&
 										acquiredSummary.items.front().acceptedInfCount == 0U) ;
 		// 全member原hashを拒否する人工署名APIの元Win32 errorを保持します
 		if( caseId == "P4_C06_CAT_REJECT") {
@@ -15298,7 +17620,8 @@ void runServerP4PipelineCase( TestContext &context, std::shared_ptr<SignedIndexS
 	// 最終負例又はretainedのAには実正候補が必要です
 	if( initiallyQualified) {
 		DRIVERCRATE_EXPECT( context, candidates.size() == 1U && candidates.front().installable &&
-										run.state.minted == 1U && run.native.rankCalls != 0U) ;
+										run.state.minted == 1U &&
+										run.native.rankCalls > scanRankCalls) ;
 	}
 
 	// 旧clientには新Server callback/三条件を追加しません
@@ -15486,13 +17809,15 @@ void runServerP4PipelineCase( TestContext &context, std::shared_ptr<SignedIndexS
 						 candidates.empty()) ;
 		// Models後/Windows rank前の到達を実counterで区別します
 		if( caseId == "P4_D04_AFTER_MODELS_CHANGED_PRODUCT") {
-			DRIVERCRATE_EXPECT( context, run.state.phaseCalls == 2U && run.native.rankCalls == 0U &&
+			DRIVERCRATE_EXPECT( context, run.state.phaseCalls == 2U &&
+											run.native.rankCalls == scanRankCalls &&
 											run.state.minted == 0U) ;
 		}
 
 		// rank後/token前の到達を実counterで区別します
 		if( caseId == "P4_D05_BEFORE_TOKEN_CHANGED_SUITE") {
-			DRIVERCRATE_EXPECT( context, run.state.phaseCalls == 3U && run.native.rankCalls > 0U &&
+			DRIVERCRATE_EXPECT( context, run.state.phaseCalls == 3U &&
+											run.native.rankCalls > scanRankCalls &&
 											run.state.minted == 0U) ;
 		}
 

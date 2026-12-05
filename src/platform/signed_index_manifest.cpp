@@ -2,7 +2,7 @@
 /**
  * @file signed_index_manifest.cpp
  * @brief 原UTF-8 manifestをRSA-PSSで認証し、固定schema・期限・世代を検査します
- * @version 01.05.00
+ * @version 01.10.00
  * @date 2026/10/11
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -29,6 +29,11 @@
  * Ver.01.04.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.04.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.05.00 Shunji Ogawa  2026/11/28  個別期限スキーマと同世代の旧manifest参照を閉集合で検証
+ * Ver.01.06.00 Shunji Ogawa  2026/11/29  機種別ZIP専用の署名と認証済み親索引の結合を追加
+ * Ver.01.07.00 Shunji Ogawa  2026/11/29  機種別ZIP専用マニフェストの閉形式検査を署名前と共有
+ * Ver.01.08.00 Shunji Ogawa  2026/11/29  親v2への結合検査を共用し二段リンク規約の独立署名を認証
+ * Ver.01.09.00 Shunji Ogawa  2026/11/29  Catalog追加配布索引の独立署名を同じ親v2へ結合
+ * Ver.01.10.00 Shunji Ogawa  2026/12/02  配置付きSFX専用索引の署名用途を同じ親v2へ結合
  * </pre>
  *
  * @note 内部固定trustだけを使用します。Asset実byte、保護cache、導入許可へ昇格しません
@@ -37,12 +42,14 @@
 //------------------------------------------------------------------------------
 #include "signed_index_manifest_internal.h"
 #include "platform/signed_index_codec_internal.h"
+#include "platform/signed_index_asset_bytes.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <limits>
 #include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include <windows.h>
@@ -217,12 +224,14 @@ void requireCrypto( const NTSTATUS status)
 // 型付きmanifestとCNG認証
 //------------------------------------------------------------------------------
 /**
- * @brief 署名されたasset identityを型付きで検査します
+ * @brief 共通の固定GZip情報を型、名前、容量、hashへ照合します
  * @param[in,out] reader 元manifestの借用reader
- * @return 実byte検査前の署名された固定asset値
+ * @param[in] expectedName 呼出し側の署名用途で固定したasset名です
+ * @return 署名されたGZip情報と、tagの確認に使う正規hexです
  */
 //------------------------------------------------------------------------------
-[[nodiscard]] IndexManifestAsset readAsset( Reader &reader)
+[[nodiscard]] std::pair<IndexManifestAsset, std::string> readAssetFields(
+	Reader &reader, const std::string_view expectedName)
 {
 	constexpr std::array<std::string_view, 5U> FIELDS{"tag", "name", "compression", "sizeBytes",
 													  "sha256"} ;	// 固定field集合
@@ -264,10 +273,24 @@ void requireCrypto( const NTSTATUS status)
 		}
 	}) ;
 	constexpr auto FAILURE = SignedIndexManifestStatus::INVALID_ASSET ;	// 意味層拒否分類
-	require( asset.name == "index.json.gz" && compression == "gzip" && asset.sizeBytes > 0U &&
+	require( asset.name == expectedName && compression == "gzip" && asset.sizeBytes > 0U &&
 				asset.sizeBytes <= INDEX_ASSET_MAX_BYTES,
 			FAILURE) ;
 	asset.sha256 = decodeHash( hash, FAILURE) ;
+	return {std::move( asset), std::move( hash)} ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 旧版と現行版の共通GZipを既存の固定タグへ結びます
+ * @param[in,out] reader 元manifestの借用reader
+ * @return 実byte検査前の署名された固定asset値です
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] IndexManifestAsset readAsset( Reader &reader)
+{
+	auto [asset, hash]	   = readAssetFields( reader, "index.json.gz") ;	// 同じ原タグへ結ぶGZip情報
+	constexpr auto FAILURE = SignedIndexManifestStatus::INVALID_ASSET ;		// 既存タグの元診断
 	require( asset.tag.size() == 82U &&
 				(asset.tag.starts_with( "index-v1-") || asset.tag.starts_with( "index-v2-")) &&
 				asset.tag[17] == '-' && asset.tag.substr( 18U) == hash,
@@ -528,6 +551,284 @@ void verifySignature( const std::span<const std::uint8_t> blob, const IndexManif
 	requireCrypto( status) ;
 }
 
+/** @brief 固定鍵で検証した署名対象の元byteとdigestです。用途や世代は未検査です */
+struct VerifiedManifestEnvelope {
+	/// 署名対象を再構成せず所有します
+	std::string			bytes ;
+	/// 同じCNG検証に使った内部固定鍵のIDです
+	std::string			keyId ;
+	/// 署名対象の元バイトの実SHA-256です
+	IndexManifestSha256 sha256 ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 既存の外側JSONとRSA-PSSの署名だけを固定鍵集合で検査します
+ * @param[in] envelope 最大96KiBの元JSONです
+ * @param[in] trustedKeys 呼出し中に借用する内部固定集合です
+ * @return 署名に一致した元byteとdigestです。用途別の認証型は発行しません
+ * @throws std::exception 署名、外側文法、鍵またはCNG・確保の失敗です
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] VerifiedManifestEnvelope verifyManifestEnvelope(
+	const std::string_view								 envelope,
+	const std::span<const signed_index_detail::TrustKey> trustedKeys)
+{
+	require( !envelope.empty() && envelope.size() <= INDEX_ENVELOPE_MAX_BYTES,
+			SignedIndexManifestStatus::ENVELOPE_SIZE_LIMIT) ;
+	Reader reader( envelope, SignedIndexManifestStatus::INVALID_ENVELOPE) ;	// 有限外側JSON
+	constexpr std::array<std::string_view, 4U> FIELDS{"schema", "keyId", "manifestBytesBase64",
+													  "signatureBase64"} ;	// 外側必須field
+	std::string								   keyId ;						// Materialへ昇格しない外側ID
+	std::string								   manifestBase64 ;				// 原manifestだけのbase64
+	std::string								   signatureBase64 ;			// 原byteに対する署名
+	// Readerとこの呼出しの所有値だけを同期的に借用するhandler
+	reader.object( FIELDS, [&]( const std::size_t field) {
+		// 固定fieldごとに要求型と独立容量を検査する
+		switch( field) {
+			// 外側v1だけを許可する
+			case 0U:
+				require( reader.text( 64U) == "driver-index-envelope-v1",
+						SignedIndexManifestStatus::INVALID_ENVELOPE) ;
+				break ;
+
+			// 一意な固定key ID
+			case 1U:
+				keyId = reader.text( 64U) ;
+				break ;
+
+			// Decode後にmanifestの64KiBを独立検査する
+			case 2U:
+				manifestBase64 = reader.text( INDEX_ENVELOPE_MAX_BYTES) ;
+				break ;
+
+			// Decode後に署名の384byteを独立検査する
+			case 3U:
+				signatureBase64 = reader.text( 1024U) ;
+				break ;
+
+			// Schema外番号は認証しない
+			default:
+				throw Failure{SignedIndexManifestStatus::INVALID_ENVELOPE} ;
+		}
+	}) ;
+	reader.finish() ;
+	require( validKeyId( keyId), SignedIndexManifestStatus::INVALID_ENVELOPE) ;
+	const auto publicKey = resolveKey( keyId, trustedKeys) ;	// 外部提示materialは一切使わない
+	const auto bytes =
+		decodeBase64( manifestBase64, INDEX_MANIFEST_MAX_BYTES,
+					 SignedIndexManifestStatus::MANIFEST_SIZE_LIMIT) ;	// 元順序のmanifest
+	std::string				  raw( bytes.begin(), bytes.end()) ;		// 原UTF-8の所有byte
+	auto					  signature = decodeBase64( signatureBase64, RSA_BYTES,
+													   SignedIndexManifestStatus::INVALID_SIGNATURE) ;	// 実署名byte
+	// 署名対象はrawだけ
+	const IndexManifestSha256 hash = hashManifest( raw) ;
+	verifySignature( publicKey, hash, signature) ;
+	return {std::move( raw), std::move( keyId), hash} ;
+}
+
+/** @brief 親v2へ結ぶ索引の用途ごとに固定する署名形式と拒否区分です */
+struct ParentBoundManifestFormat {
+	/// 署名対象に要求する固定スキーマ名
+	std::string_view		  schema ;
+	/// 署名対象に要求する原GZipの固定ファイル名
+	std::string_view		  assetName ;
+	/// 完全タグのうち署名世代とGZipのSHA-256より前の固定部分
+	std::string_view		  tagPrefix ;
+	/// 親v2との結合が成立しなかったときに保持する用途別の診断
+	SignedIndexManifestStatus baseMismatch ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 親v2へ結ぶ索引の値の型に対応する固定形式を選びます
+ * @tparam ManifestData 親付き専用索引の値の型です
+ * @return スキーマ、原GZip名、完全タグの固定部分、親不一致の診断です
+ */
+//------------------------------------------------------------------------------
+template <typename ManifestData>
+[[nodiscard]] constexpr ParentBoundManifestFormat parentBoundManifestFormat() noexcept
+{
+	// 機種別ZIPには公開済みの固定形式と診断を適用する
+	if constexpr( std::is_same_v<ManifestData, AsusModelZipIndexManifestData>) {
+		return {"driver-index-asus-model-driver-zip-manifest-v1", ASUS_MODEL_ZIP_INDEX_ASSET,
+				ASUS_MODEL_ZIP_INDEX_TAG_PREFIX,
+				SignedIndexManifestStatus::ASUS_MODEL_ZIP_BASE_MISMATCH} ;
+	}
+	// 二段リンク規約は公開済みの専用スキーマと配布物名へ結ぶ
+	else if constexpr( std::is_same_v<ManifestData, LinkedTermsIndexManifestData>) {
+		return {"driver-index-linked-terms-manifest-v1", LINKED_TERMS_INDEX_ASSET,
+				LINKED_TERMS_INDEX_TAG_PREFIX,
+				SignedIndexManifestStatus::LINKED_TERMS_BASE_MISMATCH} ;
+	}
+
+	// 配置付きSFXは専用の原GZip名・タグと親への結合を使う
+	else if constexpr( std::is_same_v<ManifestData, CopyInfIndexManifestData>) {
+		return {COPY_INF_INDEX_MANIFEST_SCHEMA, COPY_INF_INDEX_ASSET, COPY_INF_INDEX_TAG_PREFIX,
+				SignedIndexManifestStatus::COPY_INF_BASE_MISMATCH} ;
+	} else {
+		// Catalog追加配布索引を別の用途に置き換えない
+		static_assert( std::is_same_v<ManifestData, CatalogOverflowIndexManifestData>) ;
+		return {CATALOG_OVERFLOW_INDEX_MANIFEST_SCHEMA, CATALOG_OVERFLOW_INDEX_ASSET,
+				CATALOG_OVERFLOW_INDEX_TAG_PREFIX,
+				SignedIndexManifestStatus::CATALOG_OVERFLOW_BASE_MISMATCH} ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 指定用途の原マニフェストを閉形式で読み、親v2との結合を検査します
+ * @tparam ManifestData 機種別ZIP、二段リンク規約またはCatalog追加配布索引の値の型です
+ * @param[in] raw 呼出し中に借用する最大64KiBの原UTF-8です
+ * @param[in] expectedKeyId 署名検証に使用した鍵、又は署名前に親v2へ固定した鍵のIDです
+ * @param[in] baseData 原マニフェストと原GZipを検査済みの親v2の値です
+ * @param[in] nowUtc 確認済みの現在UTCです。欠損を拒否し、親の期限も確認します
+ * @return 親と元期限に結び付いた所有値です。原UTF-8と実SHA-256は呼出側で設定します
+ * @throws Failure 用途、世代、元ハッシュ、期限又は配布先が成立しません
+ * @throws std::bad_alloc 読取りに必要なメモリを確保できません
+ */
+//------------------------------------------------------------------------------
+template <typename ManifestData>
+[[nodiscard]] ManifestData readParentBoundManifest(
+	const std::string_view raw, const std::string_view expectedKeyId,
+	const IndexManifestData &baseData, const std::optional<std::chrono::sys_seconds> nowUtc)
+{
+	require( !raw.empty() && raw.size() <= INDEX_MANIFEST_MAX_BYTES,
+			SignedIndexManifestStatus::MANIFEST_SIZE_LIMIT) ;
+	Reader reader( raw, SignedIndexManifestStatus::INVALID_MANIFEST) ;	// 再構成しない原UTF-8
+	constexpr std::array<std::string_view, 11U> FIELDS{
+		"schema",		   "repository",	 "channel",		 "keyId",
+		"generation",	   "publishedAtUtc", "expiresAtUtc", "baseManifestSha256",
+		"baseAssetSha256", "recordCount",	 "asset"} ;					// 用途専用の閉形式
+	constexpr auto FORMAT = parentBoundManifestFormat<ManifestData>() ;	// 型ごとに固定した署名形式
+	ManifestData   data ;												// 共通検査で読み出す所有値
+	std::string	   assetHash ;											// 専用タグの末尾と照合するGZipの正規hexです
+	// Readerと元UTF-8に結び付く値だけを同期借用する
+	reader.object( FIELDS, [&]( const std::size_t field) {
+		// 固定名ごとの型と範囲を検査する
+		switch( field) {
+			// 他の配布形式を誤って受け入れないように署名用途を固定する
+			case 0U:
+				require( reader.text( 64U) == FORMAT.schema,
+						SignedIndexManifestStatus::INVALID_MANIFEST) ;
+				break ;
+
+			// 既存の公開repositoryだけに限定する
+			case 1U:
+				require( reader.text( 64U) == "EnterOgawa/drivercrate",
+						SignedIndexManifestStatus::REPOSITORY_MISMATCH) ;
+				break ;
+
+			// 既存と同じ固定branchへ結ぶ
+			case 2U:
+				require( reader.text( 64U) == "driver-index",
+						SignedIndexManifestStatus::CHANNEL_MISMATCH) ;
+				break ;
+
+			// 呼出側で固定した鍵と同じIDを要求する
+			case 3U:
+				data.keyId = reader.text( 64U) ;
+				require( data.keyId == expectedKeyId, SignedIndexManifestStatus::KEY_MISMATCH) ;
+				break ;
+
+			// 親のasset世代と区別した公開世代
+			case 4U:
+				data.generation = reader.number() ;
+				break ;
+
+			// 同じ公開時刻
+			case 5U:
+				data.publishedAtUtc = utc( reader.text( 20U)) ;
+				break ;
+
+			// 親を延命しない専用索引の排他的な期限
+			case 6U:
+				data.expiresAtUtc = utc( reader.text( 20U)) ;
+				break ;
+
+			// 親の署名対象原バイト
+			case 7U:
+				data.baseManifestSha256 =
+					decodeHash( reader.text( 64U), SignedIndexManifestStatus::INVALID_MANIFEST) ;
+				break ;
+
+			// 親の検査済み元GZip
+			case 8U:
+				data.baseAssetSha256 =
+					decodeHash( reader.text( 64U), SignedIndexManifestStatus::INVALID_MANIFEST) ;
+				break ;
+
+			// 専用GZipに収める全レコード件数
+			case 9U:
+				data.recordCount = reader.number() ;
+				break ;
+
+			// 専用不変Releaseの配布物を既存asset名と分けて固定する
+			case 10U: {
+				// 専用GZipの元値とタグ照合に使う正規hex
+				auto [asset, hash] = readAssetFields( reader, FORMAT.assetName) ;
+				data.asset		   = std::move( asset) ;
+				assetHash		   = std::move( hash) ;
+				break ;
+			}
+
+			// 未知の欄を既存の型へ置き換えない
+			default:
+				throw Failure{SignedIndexManifestStatus::INVALID_MANIFEST} ;
+		}
+	}) ;
+	reader.finish() ;
+	require( data.generation > 0U && data.recordCount > 0U &&
+				data.recordCount <= index_capacity::RECORDS,
+			SignedIndexManifestStatus::INVALID_MANIFEST) ;
+	// 同世代の元GZipから固定されるタグ
+	const auto tag =
+		std::string{FORMAT.tagPrefix} + std::to_string( data.generation) + "-" + assetHash ;
+	require( data.asset.tag == tag, SignedIndexManifestStatus::INVALID_ASSET) ;
+	require( baseData.schemaVersion == 2U && data.keyId == baseData.keyId &&
+				data.generation == baseData.generation &&
+				data.publishedAtUtc == baseData.publishedAtUtc &&
+				data.baseManifestSha256 == baseData.manifestSha256 &&
+				data.baseAssetSha256 == baseData.asset.sha256,
+			FORMAT.baseMismatch) ;
+	require( nowUtc.has_value(), SignedIndexManifestStatus::TIME_UNAVAILABLE) ;
+	require( data.publishedAtUtc <= *nowUtc && *nowUtc < data.expiresAtUtc &&
+				data.expiresAtUtc <= baseData.expiresAtUtc,
+			SignedIndexManifestStatus::INVALID_TIME) ;
+	return data ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 指定用途の原マニフェストを署名前に検査し、元UTF-8と実SHA-256を保持します
+ * @tparam ManifestData 機種別ZIP、二段リンク規約またはCatalog追加配布索引の値の型です
+ * @param[in] raw 呼出し中に借用する最大64KiBの原UTF-8です
+ * @param[in] base 検査済みの親v2の値です。鍵IDをここに固定します
+ * @param[in] nowUtc 親と専用索引の元期限を確認するUTCです
+ * @return 親との照合と実SHA-256の計算に成功すると原UTF-8を含む未認証値を、失敗時はnulloptを返します
+ * @throws std::bad_alloc 値検査又は原UTF-8の保持に必要なメモリを確保できません
+ * @pre 同じ時刻でvalidateUnsignedPublicationCandidateによる親v2の値検査を済ませます
+ */
+//------------------------------------------------------------------------------
+template <typename ManifestData>
+[[nodiscard]] std::optional<ManifestData> decodeUnsignedParentBoundManifest(
+	const std::string_view raw, const IndexManifestData &base,
+	const std::chrono::sys_seconds nowUtc)
+{
+	try {
+		// 元マニフェストと固定鍵IDを保持する親の値だけで検査する
+		require( !base.manifestBytes.empty() && validKeyId( base.keyId),
+				parentBoundManifestFormat<ManifestData>().baseMismatch) ;
+		auto data			= readParentBoundManifest<ManifestData>( raw, base.keyId, base,
+																	nowUtc) ;	// 親に固定した鍵で検査した値
+		data.manifestSha256 = hashManifest( raw) ;
+		data.manifestBytes	= raw ;
+		return data ;
+	} catch( const Failure &) {
+		return std::nullopt ;
+	}
+}
+
 } // namespace
 
 namespace signed_index_detail {
@@ -563,6 +864,80 @@ DecodedIndexManifest decodeIndexManifestData(
 	}
 }
 
+//------------------------------------------------------------------------------
+/**
+ * @brief 機種別ZIP専用マニフェストを署名前に共通の閉形式で検査します
+ * @param[in] raw 呼出し中に借用する最大64KiBの原UTF-8です
+ * @param[in] base 原マニフェストと原GZipの検査を終えた親v2の値です。鍵IDをここに固定します
+ * @param[in] nowUtc 親と機種別索引の元期限を確認するUTCです
+ * @return 親との照合と実SHA-256の計算に成功すると原UTF-8を含む未認証値を、失敗時はnulloptを返します
+ * @throws std::bad_alloc 値検査又は原UTF-8の保持に必要なメモリを確保できません
+ * @pre 同じ時刻でvalidateUnsignedPublicationCandidateによる親v2の値検査を済ませます
+ * @see docs/adr/0611-asus-model-driver-zip-acquisition.md
+ */
+//------------------------------------------------------------------------------
+std::optional<AsusModelZipIndexManifestData> decodeUnsignedAsusModelZipIndexManifestData(
+	const std::string_view raw, const IndexManifestData &base,
+	const std::chrono::sys_seconds nowUtc)
+{
+	return decodeUnsignedParentBoundManifest<AsusModelZipIndexManifestData>( raw, base, nowUtc) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 二段リンク規約索引のマニフェストを署名前に共通の閉形式で検査します
+ * @param[in] raw 呼出し中に借用する最大64KiBの原UTF-8です
+ * @param[in] base 原マニフェストと原GZipの検査を終えた親v2の値です。鍵IDをここに固定します
+ * @param[in] nowUtc 親と規約索引の元期限を確認するUTCです
+ * @return 親との照合と実SHA-256の計算に成功すると原UTF-8を含む未認証値を、失敗時はnulloptを返します
+ * @throws std::bad_alloc 値検査又は原UTF-8の保持に必要なメモリを確保できません
+ * @pre 同じ時刻でvalidateUnsignedPublicationCandidateによる親v2の値検査を済ませます
+ * @see docs/adr/0617-parent-bound-index-for-linked-download-terms.md
+ */
+//------------------------------------------------------------------------------
+std::optional<LinkedTermsIndexManifestData> decodeUnsignedLinkedTermsIndexManifestData(
+	const std::string_view raw, const IndexManifestData &base,
+	const std::chrono::sys_seconds nowUtc)
+{
+	return decodeUnsignedParentBoundManifest<LinkedTermsIndexManifestData>( raw, base, nowUtc) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Catalog追加配布索引のマニフェストを署名前に共通の閉形式で検査します
+ * @param[in] raw 呼出し中に借用する最大64KiBの原UTF-8です
+ * @param[in] base 原マニフェストと原GZipの検査を終えた親v2の値です。鍵IDをここに固定します
+ * @param[in] nowUtc 親とCatalog追加配布索引の元期限を確認するUTCです
+ * @return 親との照合と実SHA-256の計算に成功すると原UTF-8を含む未認証値を、失敗時はnulloptを返します
+ * @throws std::bad_alloc 値検査又は原UTF-8の保持に必要なメモリを確保できません
+ * @pre 同じ時刻でvalidateUnsignedPublicationCandidateによる親v2の値検査を済ませます
+ * @see docs/adr/0619-parent-bound-index-for-catalog-overflow.md
+ */
+//------------------------------------------------------------------------------
+std::optional<CatalogOverflowIndexManifestData> decodeUnsignedCatalogOverflowIndexManifestData(
+	const std::string_view raw, const IndexManifestData &base,
+	const std::chrono::sys_seconds nowUtc)
+{
+	return decodeUnsignedParentBoundManifest<CatalogOverflowIndexManifestData>( raw, base, nowUtc) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 配置付きSFXの元マニフェストの署名用途と原親を共通の閉形式で検査する
+ * @param[in] raw 署名前の元マニフェスト
+ * @param[in] base 署名準備で元バイトを確認した親v2
+ * @param[in] nowUtc 確認済みのUTC秒
+ * @return 原値が成立した場合の未認証の専用マニフェスト
+ * @note 本文、署名、公開の判定は呼出し側で行う
+ */
+//------------------------------------------------------------------------------
+std::optional<CopyInfIndexManifestData> decodeUnsignedCopyInfIndexManifestData(
+	const std::string_view raw, const IndexManifestData &base,
+	const std::chrono::sys_seconds nowUtc)
+{
+	return decodeUnsignedParentBoundManifest<CopyInfIndexManifestData>( raw, base, nowUtc) ;
+}
+
 /** @brief 共通認証処理だけがprivate constructorを呼ぶ内部境界です */
 struct AuthenticationAccess {
 	/**
@@ -573,6 +948,49 @@ struct AuthenticationAccess {
 	[[nodiscard]] static AuthenticatedIndexManifest make( IndexManifestData data) noexcept
 	{
 		return AuthenticatedIndexManifest{std::move( data)} ;
+	}
+
+	/**
+	 * @brief 機種別の元署名と親索引を照合済みの値だけを移します
+	 * @param[in] data 元GZipまで親に結び付けた所有値です
+	 * @return 専用署名からだけ発行できる不変値です
+	 */
+	[[nodiscard]] static AuthenticatedAsusModelZipIndexManifest make(
+		AsusModelZipIndexManifestData data) noexcept
+	{
+		return AuthenticatedAsusModelZipIndexManifest{std::move( data)} ;
+	}
+
+	/**
+	 * @brief 二段リンク規約索引の元署名と親を照合済みの値だけを移します
+	 * @param[in] data 元GZipまで親に結び付けた所有値です
+	 * @return 規約索引の専用署名から発行する不変値です
+	 */
+	[[nodiscard]] static AuthenticatedLinkedTermsIndexManifest make(
+		LinkedTermsIndexManifestData data) noexcept
+	{
+		return AuthenticatedLinkedTermsIndexManifest{std::move( data)} ;
+	}
+
+	/**
+	 * @brief Catalog追加配布索引の元署名と親を照合済みの値だけを移します
+	 * @param[in] data 元GZipまで親に結び付けた所有値です
+	 * @return Catalog追加配布索引の専用署名から発行する不変値です
+	 */
+	[[nodiscard]] static AuthenticatedCatalogOverflowIndexManifest make(
+		CatalogOverflowIndexManifestData data) noexcept
+	{
+		return AuthenticatedCatalogOverflowIndexManifest{std::move( data)} ;
+	}
+	/**
+	 * @brief 配置付きSFXの独立署名と元親を検査した所有値を移します
+	 * @param[in] data 元署名と同じ親v2を照合済みの専用値です
+	 * @return 専用署名から発行する不変値です
+	 */
+	[[nodiscard]] static AuthenticatedCopyInfIndexManifest make(
+		CopyInfIndexManifestData data) noexcept
+	{
+		return AuthenticatedCopyInfIndexManifest{std::move( data)} ;
 	}
 } ;
 
@@ -593,57 +1011,11 @@ SignedIndexManifestResult authenticateWithTrustKeys(
 	const std::span<const TrustKey>				 trustedKeys) noexcept
 {
 	try {
-		require( !envelope.empty() && envelope.size() <= INDEX_ENVELOPE_MAX_BYTES,
-				SignedIndexManifestStatus::ENVELOPE_SIZE_LIMIT) ;
-		Reader reader( envelope, SignedIndexManifestStatus::INVALID_ENVELOPE) ;	// 有限外側JSON
-		constexpr std::array<std::string_view, 4U> FIELDS{"schema", "keyId", "manifestBytesBase64",
-														  "signatureBase64"} ;	// 外側必須field
-		std::string								   keyId ;						// Materialへ昇格しない外側ID
-		std::string								   manifestBase64 ;				// 原manifestだけのbase64
-		std::string								   signatureBase64 ;			// 原byteに対する署名
-		// Readerとこの呼出しの所有値だけを同期的に借用するhandler
-		reader.object( FIELDS, [&]( const std::size_t field) {
-			// 固定fieldごとに要求型と独立容量を検査する
-			switch( field) {
-				// 外側v1だけを許可する
-				case 0U:
-					require( reader.text( 64U) == "driver-index-envelope-v1",
-							SignedIndexManifestStatus::INVALID_ENVELOPE) ;
-					break ;
-
-				// 一意な固定key ID
-				case 1U:
-					keyId = reader.text( 64U) ;
-					break ;
-
-				// Decode後にmanifestの64KiBを独立検査する
-				case 2U:
-					manifestBase64 = reader.text( INDEX_ENVELOPE_MAX_BYTES) ;
-					break ;
-
-				// Decode後に署名の384byteを独立検査する
-				case 3U:
-					signatureBase64 = reader.text( 1024U) ;
-					break ;
-
-				// Schema外番号は認証しない
-				default:
-					throw Failure{SignedIndexManifestStatus::INVALID_ENVELOPE} ;
-			}
-		}) ;
-		reader.finish() ;
-		require( validKeyId( keyId), SignedIndexManifestStatus::INVALID_ENVELOPE) ;
-		const auto publicKey = resolveKey( keyId, trustedKeys) ;	// 外部提示materialは一切使わない
-		const auto bytes =
-			decodeBase64( manifestBase64, INDEX_MANIFEST_MAX_BYTES,
-						 SignedIndexManifestStatus::MANIFEST_SIZE_LIMIT) ;	// 元順序のmanifest
-		std::string				  raw( bytes.begin(), bytes.end()) ;		// 原UTF-8の所有byte
-		auto					  signature = decodeBase64( signatureBase64, RSA_BYTES,
-														   SignedIndexManifestStatus::INVALID_SIGNATURE) ;	// 実署名byte
-		// 署名対象はrawだけ
-		const IndexManifestSha256 hash = hashManifest( raw) ;
-		verifySignature( publicKey, hash, signature) ;
-		IndexManifestData data = readManifest( raw, keyId, nowUtc) ;	// 実署名検証後の型付き意味層
+		auto verified = verifyManifestEnvelope( envelope, trustedKeys) ;	// 同じ元外側JSONと元署名
+		const auto		 &hash = verified.sha256 ;							// 既存の世代下限と照合する署名対象digest
+		IndexManifestData data =
+			// 実署名検証後の型付き意味層
+			readManifest( verified.bytes, verified.keyId, nowUtc) ;
 		// 保護storeの不正stateを初回扱いへ暗黙に変更しない
 		if( highWater.has_value()) {
 			require( highWater->generation > 0U &&
@@ -666,7 +1038,7 @@ SignedIndexManifestResult authenticateWithTrustKeys(
 					SignedIndexManifestStatus::GENERATION_CONFLICT) ;
 		}
 
-		data.manifestBytes	= std::move( raw) ;
+		data.manifestBytes	= std::move( verified.bytes) ;
 		data.manifestSha256 = hash ;
 		SignedIndexManifestResult result ;	// 全成功時に限りreceiptを一度だけ作る
 		result.manifest = AuthenticationAccess::make( std::move( data)) ;
@@ -682,6 +1054,131 @@ SignedIndexManifestResult authenticateWithTrustKeys(
 		return {SignedIndexManifestStatus::CRYPTO_FAILURE, static_cast<NativeError>( E_UNEXPECTED),
 				std::nullopt} ;
 	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 用途別の独立署名と現在の親v2を同じCNG経路で検査します
+ * @tparam ManifestData 機種別ZIP、二段リンク規約またはCatalog追加配布索引の値の型です
+ * @tparam ManifestResult 同じ用途の認証済み値を格納する結果の型です
+ * @param[in] envelope 借用する専用索引の原外側JSONです
+ * @param[in] base 同じ公開世代の認証済みv2原GZipです
+ * @param[in] nowUtc 確認済みの現在UTCです
+ * @param[in] trustedKeys 製品固定集合または内部fixtureのRAM公開鍵です
+ * @return 全検査で成立した指定用途の索引だけに認証結果を返します
+ * @warning 利用者入力や応答の鍵を信頼集合へ渡してはいけません
+ */
+//------------------------------------------------------------------------------
+template <typename ManifestData, typename ManifestResult>
+[[nodiscard]] static ManifestResult authenticateParentBoundManifest(
+	const std::string_view envelope, const AuthenticatedIndexAssetBytes &base,
+	const std::optional<std::chrono::sys_seconds> nowUtc,
+	const std::span<const TrustKey>				  trustedKeys) noexcept
+{
+	try {
+		auto		verified = verifyManifestEnvelope( envelope, trustedKeys) ;	// 同じ元署名とCNG結果
+		const auto &baseData = base.manifest().data() ;							// 元圧縮byteを認証した索引の署名値
+		require( !baseData.manifestBytes.empty() && !base.expandedBytes().empty(),
+				parentBoundManifestFormat<ManifestData>().baseMismatch) ;
+		auto data = readParentBoundManifest<ManifestData>( verified.bytes, verified.keyId, baseData,
+														  nowUtc) ;	// 元署名の検証鍵で同じv2へ結合
+		data.manifestSha256 = verified.sha256 ;
+		data.manifestBytes	= std::move( verified.bytes) ;
+		return {SignedIndexManifestStatus::AUTHENTICATED, 0,
+				AuthenticationAccess::make( std::move( data))} ;
+	} catch( const Failure &failure) {
+		return {failure.status, failure.error, std::nullopt} ;
+	} catch( const std::bad_alloc &) {
+		return {SignedIndexManifestStatus::OUT_OF_MEMORY, static_cast<NativeError>( E_OUTOFMEMORY),
+				std::nullopt} ;
+	} catch( ...) {
+		// 不明な基盤障害から用途専用の認証を発行しない
+		return {SignedIndexManifestStatus::CRYPTO_FAILURE, static_cast<NativeError>( E_UNEXPECTED),
+				std::nullopt} ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じCNG経路で機種別索引の独立署名と現在の親v2を検査します
+ * @param[in] envelope 借用する専用索引の原外側JSONです
+ * @param[in] base 同じ公開世代の認証済みv2原GZipです
+ * @param[in] nowUtc 確認済みの現在UTCです
+ * @param[in] trustedKeys 製品固定集合または内部fixtureのRAM公開鍵です
+ * @return 全検査で成立した機種別索引だけに認証結果を返します
+ * @warning 利用者入力や応答の鍵を信頼集合へ渡してはいけません
+ */
+//------------------------------------------------------------------------------
+AsusModelZipIndexManifestResult authenticateAsusModelZipIndexWithTrustKeys(
+	const std::string_view envelope, const AuthenticatedIndexAssetBytes &base,
+	const std::optional<std::chrono::sys_seconds> nowUtc,
+	const std::span<const TrustKey>				  trustedKeys) noexcept
+{
+	return authenticateParentBoundManifest<AsusModelZipIndexManifestData,
+										   AsusModelZipIndexManifestResult>( envelope, base, nowUtc,
+																			trustedKeys) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じCNG経路で二段リンク規約索引の独立署名と現在の親v2を検査します
+ * @param[in] envelope 借用する専用索引の原外側JSONです
+ * @param[in] base 同じ公開世代の認証済みv2原GZipです
+ * @param[in] nowUtc 確認済みの現在UTCです
+ * @param[in] trustedKeys 製品固定集合または内部fixtureのRAM公開鍵です
+ * @return 全検査で成立した二段リンク規約索引だけに認証結果を返します
+ * @warning 利用者入力や応答の鍵を信頼集合へ渡してはいけません
+ */
+//------------------------------------------------------------------------------
+LinkedTermsIndexManifestResult authenticateLinkedTermsIndexWithTrustKeys(
+	const std::string_view envelope, const AuthenticatedIndexAssetBytes &base,
+	const std::optional<std::chrono::sys_seconds> nowUtc,
+	const std::span<const TrustKey>				  trustedKeys) noexcept
+{
+	return authenticateParentBoundManifest<LinkedTermsIndexManifestData,
+										   LinkedTermsIndexManifestResult>( envelope, base, nowUtc,
+																		   trustedKeys) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じCNG経路でCatalog追加配布索引の独立署名と現在の親v2を検査します
+ * @param[in] envelope 借用する専用索引の原外側JSONです
+ * @param[in] base 同じ公開世代の認証済みv2原GZipです
+ * @param[in] nowUtc 確認済みの現在UTCです
+ * @param[in] trustedKeys 製品固定集合または内部fixtureのRAM公開鍵です
+ * @return 全検査で成立したCatalog追加配布索引だけに認証結果を返します
+ * @warning 利用者入力や応答の鍵を信頼集合へ渡してはいけません
+ */
+//------------------------------------------------------------------------------
+CatalogOverflowIndexManifestResult authenticateCatalogOverflowIndexWithTrustKeys(
+	const std::string_view envelope, const AuthenticatedIndexAssetBytes &base,
+	const std::optional<std::chrono::sys_seconds> nowUtc,
+	const std::span<const TrustKey>				  trustedKeys) noexcept
+{
+	return authenticateParentBoundManifest<CatalogOverflowIndexManifestData,
+										   CatalogOverflowIndexManifestResult>( envelope, base,
+																			   nowUtc, trustedKeys) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 配置付きSFX専用索引を内部の信頼済み鍵と認証済み親v2へ照合する
+ * @param[in] envelope 専用索引を包む元署名JSON
+ * @param[in] base 元GZipまで認証した通常v2
+ * @param[in] nowUtc 確認済みのUTC秒。欠損を拒否する
+ * @param[in] trustedKeys 製品固定又は内部試験の信頼済み配布鍵集合
+ * @return 独立署名、原期限及び元親の照合結果
+ * @note 応答や利用者入力の鍵を信頼集合へ加えない
+ */
+//------------------------------------------------------------------------------
+CopyInfIndexManifestResult authenticateCopyInfIndexWithTrustKeys(
+	const std::string_view envelope, const AuthenticatedIndexAssetBytes &base,
+	const std::optional<std::chrono::sys_seconds> nowUtc,
+	const std::span<const TrustKey>				  trustedKeys) noexcept
+{
+	return authenticateParentBoundManifest<CopyInfIndexManifestData, CopyInfIndexManifestResult>(
+		envelope, base, nowUtc, trustedKeys) ;
 }
 
 } // namespace signed_index_detail
@@ -725,6 +1222,173 @@ SignedIndexManifestResult authenticateSignedIndexManifest(
 {
 	return signed_index_detail::authenticateWithTrustKeys( envelope, nowUtc, highWater,
 														  PRODUCT_TRUST_KEYS) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ世代と元親バイトを検査した所有値を保持します
+ * @param[in] data 機種別署名と親索引を照合済みの所有値です
+ */
+//------------------------------------------------------------------------------
+AuthenticatedAsusModelZipIndexManifest::AuthenticatedAsusModelZipIndexManifest(
+	AsusModelZipIndexManifestData data) noexcept
+	: data_( std::move( data))
+{
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 機種別索引の認証済み元値を借用します
+ * @return このオブジェクトの寿命まで読取り可能な不変値です
+ */
+//------------------------------------------------------------------------------
+const AsusModelZipIndexManifestData &AuthenticatedAsusModelZipIndexManifest::data() const noexcept
+{
+	return data_ ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 機種別索引の署名を製品固定鍵で検査し、同時点に有効なv2原GZipへ結びます
+ * @param[in] envelope 既存の外側文法を使う最大96KiBの原UTF-8です
+ * @param[in] base 通常v2の原圧縮バイトまで認証した不変値です
+ * @param[in] nowUtc 確認済みの現在UTCです。未確認なら拒否します
+ * @return 独立署名、用途、元時刻、同じ親を検査した結果です
+ * @note 既存索引の認証結果や世代下限を変更せず、通信、保存、適合判定を行いません
+ */
+//------------------------------------------------------------------------------
+AsusModelZipIndexManifestResult authenticateAsusModelZipIndexManifest(
+	const std::string_view envelope, const AuthenticatedIndexAssetBytes &base,
+	const std::optional<std::chrono::sys_seconds> nowUtc) noexcept
+{
+	return signed_index_detail::authenticateAsusModelZipIndexWithTrustKeys( envelope, base, nowUtc,
+																		   PRODUCT_TRUST_KEYS) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ世代と元親バイトを検査した所有値を保持します
+ * @param[in] data 規約索引の署名と親索引を照合済みの所有値です
+ */
+//------------------------------------------------------------------------------
+AuthenticatedLinkedTermsIndexManifest::AuthenticatedLinkedTermsIndexManifest(
+	LinkedTermsIndexManifestData data) noexcept
+	: data_( std::move( data))
+{
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 二段リンク規約索引の認証済み元値を借用します
+ * @return このオブジェクトの寿命まで読取り可能な不変値です
+ */
+//------------------------------------------------------------------------------
+const LinkedTermsIndexManifestData &AuthenticatedLinkedTermsIndexManifest::data() const noexcept
+{
+	return data_ ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 二段リンク規約索引の署名を製品固定鍵で検査し、同時点に有効なv2原GZipへ結びます
+ * @param[in] envelope 既存の外側文法を使う最大96KiBの原UTF-8です
+ * @param[in] base 通常v2の原圧縮バイトまで認証した不変値です
+ * @param[in] nowUtc 確認済みの現在UTCです。未確認なら拒否します
+ * @return 独立署名、用途、元時刻、同じ親を検査した結果です
+ * @note 既存索引の認証結果や世代下限を変更せず、通信、保存、適合判定を行いません
+ * @see docs/adr/0617-parent-bound-index-for-linked-download-terms.md
+ */
+//------------------------------------------------------------------------------
+LinkedTermsIndexManifestResult authenticateLinkedTermsIndexManifest(
+	const std::string_view envelope, const AuthenticatedIndexAssetBytes &base,
+	const std::optional<std::chrono::sys_seconds> nowUtc) noexcept
+{
+	return signed_index_detail::authenticateLinkedTermsIndexWithTrustKeys( envelope, base, nowUtc,
+																		  PRODUCT_TRUST_KEYS) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ世代と元親バイトを検査した所有値を保持します
+ * @param[in] data Catalog追加配布索引の署名と親索引を照合済みの所有値です
+ */
+//------------------------------------------------------------------------------
+AuthenticatedCatalogOverflowIndexManifest::AuthenticatedCatalogOverflowIndexManifest(
+	CatalogOverflowIndexManifestData data) noexcept
+	: data_( std::move( data))
+{
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Catalog追加配布索引の認証済み元値を借用します
+ * @return このオブジェクトの寿命まで読取り可能な不変値です
+ */
+//------------------------------------------------------------------------------
+const CatalogOverflowIndexManifestData &AuthenticatedCatalogOverflowIndexManifest::data()
+	const noexcept
+{
+	return data_ ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Catalog追加配布索引の署名を製品固定鍵で検査し、同時点に有効なv2原GZipへ結びます
+ * @param[in] envelope 既存の外側文法を使う最大96KiBの原UTF-8です
+ * @param[in] base 通常v2の原圧縮バイトまで認証した不変値です
+ * @param[in] nowUtc 確認済みの現在UTCです。未確認なら拒否します
+ * @return 独立署名、用途、元時刻、同じ親を検査した結果です
+ * @note 既存索引の認証結果や世代下限を変更せず、通信、保存、適合判定を行いません
+ * @see docs/adr/0619-parent-bound-index-for-catalog-overflow.md
+ */
+//------------------------------------------------------------------------------
+CatalogOverflowIndexManifestResult authenticateCatalogOverflowIndexManifest(
+	const std::string_view envelope, const AuthenticatedIndexAssetBytes &base,
+	const std::optional<std::chrono::sys_seconds> nowUtc) noexcept
+{
+	return signed_index_detail::authenticateCatalogOverflowIndexWithTrustKeys(
+		envelope, base, nowUtc, PRODUCT_TRUST_KEYS) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ親v2と検査済みの専用署名値を保持します
+ * @param[in] data 署名用途と元親を照合した所有値です
+ */
+//------------------------------------------------------------------------------
+AuthenticatedCopyInfIndexManifest::AuthenticatedCopyInfIndexManifest(
+	CopyInfIndexManifestData data) noexcept
+	: data_( std::move( data))
+{
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 元親に結合した専用署名値を借用します
+ * @return このオブジェクトの寿命まで有効な不変値です
+ */
+//------------------------------------------------------------------------------
+const CopyInfIndexManifestData &AuthenticatedCopyInfIndexManifest::data() const noexcept
+{
+	return data_ ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 配置付きSFX専用索引の署名を製品固定鍵で検査し、同時点の親v2へ結ぶ
+ * @param[in] envelope 専用索引を包む元署名JSON
+ * @param[in] base 元GZipまで認証した通常v2
+ * @param[in] nowUtc 確認済みのUTC秒。欠損を拒否する
+ * @return 専用の署名用途、原期限と親への結合の検査結果
+ * @note 通信、保存、配置の端末適合性、導入許可を行わない
+ */
+//------------------------------------------------------------------------------
+CopyInfIndexManifestResult authenticateCopyInfIndexManifest(
+	const std::string_view envelope, const AuthenticatedIndexAssetBytes &base,
+	const std::optional<std::chrono::sys_seconds> nowUtc) noexcept
+{
+	return signed_index_detail::authenticateCopyInfIndexWithTrustKeys( envelope, base, nowUtc,
+																	  PRODUCT_TRUST_KEYS) ;
 }
 
 //------------------------------------------------------------------------------

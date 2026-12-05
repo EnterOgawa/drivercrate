@@ -2,7 +2,7 @@
 /**
  * @file signed_index_records.h
  * @brief 署名済み展開byteから読む配布record schema receiptを定義します
- * @version 01.26.00
+ * @version 01.39.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -52,6 +52,20 @@
  * Ver.01.25.00 Shunji Ogawa  2026/11/23  WiXレコードに完全Hardware IDの端末照合を要求
  * Ver.01.25.01 Shunji Ogawa  2026/11/26  追加レコード検査の各戻り値を前置契約で説明
  * Ver.01.26.00 Shunji Ogawa  2026/11/27  二段リンクの規約一覧を元URLとハッシュとサイズで保持
+ * Ver.01.27.00 Shunji Ogawa  2026/11/28  公式Catalog追加欄の最短期限と個別判定を区別
+ * Ver.01.28.00 Shunji Ogawa  2026/11/29  元発行時点の公式Catalog公開用途検査を保持
+ * Ver.01.29.00 Shunji Ogawa  2026/11/29  二段リンク規約の専用索引を親と照合する公開入口を定義
+ * Ver.01.30.00 Shunji Ogawa  2026/11/29  二段リンク規約索引の署名前の原マニフェスト・本文検査を宣言
+ * Ver.01.30.01 Shunji Ogawa  2026/11/29  二段リンク規約索引の署名前に用いる全行の期限検査を明記
+ * Ver.01.31.00 Shunji Ogawa  2026/11/29  二段リンク規約の最短元期限を予約の再開検査へ渡す
+ * Ver.01.32.00 Shunji Ogawa  2026/11/29  公式Catalogの別配布本文を親に結ぶ検査を追加
+ * Ver.01.33.00 Shunji Ogawa  2026/11/29  認証済み補足の原サイズと合計容量の検査を追加
+ * Ver.01.34.00 Shunji Ogawa  2026/11/29  署名前の全配布を端末と同じ合算検査へ接続
+ * Ver.01.35.00 Shunji Ogawa  2026/12/02  配置付きSFX専用索引の元行・配置・署名前検査を宣言
+ * Ver.01.36.00 Shunji Ogawa  2026/12/02  配置付きSFX専用索引を追加する前の全領域検査を宣言
+ * Ver.01.37.00 Shunji Ogawa  2026/12/02  配置付きSFXの発行前検査と原期限の出力を宣言
+ * Ver.01.38.00 Shunji Ogawa  2026/12/02  専用署名領域から元配置のUTF-8を保持
+ * Ver.01.39.00 Shunji Ogawa  2026/12/04  Store関連付け更新に結ぶ原確認文を追加
  * </pre>
  *
  * @note 保存前のschema receiptです。公式性・端末適合・導入許可を成立させません
@@ -64,6 +78,7 @@
 #include "platform/official_cdn_token.h"
 
 #include "platform/signed_index_asset_bytes.h"
+#include "platform/signed_index_manifest.h"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -71,9 +86,12 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace drivercrate {
+
+struct OfficialCopyInfPlacement ;
 
 namespace signed_index_detail {
 struct CollectorScopedModelsEvidence ;
@@ -362,11 +380,17 @@ enum class IndexTermsRevisionKind {
 /** @brief 一つの静的HTML要素へ完全一致させる共通selectorです */
 struct IndexHtmlTermsSelector {
 	/// ASCII小文字の原tag名です
-	std::string tag ;
+	std::string		   tag ;
 	/// 一意な原属性名です。CSSやscriptを実行しません
-	std::string attribute ;
+	std::string		   attribute ;
 	/// 原属性値の完全一致値です
-	std::string value ;
+	std::string		   value ;
+	/**
+	 * @brief 元要素を指す全属性の値を比較します
+	 * @param[in] other 比較する元selectorです
+	 * @return 元tagと属性名・値が同じ場合trueです
+	 */
+	[[nodiscard]] bool operator==( const IndexHtmlTermsSelector &other) const = default ;
 } ;
 
 /** @brief 原pageのprovenanceと、使用時に完全照合する一許諾文書を区別します */
@@ -401,6 +425,12 @@ struct IndexHtmlTermsExtraction {
 	IndexManifestSha256	   bindingDirectorySha256{} ;
 	/// 二段リンクの中間一覧を照合する原応答の正のexact byte数です
 	std::uint64_t		   bindingDirectorySizeBytes{} ;
+	/**
+	 * @brief 全文と配布導線を結ぶ全根拠の値を比較します
+	 * @param[in] other 比較する元抽出申告です
+	 * @return 同じ抽出・原バイトと根拠を示す場合trueです
+	 */
+	[[nodiscard]] bool	   operator==( const IndexHtmlTermsExtraction &other) const = default ;
 } ;
 
 /** @brief 原UTF-8規約の固定取得情報です。Codecは本文を取得しません */
@@ -415,6 +445,12 @@ struct IndexTermsTextDocument {
 	std::string								contentType ;
 	/// HTMLだけに必須の原文書・全文・配布recordへの抽出bindingです
 	std::optional<IndexHtmlTermsExtraction> htmlExtraction ;
+	/**
+	 * @brief 静的文書と抽出の根拠をまとめて比較します
+	 * @param[in] other 比較する元規約文書です
+	 * @return 同じ文書・抽出を示す場合trueです
+	 */
+	[[nodiscard]] bool operator==( const IndexTermsTextDocument &other) const = default ;
 } ;
 
 /** @brief 取得済みZIPと審査済みの規約メンバーを結ぶ私有追加欄の原申告です */
@@ -461,7 +497,17 @@ struct IndexAcquisitionTerms {
 	std::optional<IndexTermsTextDocument>  textDocument ;
 	/// 私有追加欄のZIP規約だけに存在する同じ原配布の証拠です
 	std::optional<IndexArchiveTermsNotice> archiveNotice ;
+	/**
+	 * @brief 同意条件と原確認根拠の全項目を比較します
+	 * @param[in] other 比較する元規約です
+	 * @return 同じ規約の状態と原確認根拠を示す場合trueです
+	 */
+	[[nodiscard]] bool operator==( const IndexAcquisitionTerms &other) const = default ;
 } ;
+
+// 元INFのStore関連付けに結ぶ、利用者確認が必要な作用の署名対象です
+inline constexpr std::string_view INDEX_STORE_ASSOCIATION_CONFIRMATION =
+	"このドライバーの更新時に、Windowsが関連付け済みの同じMicrosoft Storeアプリを取得または登録する場合があります。" ;
 
 /** @brief 必須条件の申告種別です。確認やcommand実行はしません */
 enum class IndexPrerequisiteKind {
@@ -715,6 +761,16 @@ struct IndexPlatformFirmwareMatch {
 	std::optional<std::size_t>		groupIndex ;
 } ;
 
+/** @brief 専用索引の元v2行と同じ署名範囲にある配置と実行ファイルの期待署名者です */
+struct IndexCopyInfEvidence {
+	/// 同じ元SFXハッシュと一つの基本INFに結び付く検査用配置
+	std::shared_ptr<const OfficialCopyInfPlacement> placement ;
+	/// 元SFXのAuthenticode署名者。v2行が保持するINFのCAT署名者と独立する
+	std::string										executablePublisher ;
+	/// 専用署名領域から復号した元配置のUTF-8。字句と順序を保持する
+	std::string										originalPlacementBytes ;
+} ;
+
 /** @brief 原byteとhashに結合して読んだ一配布recordです */
 struct IndexDistributionRecord {
 	/// 読み取ったwire record版。現在のreader policy版とは別です
@@ -735,6 +791,8 @@ struct IndexDistributionRecord {
 	std::optional<IndexArchiveHardwareScope>	 archiveHardwareScope ;
 	/// 私有DCのv8で保持する元WiX配布と規約です
 	std::optional<IndexWixContentEvidence>		 wixContentEvidence ;
+	/// 配置付きSFX専用索引だけが、元v2行と同じ原署名から保持する配置と署名者です
+	std::shared_ptr<const IndexCopyInfEvidence>	 copyInfEvidence ;
 	/// v1の取得情報不在の固定理由。v2では空です
 	std::string									 acquisitionDescriptorUnavailableReason ;
 	/// Decodeした原UTF-8 byte。空白・field順を保持します
@@ -782,7 +840,7 @@ struct IndexDistributionRecord {
 /**
  * @brief 端末のHardwareIdsだけを照合する必要があるレコードを判定します
  * @param[in] record 認証済みの配布条件を保持する借用レコードです
- * @return 元Modelsの対象条件又は私有WiXの配布証拠がある場合trueです
+ * @return 元Modelsの対象条件、私有WiX、又は配置付きSFXの専用証拠がある場合trueです
  * @note 署名の確認や照合結果の発行は行いません
  */
 //------------------------------------------------------------------------------
@@ -1002,20 +1060,214 @@ struct IndexConsumerSupplementResult {
 	IndexManifestSha256			 expandedSha256{} ;
 	/// 全検査成功時の元追加欄の最短期限です
 	std::chrono::sys_seconds	 expiresAtUtc{} ;
+	/// 認証済みの別配布又はv2公式Catalogだけの領域で行別期限を使う場合trueです
+	bool						 individualRecordExpiry{} ;
+	/// 認証済みの全行が元発行時点で公式Catalog v3の公開用途検査に合格した場合trueです
+	bool						 publicationCatalogVerified{} ;
+	/// 検査済みの展開原UTF-8の実バイト数です
+	std::size_t					 expandedSizeBytes{} ;
+	/// 別配布の検査済みGZipの実バイト数です。同じ親GZipの追加欄では0です
+	std::size_t					 separateGzipSizeBytes{} ;
 } ;
+
+class AuthenticatedAsusModelZipIndex ;
 
 //------------------------------------------------------------------------------
 /**
  * @brief 同じ署名済みassetの追加欄を端末向けに検査し、元領域とレコードを取得します
  * @param[in] base 同じassetの旧本文を検査した不変receiptです
  * @param[in] nowUtc 確認済み現在UTCです
- * @return 両領域の参照・対象・上限と期限を満たした追加欄の元値、又は理由付きの空結果です
+ * @return 両領域の参照・対象・上限と期限を確認した元値と、独立した公式Catalog公開用途の合格結果です。共通検査の拒否では理由付きの空結果です
  * @pre Windows最低buildの根拠を含む追加欄は呼出しworkerのMTAで検査します
- * @note Catalog対象付き行も原領域に結合します。端末適合、取得、導入を許可する処理ではありません
+ * @note v2の公式Catalog専用欄は同じ領域へ結合した元行を保持し、適格性を個別期限で後段判定します
+ * 公開用途の検査が不成立でも、共通検査で確定した原行と期限の適用方式を保持します
+ * 端末適合、取得、導入を許可する処理ではありません
  */
 //------------------------------------------------------------------------------
 [[nodiscard]] IndexConsumerSupplementResult readSignedIndexConsumerSupplement(
 	const IndexRecordsSchemaReceipt &base, std::optional<std::chrono::sys_seconds> nowUtc) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 二段リンク規約専用の署名と親v2に結合したGZipから元レコードを読みます
+ * @param[in] manifest 専用用途の認証済みマニフェストです
+ * @param[in] gzip 認証済みマニフェストに結合する元圧縮バイトです
+ * @param[in] base 同じ親の通常本文を検査した不変receiptです
+ * @param[in] nowUtc 親と専用索引を使用する確認済みUTCです
+ * @return 専用索引の元行、元展開ハッシュ、排他的期限です。失敗は専用索引に閉じます
+ * @note 元発行時に全行の証拠を検査し、各行の現在の期限は端末照合・取得時に確認します
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] IndexConsumerSupplementResult readSignedLinkedTermsIndex(
+	const AuthenticatedLinkedTermsIndexManifest &manifest, std::span<const std::byte> gzip,
+	const IndexRecordsSchemaReceipt &base, std::chrono::sys_seconds nowUtc) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 二段リンク規約の原マニフェストと専用本文を、署名前に同じ親v2の原配布と照合します
+ * @param[in] raw 専用の署名対象となる原UTF-8です
+ * @param[in] gzip 専用の元圧縮バイトです
+ * @param[in] parent 原マニフェスト、既知の鍵IDとハッシュを保持する親v2の値です
+ * @param[in] parentGzip 同じ親のマニフェストに結合する元圧縮バイトです
+ * @param[in] nowUtc 親、専用索引と専用の全行の期限を評価する確認済みUTCです
+ * @param[out] firstExpiresAtUtc nullでなければ、全検査成功時だけ最短の元行・親・子の期限を書き込みます
+ * @return 親と専用領域の検査を完了した場合の未認証マニフェストです。失敗時はnulloptです
+ * @pre 呼出し側で親の配布用途と専用の各原行の発行根拠を確認します
+ * @note 元配布の構造と結合、全行の現在の元期限を検査し、署名・公開・取得を許可しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::optional<LinkedTermsIndexManifestData> validateUnsignedLinkedTermsIndex(
+	std::string_view raw, std::span<const std::byte> gzip, const IndexManifestData &parent,
+	std::span<const std::byte> parentGzip, std::chrono::sys_seconds nowUtc,
+	std::chrono::sys_seconds *firstExpiresAtUtc = nullptr) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 公式Catalogの子署名と親v2に結合したGZipから公開資格を持つ元レコードを読みます
+ * @param[in] manifest Catalog別配布用途の認証済みマニフェストです
+ * @param[in] gzip 認証済みマニフェストに結合する子の元圧縮バイトです
+ * @param[in] base 同じ親の通常本文を検査した不変値です
+ * @param[in] nowUtc 親と子を使用する確認済みUTCです
+ * @return 元発行時点で公式全対象と親との結合に合格した原行・領域・排他的期限です
+ * @note 個別行の現在の期限は選択・取得時に確認します
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] IndexConsumerSupplementResult readSignedCatalogOverflowIndex(
+	const AuthenticatedCatalogOverflowIndexManifest &manifest, std::span<const std::byte> gzip,
+	const IndexRecordsSchemaReceipt &base, std::chrono::sys_seconds nowUtc) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 配置付きSFXの専用GZipから原v2行と元配置を同じ親の下で読み取る
+ * @param[in] manifest 同じ親に対して独立署名を検査した専用マニフェスト
+ * @param[in] gzip 専用マニフェストと照合する元GZip
+ * @param[in] base 署名、元GZip、通常本文までを認証した同じ親v2
+ * @param[in] nowUtc 親と専用索引の原期限を検査する現在UTC
+ * @return 元行と配置を照合した専用索引。失敗時は元診断を返す
+ * @note 元来歴を照合し、端末適用性や取得・導入の権限を発行しない
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] IndexConsumerSupplementResult readSignedCopyInfIndex(
+	const AuthenticatedCopyInfIndexManifest &manifest, std::span<const std::byte> gzip,
+	const IndexRecordsSchemaReceipt &base, std::chrono::sys_seconds nowUtc) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 署名前の専用索引を元親のGZip、元v2行と配置の閉形式に照合する
+ * @param[in] raw 署名対象とする専用マニフェストの元UTF-8
+ * @param[in] gzip 専用マニフェストと照合する元GZip
+ * @param[in] parent 同じ元バイトを再検査する親v2の値
+ * @param[in] parentGzip 同じ親v2の元GZip
+ * @param[in] nowUtc 親・子・全行の期限を検査する現在UTC
+ * @param[out] firstExpiresAtUtc nullでなければ、成功時だけ親・子・元行の最短期限を返す
+ * @return 照合が成立した専用の未認証マニフェスト。失敗時は空
+ * @note 署名、公開、取得・導入の権限を発行しない
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::optional<CopyInfIndexManifestData> validateUnsignedCopyInfIndex(
+	std::string_view raw, std::span<const std::byte> gzip, const IndexManifestData &parent,
+	std::span<const std::byte> parentGzip, std::chrono::sys_seconds nowUtc,
+	std::chrono::sys_seconds *firstExpiresAtUtc = nullptr) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief Catalog別配布を追加する前に元本文と既存の補足領域との合計と競合を検査します
+ * @param[in] base 同じ親の通常本文の認証済み不変値です
+ * @param[in] dc 同じ親GZipにある検査済み追加欄です。不在時は空です
+ * @param[in] linked 同じ親に結んだ検査済み二段規約です。不在時は空です
+ * @param[in] overflow 同じ親に結んだ公式Catalogの検査済み別配布です
+ * @param[in] asus 同じ親に結んだ認証済み機種別索引です。不在時はnullptrです
+ * @return 既存領域に追加できる場合はSCHEMA_VALIDATEDです。合計超過・競合では理由を返します
+ * @note 各領域の元データを変更せず、候補の現在期限や導入許可は発行しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] IndexRecordsStatus validateCatalogOverflowCoexistence(
+	const IndexRecordsSchemaReceipt &base, const IndexConsumerSupplementResult &dc,
+	const IndexConsumerSupplementResult &linked, const IndexConsumerSupplementResult &overflow,
+	const AuthenticatedAsusModelZipIndex *asus = nullptr) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 配置付きSFX専用本文と、既に認証した全索引領域との併存を確認する
+ * @param[in] base 同じ親の認証済み通常本文
+ * @param[in] dc 親と同じGZip内で検査した追加欄。不在時は空
+ * @param[in] linked 同じ親に結んだ二段規約。不在時は空
+ * @param[in] overflow 同じ親に結んだ公式Catalog別配布。不在時は空
+ * @param[in] copyInf 同じ親に結んだ配置付きSFX専用本文
+ * @param[in] asus 同じ親に結んだ認証済み機種別ZIP。不在時はnullptr
+ * @return 全容量・原参照と配布の重複検査に合格した場合はSCHEMA_VALIDATED
+ * @note 既存領域を変更せず、元行の個別期限や導入資格は呼出し側で別に判定する
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] IndexRecordsStatus validateCopyInfCoexistence(
+	const IndexRecordsSchemaReceipt &base, const IndexConsumerSupplementResult &dc,
+	const IndexConsumerSupplementResult &linked, const IndexConsumerSupplementResult &overflow,
+	const IndexConsumerSupplementResult	 &copyInf,
+	const AuthenticatedAsusModelZipIndex *asus = nullptr) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 公式Catalogの原マニフェストと本文を署名前に親v2・親DCに照合します
+ * @param[in] raw 子の署名対象となる原UTF-8です
+ * @param[in] gzip 子の元圧縮バイトです
+ * @param[in] parent 原マニフェスト、既知の鍵IDとハッシュを保持する親v2の値です
+ * @param[in] parentGzip 同じ親のマニフェストに結合する元圧縮バイトです
+ * @param[in] nowUtc 親、子と全行の期限を評価する確認済みUTCです
+ * @param[out] firstExpiresAtUtc nullでなければ、全検査成功時だけ元行・親・子の最短期限を返します
+ * @return 親結合と公式Catalogの元配布・全対象に合格した未認証マニフェストです。失敗時はnulloptです
+ * @pre 呼出し側で親と各行の発行根拠を確認します
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] std::optional<CatalogOverflowIndexManifestData> validateUnsignedCatalogOverflowIndex(
+	std::string_view raw, std::span<const std::byte> gzip, const IndexManifestData &parent,
+	std::span<const std::byte> parentGzip, std::chrono::sys_seconds nowUtc,
+	std::chrono::sys_seconds *firstExpiresAtUtc = nullptr) noexcept ;
+
+/** @brief 署名前の固定用途一つに結ぶ元バイトの借用値です */
+struct IndexCompanionPublicationBytes {
+	/// 署名対象の元マニフェストです。専用配布なしの場合は空です
+	std::string_view		   manifest ;
+	/// 同じ原マニフェストに結合した元圧縮です
+	std::span<const std::byte> gzip ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ発行候補の通常本文、従来欄と全専用領域を署名前に合算します
+ * @param[in] parent 公開用v2の検査済み親です
+ * @param[in] parentGzip 同じ親の元GZipです
+ * @param[in] overflow 必須のCatalog別配布です
+ * @param[in] linked 二段規約の元配布です。不在時は両方空です
+ * @param[in] asus 機種別の元配布です。不在時は両方空です
+ * @param[in] nowUtc 署名前に確認したUTCです
+ * @return 親との結合、合計容量、領域間の競合を確認した場合だけSCHEMA_VALIDATEDです
+ * @note 入力は呼出し中だけ借用し、認証型や署名を発行しません
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] IndexRecordsStatus validateUnsignedCatalogOverflowCoexistence(
+	const IndexManifestData &parent, std::span<const std::byte> parentGzip,
+	const IndexCompanionPublicationBytes &overflow, const IndexCompanionPublicationBytes &linked,
+	const IndexCompanionPublicationBytes &asus, std::chrono::sys_seconds nowUtc) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 配置付きSFXを含む発行候補の親・既存領域・専用領域を署名前に合算する
+ * @param[in] parent 検査済み公開用v2の親マニフェスト
+ * @param[in] parentGzip 同じ親の原GZip
+ * @param[in] copyInf 必須の配置付きSFX専用本文と元マニフェスト
+ * @param[in] overflow 公式Catalogの別配布。不在時は両方空
+ * @param[in] linked 二段規約用の別配布。不在時は両方空
+ * @param[in] asus 機種別の別配布。不在時は両方空
+ * @param[in] nowUtc 親・全配布・全行の期限を確認するUTC
+ * @return 端末と同じ親結合、合計容量、領域間の競合に合格した場合だけSCHEMA_VALIDATED
+ * @note 入力は呼出し中だけ借用し、認証型と署名を発行しない
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] IndexRecordsStatus validateUnsignedCopyInfCoexistence(
+	const IndexManifestData &parent, std::span<const std::byte> parentGzip,
+	const IndexCompanionPublicationBytes &copyInf, const IndexCompanionPublicationBytes &overflow,
+	const IndexCompanionPublicationBytes &linked, const IndexCompanionPublicationBytes &asus,
+	std::chrono::sys_seconds nowUtc) noexcept ;
 
 //------------------------------------------------------------------------------
 /**

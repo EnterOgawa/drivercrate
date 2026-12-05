@@ -2,7 +2,7 @@
 /**
  * @file candidate_audit_tests.cpp
  * @brief Driver候補監査状態単体試験実装
- * @version 01.04.00
+ * @version 01.05.00
  * @date 2026/09/04
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -38,6 +38,7 @@
  * Ver.01.02.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.03.00 Shunji Ogawa  2026/11/19  初回セットアップクラス登録の表示境界を検証
  * Ver.01.04.00 Shunji Ogawa  2026/11/23  未同意のWiX候補の発行元と機器の完全一致を検証
+ * Ver.01.05.00 Shunji Ogawa  2026/12/03  音声子の適合と設定を同じ読取り専用候補だけに受理
  * </pre>
  *
  * @note 取得経路別の監査状態とinstall準備状態の矛盾を決定的に検証します
@@ -994,6 +995,73 @@ void testWixPublication( TestContext &context)
 	DRIVERCRATE_EXPECT( context, !validatePreparationAuditReports( operation, approval, sources)) ;
 }
 
+//------------------------------------------------------------------------------
+/**
+ * @brief 音声子の実適合や保留診断を元の表示専用一件だけで受理します
+ * @param[in,out] context 試験の成否を積算します
+ */
+//------------------------------------------------------------------------------
+void testAudioComponentPreparationAudit( TestContext &context)
+{
+	UpdateCandidate source ;	// 同じスキャンで提示した架空の署名索引参照です
+	source.identity					 = L"audio-test-reference" ;
+	source.deviceIdentity			 = L"device:83:1" ;
+	source.providerId				 = SIGNED_INDEX_PROVIDER_ID ;
+	source.discoveryBasis			 = CandidateDiscoveryBasis::SIGNED_INDEX_COLLECTOR_ATTESTATION ;
+	source.preparationTargetIdentity = L"audio-test-target" ;
+	source.audit.sourceOrigin		 = CandidateAuditGateState::PASSED ;
+	OfficialPreparationTarget target ;	// 実転送や導入を呼び出さない一台分の架空取得です
+	target.identity		= source.preparationTargetIdentity ;
+	target.providerId	= source.providerId ;
+	target.deviceCount	= 1U ;
+	target.maximumBytes = 100U ;
+	target.terms		= OfficialPreparationTerms::CONFIRMED_NO_CONSENT ;
+	OfficialPreparationApproval approval ;	// 元の束ねた取得だけに対する承認です
+	approval.operationId   = 2U ;
+	approval.scanSessionId = 83U ;
+	approval.planId		   = 3U ;
+	approval.decisions.push_back( {.target = target, .acquire = true}) ;
+	OfficialPreparationOperationResult operation ;	// 候補発行を伴わない確認結果です
+	operation.operationId	= approval.operationId ;
+	operation.scanSessionId = approval.scanSessionId ;
+	operation.planId		= approval.planId ;
+	operation.approvalError = OfficialPreparationError::NONE ;
+	operation.items.push_back(
+		{target.identity, {OfficialPreparationItemState::ACQUIRED_FOR_INSPECTION, 0U, 70U}}) ;
+	auto &report		  = operation.auditReports.emplace_back() ;	// 元の音声子候補だけの監査です
+	report.targetIdentity = target.identity ;
+	report.providerId	  = source.providerId ;
+	report.content = report.applicability = CandidateAuditGateState::PASSED ;
+	report.infCount = report.acceptedInfCount = report.examinedPairCount =
+		report.applicablePairCount			  = 1U ;
+	report.candidates.push_back( {source.identity,
+								 {CandidateAuditGateState::PASSED,
+								  CandidateAuditGateState::PASSED,
+								  CandidateAuditGateState::PASSED,
+								  CandidateAuditGateState::PASSED,
+								  CandidateInstallReadiness::BLOCKED,
+								  {AudioComponentAuditStage::OBSERVED, 0, true, true}}}) ;
+	const auto sources = std::span{&source, 1U} ;	// 元の表示専用候補を借用します
+	DRIVERCRATE_EXPECT( context, validatePreparationAuditReports( operation, approval, sources)) ;
+	source.preparationTargetIdentity = L"audio-other-target" ;
+	DRIVERCRATE_EXPECT( context, !validatePreparationAuditReports( operation, approval, sources)) ;
+	source.preparationTargetIdentity = target.identity ;
+
+	auto &audit			   = report.candidates.front().audit ;	// 保留と適合確認の同じ元行を使います
+	audit.installReadiness = CandidateInstallReadiness::READY ;
+	DRIVERCRATE_EXPECT( context, !validatePreparationAuditReports( operation, approval, sources)) ;
+	audit.installReadiness = CandidateInstallReadiness::BLOCKED ;
+	report.applicability = audit.systemApplicability = CandidateAuditGateState::PENDING ;
+	report.applicablePairCount						 = 0U ;
+	report.failedPairCount							 = 1U ;
+	DRIVERCRATE_EXPECT( context, !validatePreparationAuditReports( operation, approval, sources)) ;
+	report.firstPairError = -5 ;
+	audit.audioComponent  = {AudioComponentAuditStage::PARENT, report.firstPairError} ;
+	DRIVERCRATE_EXPECT( context, validatePreparationAuditReports( operation, approval, sources)) ;
+	audit.audioComponent.hasRecovery = true ;
+	DRIVERCRATE_EXPECT( context, !validatePreparationAuditReports( operation, approval, sources)) ;
+}
+
 } // namespace
 
 //------------------------------------------------------------------------------
@@ -1013,6 +1081,7 @@ void runCandidateAuditTests( TestContext &context)
 	testSetupClassRegistrationDetails( context) ;
 	testAllAssessmentReasons( context) ;
 	testWixPublication( context) ;
+	testAudioComponentPreparationAudit( context) ;
 }
 
 } // namespace drivercrate::test

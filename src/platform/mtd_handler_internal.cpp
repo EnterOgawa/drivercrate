@@ -2,7 +2,7 @@
 /**
  * @file mtd_handler_internal.cpp
  * @brief 指定導入に関与するクラスと端末の登録を型付きで観測する
- * @version 01.02.00
+ * @version 01.03.00
  * @date 2026/11/17
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -22,6 +22,7 @@
  * Ver.01.00.00 Shunji Ogawa  2026/11/17  新規作成
  * Ver.01.01.00 Shunji Ogawa  2026/11/19  独自クラスの登録と端末の作用の読み取りを追加
  * Ver.01.02.00 Shunji Ogawa  2026/11/22  選択端末の上位フィルターの型と全原値を検査
+ * Ver.01.03.00 Shunji Ogawa  2026/11/29  PCIブリッジの現用サービスと上位フィルターの追記競合を確認
  * </pre>
  *
  * @note 未知handlerを実行せず、正式ERROR_NOT_FOUNDだけを不存在とします
@@ -37,6 +38,8 @@
 #include <iterator>
 #include <memory>
 #include <new>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -590,6 +593,128 @@ NativeError observeWifiBusUpperFilters( HDEVINFO set, SP_DEVINFO_DATA &device,
 			// サービス名の比較は大文字小文字を区別せず、元バイトはそのまま保持します
 			if( CompareStringOrdinal( text.data(), -1, FILTER, -1, TRUE) != CSTR_EQUAL) {
 				return handlerError( ERROR_NOT_SUPPORTED) ;
+			}
+		}
+
+		observed = std::move( current) ;
+		return 0U ;
+	} catch( const std::bad_alloc &) {
+		return E_OUTOFMEMORY ;
+	} catch( ...) {
+		return E_UNEXPECTED ;
+	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ選択端末のpciサービスと上位フィルターの追記競合を確認する
+ * @param[in] set 両プロパティの読取りに使用する有効な端末情報集合です
+ * @param[in,out] device 同集合に属する選択端末のSetupAPI情報です
+ * @param[in] property 同じ端末を読み取るSetupAPI関数です。同期処理中だけ使用します
+ * @param[in] appendedService 元INFで選択端末へ追加する有限なサービス名です
+ * @param[out] observed 成功時はUpperFiltersの元状態、型、全byteです。失敗時は空です
+ * @return 現用pciサービス、正常な上位フィルターの読取りと非競合を確認できれば0、それ以外はHRESULTです
+ * @note 不存在と型付き空を分け、非空のフィルター名と順序を変更せず保持します
+ */
+//------------------------------------------------------------------------------
+NativeError observePciBridgeUpperFilters( HDEVINFO set, SP_DEVINFO_DATA &device,
+										 DevicePropertyRead	 property,
+										 std::wstring_view	 appendedService,
+										 MtdHandlerProperty &observed)
+{
+	observed								= {} ;
+	constexpr std::wstring_view PCI_SERVICE = L"pci" ;	// 維持するWindowsの関連サービス名です
+	constexpr std::wstring_view NAME_CHARS =
+		L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-" ;	// 追記名の有限な文字集合です
+	constexpr std::size_t MAXIMUM_SERVICE_NAME_LENGTH = 256U ;					// 終端を除くサービス名の上限です
+	// 同じ端末を読むAPIと補正不要の追記名がなければ照会しません
+	if( set == INVALID_HANDLE_VALUE || !set || !property || device.cbSize != sizeof( device) ||
+	   appendedService.empty() || appendedService.size() > MAXIMUM_SERVICE_NAME_LENGTH ||
+	   appendedService.back() == L'.' ||
+	   appendedService.find_first_not_of( NAME_CHARS) != appendedService.npos) {
+		return E_INVALIDARG ;
+	}
+
+	const int appendedLength =
+		// 検査済みの追記名の文字数です
+		static_cast<int>( appendedService.size()) ;
+	const int comparison =
+		CompareStringOrdinal( appendedService.data(), appendedLength, PCI_SERVICE.data(),
+							 // 既存関連サービスとの競合です
+							 static_cast<int>( PCI_SERVICE.size()), TRUE) ;
+	// 比較に失敗した場合は追記名の検査が成立しません
+	if( comparison == 0) {
+		return handlerError( GetLastError()) ;
+	}
+
+	// 維持するWindowsの関連サービスを上位フィルターへ重複追加しません
+	if( comparison == CSTR_EQUAL) {
+		return E_INVALIDARG ;
+	}
+
+	try {
+		// 両方のキーを同じ集合と端末から同期中だけ借用して読みます
+		const auto readDevice = [&]( const DEVPROPKEY &key, bool list) {
+			return readHandler(
+				[&]( DEVPROPTYPE *type, PBYTE bytes, DWORD capacity, PDWORD size) {
+					return property( set, &device, &key, type, bytes, capacity, size, 0U) ;
+				},
+				list, true) ;
+		} ;
+		const auto service =
+			// 同じ端末の現用サービスです
+			readDevice( DEVPKEY_Device_Service, false) ;
+		// 型が不明なサービスや読取り失敗の元診断を保持します
+		if( service.state == MtdHandlerState::INVALID || service.state == MtdHandlerState::FAILED) {
+			return handlerError( service.error) ;
+		}
+
+		std::array<wchar_t, PCI_SERVICE.size() + 1U>
+			activeService{} ;	// 正式サービスと同じ長さの比較用文字列です
+		// 不存在、空、名前の長さが異なる値はpciサービスを示しません
+		if( service.state != MtdHandlerState::PRESENT ||
+		   service.bytes.size() != activeService.size() * sizeof( wchar_t)) {
+			return handlerError( ERROR_NOT_SUPPORTED) ;
+		}
+
+		std::memcpy( activeService.data(), service.bytes.data(), service.bytes.size()) ;
+		const int activeComparison =
+			CompareStringOrdinal( activeService.data(), -1, PCI_SERVICE.data(), -1,
+								 TRUE) ;	// 終端検査済みの現用サービスの照合です
+		// 完全なpci名の端末だけが上位フィルターの確認へ進みます
+		if( activeComparison != CSTR_EQUAL) {
+			return handlerError( activeComparison == 0 ? GetLastError() : ERROR_NOT_SUPPORTED) ;
+		}
+
+		auto current =
+			// 型と全byteを検査した原値です
+			readDevice( DEVPKEY_Device_UpperFilters, true) ;
+		// 不正な型・終端や読取り失敗を既知の空として扱いません
+		if( current.state == MtdHandlerState::INVALID || current.state == MtdHandlerState::FAILED) {
+			return handlerError( current.error) ;
+		}
+
+		// 非空値は比較用に整列して読み、元フィルターの順序とbyteを保持します
+		if( current.state == MtdHandlerState::PRESENT) {
+			std::wstring filters( current.bytes.size() / sizeof( wchar_t),
+								 L'\0') ;	// 終端を検査済みの比較用の複製です
+			std::memcpy( filters.data(), current.bytes.data(), current.bytes.size()) ;
+			std::wstring_view remaining{filters} ;	// 同期比較中の未確認のフィルター列です
+			// 各フィルターを元の順で照合し、終端用の空要素まで進みます
+			while( remaining.front() != L'\0') {
+				const auto length =
+					// 共通readerが確認した当該要素の文字数です
+					remaining.find( L'\0') ;
+				const int filterComparison = CompareStringOrdinal(
+					remaining.data(), static_cast<int>( length), appendedService.data(),
+					appendedLength, TRUE) ;	// 当該要素との大小文字を無視した照合です
+				// 同名の既存フィルターと比較失敗はいずれも追記を保留します
+				if( filterComparison == CSTR_EQUAL || filterComparison == 0) {
+					return handlerError( filterComparison == CSTR_EQUAL ? ERROR_ALREADY_EXISTS
+																	   : GetLastError()) ;
+				}
+
+				remaining.remove_prefix( length + 1U) ;
 			}
 		}
 
