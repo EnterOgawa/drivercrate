@@ -2,7 +2,7 @@
 /**
  * @file test_main.cpp
  * @brief DriverCrate単体試験エントリーポイント
- * @version 01.58.00
+ * @version 01.60.00
  * @date 2026/11/11
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -102,6 +102,8 @@
  * Ver.01.56.00 Shunji Ogawa  2026/11/19  独自クラスの元署名・通常worker試験を個別実行
  * Ver.01.57.00 Shunji Ogawa  2026/11/22  保存した私有ZIP規約の通常取得試験を個別実行
  * Ver.01.58.00 Shunji Ogawa  2026/11/27  付随INF付きDisplay更新の個別回帰試験を追加
+ * Ver.01.59.00 Shunji Ogawa  2026/12/23  取得元の選択と通信待ちの限定試験を追加
+ * Ver.01.60.00 Shunji Ogawa  2026/12/23  取得元の限定試験を通常版だけに分離
  * </pre>
  *
  * @note 全unit test groupを順に実行し、process終了codeを返します
@@ -231,6 +233,17 @@ int main( const int argc, const char *const argv[])
 			drivercrate::test::runRequiredRegistrySystemContentTests( context) ;
 			std::cout << "RRS_CLOSURE_TOTAL assertions=" << context.assertionCount()
 					  << " failures=" << context.failureCount() << " realInstall=0\n" ;
+			return context.failureCount() == 0 ? 0 : 1 ;
+		}
+
+		// 通常の取得元と明示測定、同期受信上限を外部通信なしで照合する
+		if( argc == 2 && std::string_view{argv[1]} == "--metadata-source-policy") {
+			drivercrate::test::runProviderRegistryTests( context) ;
+			drivercrate::test::runMetadataSearchRunnerTests( context) ;
+			drivercrate::test::runScanMeasurementDiagnosticsTests( context) ;
+			drivercrate::test::runMetadataSearchHttpTests( context) ;
+			std::cout << "METADATA_SOURCE_POLICY assertions=" << context.assertionCount()
+					  << " failures=" << context.failureCount() << "\n" ;
 			return context.failureCount() == 0 ? 0 : 1 ;
 		}
 #endif

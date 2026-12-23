@@ -2,7 +2,7 @@
 /**
  * @file metadata_search_runner_tests.cpp
  * @brief 専用Registry実行と表示専用終端の決定的試験
- * @version 01.03.02
+ * @version 01.04.00
  * @date 2026/09/12
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -29,6 +29,7 @@
  * Ver.01.03.00 Shunji Ogawa  2026/11/10  最新実確認の選択表示と日内復元保護の実在再利用を接続
  * Ver.01.03.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.03.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.04.00 Shunji Ogawa  2026/12/23  表示専用のAMDを除いた通常既定9件を確認
  * </pre>
  *
  * @note OS列挙とnetworkをfakeに置換し、実payloadと実導入を呼ばない
@@ -342,7 +343,7 @@ void testRunner( TestContext &context)
 	DRIVERCRATE_EXPECT( context,
 					   std::count_if( entries.begin(), entries.end(), []( const auto &entry) {
 						   return entry.descriptor.enabledByDefault ;
-					   }) == 10) ;
+					   }) == 9) ;
 	std::reverse( entries.begin(), entries.end()) ;
 	DRIVERCRATE_EXPECT( context, validateMetadataSearchRegistrations( entries)) ;
 	auto supported = std::find_if( entries.begin(), entries.end(), []( const auto &entry) {

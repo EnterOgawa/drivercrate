@@ -2,7 +2,7 @@
 /**
  * @file scan_measurement_diagnostics.cpp
  * @brief 固定条件scanのprofile検証と非機密ASCII report構築
- * @version 01.01.03
+ * @version 01.02.00
  * @date 2026/09/10
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -34,6 +34,7 @@
  * Ver.01.01.01 Shunji Ogawa  2026/10/12  明示9件を維持し署名索引を含む31登録の固定境界を確認
  * Ver.01.01.02 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.01.03 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.02.00 Shunji Ogawa  2026/12/23  通常既定からAMDを除き明示測定の対象は保持
  * </pre>
  *
  * @note 全reportを1 MiB以下のmemory上で検証・構築してから一回だけ出力します
@@ -1125,7 +1126,7 @@ std::span<const std::wstring_view> baselineScanProviderIds() noexcept
 
 //------------------------------------------------------------------------------
 /**
- * @brief 全31登録と通常既定10件を確認し、測定の明示9件を維持する
+ * @brief 通常既定9件を確認し、索引の代わりにAMDを含む測定用9件を維持する
  * @param[in] descriptors 検証するProvider registry snapshot
  * @return ID、既定集合、capabilityおよび公式policy境界が一致する場合true
  * @note 索引は固定の通常SCAN／INSTALL能力だけを確認し、測定profileでは無効です。元9件以外の追加既定Providerや索引能力の変更を暗黙採用しません
@@ -1140,9 +1141,9 @@ bool isBaselineScanRegistryCompatible(
 			return false ;
 		}
 
-		std::set<std::wstring_view> ids ;				// Registry内の重複しないstable ID集合
-		std::size_t					defaultIndex{} ;	// 次に一致させる固定既定ID位置
-		bool signedIndexSeen{} ;						// 元の明示9件と別に確認する唯一の既定索引登録
+		std::set<std::wstring_view> ids ;					// Registry内の重複しないstable ID集合
+		std::size_t					measurementIndex{} ;	// 次に一致させる固定測定ID位置
+		bool signedIndexSeen{} ;							// 元の明示9件と別に確認する唯一の既定索引登録
 		// 全descriptorをscan capability、policy境界、既定集合へ照合する
 		for( const ProviderDescriptor &descriptor : descriptors) {
 			const bool hasScan =
@@ -1179,20 +1180,25 @@ bool isBaselineScanRegistryCompatible(
 				continue ;
 			}
 
-			// 索引以外の既定有効登録を元の固定9 IDへregistry順で一致させる
-			if( descriptor.enabledByDefault) {
+			// 表示専用のAMDは明示測定だけに含め、通常検索での再有効化を検出する
+			if( descriptor.id == AMD_PROVIDER_ID && descriptor.enabledByDefault) {
+				return false ;
+			}
+
+			// 索引を除く既定8件と明示測定のAMDを固定順で照合する
+			if( descriptor.enabledByDefault || descriptor.id == AMD_PROVIDER_ID) {
 				// 追加既定Providerまたは固定IDとの差を暗黙採用しない
-				if( defaultIndex >= BASELINE_PROVIDER_IDS.size() ||
-				   descriptor.id != BASELINE_PROVIDER_IDS[defaultIndex]) {
+				if( measurementIndex >= BASELINE_PROVIDER_IDS.size() ||
+				   descriptor.id != BASELINE_PROVIDER_IDS[measurementIndex]) {
 					return false ;
 				}
 
-				++defaultIndex ;
+				++measurementIndex ;
 			}
 		}
 
 		// 明示9件と唯一の既定索引が過不足なく一致した場合だけ受理する
-		if( defaultIndex != BASELINE_PROVIDER_IDS.size() || !signedIndexSeen) {
+		if( measurementIndex != BASELINE_PROVIDER_IDS.size() || !signedIndexSeen) {
 			return false ;
 		}
 

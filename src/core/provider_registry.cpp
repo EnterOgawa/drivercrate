@@ -2,7 +2,7 @@
 /**
  * @file provider_registry.cpp
  * @brief 組み込みProvider registry実装
- * @version 01.06.02
+ * @version 01.07.00
  * @date 2026/09/02
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -76,6 +76,7 @@
  * Ver.01.06.00 Shunji Ogawa  2026/10/12  同署名索引候補の所有・表示・指定導入境界を接続
  * Ver.01.06.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.06.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.07.00 Shunji Ogawa  2026/12/23  AMD表示専用のページ検索を明示選択に変更
  * </pre>
  *
  * @note Provider識別子と能力を一元登録し、検査用Download能力をInstall能力と区別します
@@ -233,7 +234,7 @@ const std::array<ProviderDescriptor, 31> BUILT_IN_PROVIDERS{
 									   capabilityMask( ProviderCapability::OFFICIAL_NETWORK),
 					   .selectionTier		   = ProviderSelectionTier::COMPONENT_OFFICIAL,
 					   .discoveryBasis		   = CandidateDiscoveryBasis::OFFICIAL_WEB_PAGE,
-					   .enabledByDefault	   = true,
+					   .enabledByDefault	   = false,
 					   .officialSourcePolicyId = std::wstring( AMD_OFFICIAL_SOURCE_POLICY_ID)},
 	ProviderDescriptor{.id			 = std::wstring( ASUS_PROVIDER_ID),
 					   .displayName	 = L"ASUS 公式support page",

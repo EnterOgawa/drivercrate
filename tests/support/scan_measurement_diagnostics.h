@@ -2,7 +2,7 @@
 /**
  * @file scan_measurement_diagnostics.h
  * @brief 固定条件scanの明示実行profileと非機密ASCII出力契約
- * @version 01.00.03
+ * @version 01.01.00
  * @date 2026/09/10
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -31,6 +31,7 @@
  * Ver.01.00.01 Shunji Ogawa  2026/10/12  明示9件と通常既定10件を分け31登録の照合契約を更新
  * Ver.01.00.02 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.00.03 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.01.00 Shunji Ogawa  2026/12/23  通常既定からAMDを除き明示測定の対象は保持
  * </pre>
  *
  * @note Test専用の明示実行入口から利用し、通常アプリの保存・通信経路へ接続しません
@@ -120,7 +121,7 @@ enum class ScanMeasurementReportStatus {
 
 //------------------------------------------------------------------------------
 /**
- * @brief 全31登録と通常既定10件を確認し、測定の明示9件を維持する
+ * @brief 通常既定9件を確認し、索引の代わりにAMDを含む測定用9件を維持する
  * @param[in] descriptors 検証するProvider registry snapshot
  * @return ID、既定集合、capabilityおよび公式policy境界が一致する場合true
  * @note 索引は固定の通常SCAN／INSTALL能力だけを確認し、測定profileでは無効です。元9件以外の追加既定Providerや索引能力の変更を暗黙採用しません

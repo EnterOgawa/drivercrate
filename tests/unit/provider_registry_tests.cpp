@@ -2,7 +2,7 @@
 /**
  * @file provider_registry_tests.cpp
  * @brief Provider registry単体試験実装
- * @version 01.05.03
+ * @version 01.06.00
  * @date 2026/09/02
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -76,6 +76,7 @@
  * Ver.01.05.01 Shunji Ogawa  2026/10/12  通常索引の指定導入を含むINSTALL登録22件を確認
  * Ver.01.05.02 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.05.03 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.06.00 Shunji Ogawa  2026/12/23  AMDの通常検索除外と明示選択を確認
  * </pre>
  *
  * @note 端末情報やnetworkを使用せずProvider設定のfail-closed条件を試験します
@@ -129,15 +130,15 @@ void testDescriptors( TestContext &context)
 				: (descriptor.id == ASIX_AX88179A_PROVIDER_ID ? InstallNoticeKind::ASIX_CLIENT_NIC
 															  : InstallNoticeKind::NONE) ;
 		DRIVERCRATE_EXPECT( context, descriptor.installNotice == expectedNotice) ;
-		const bool defaultDisabled =	// 利用者入力または監査完了待ちで既定無効のProvider
+		const bool defaultDisabled =	// 明示選択を必要とするProvider
 			descriptor.id == INTEL_WIRELESS_PACKAGE_PROVIDER_ID ||
 			descriptor.id == PROLIFIC_SERIAL_PACKAGE_PROVIDER_ID ||
 			descriptor.id == SILICON_LABS_SERIAL_PACKAGE_PROVIDER_ID ||
 			descriptor.id == WCH_SERIAL_PACKAGE_PROVIDER_ID ||
 			descriptor.id == WCH_MULTI_SERIAL_PACKAGE_PROVIDER_ID ||
 			descriptor.id == GENERIC_SIGNED_INF_PACKAGE_PROVIDER_ID ||
-			descriptor.id == ASUS_PROVIDER_ID || descriptor.id == ASROCK_PROVIDER_ID ||
-			descriptor.id == PROLIFIC_OFFICIAL_PROVIDER_ID ||
+			descriptor.id == AMD_PROVIDER_ID || descriptor.id == ASUS_PROVIDER_ID ||
+			descriptor.id == ASROCK_PROVIDER_ID || descriptor.id == PROLIFIC_OFFICIAL_PROVIDER_ID ||
 			descriptor.id == SILICON_LABS_OFFICIAL_PROVIDER_ID ||
 			descriptor.id == WCH_OFFICIAL_PROVIDER_ID ||
 			descriptor.id == WCH_MULTI_OFFICIAL_PROVIDER_ID ||
@@ -462,6 +463,14 @@ void testSelection( TestContext &context)
 	for( const ProviderDescriptor &descriptor : descriptors) {
 		DRIVERCRATE_EXPECT( context, !isProviderEnabled( none, descriptor)) ;
 	}
+
+	// 表示専用のAMD検索は明示選択した場合だけ通信対象にする
+	const ScanOptions amdOnly{
+		.useDefaultProviders = false,
+		.enabledProviderIds	 = {std::wstring( AMD_PROVIDER_ID)}} ;	// AMD公式ページの選択
+	DRIVERCRATE_EXPECT( context, validateScanOptions( amdOnly)) ;
+	DRIVERCRATE_EXPECT( context, !isProviderEnabled( defaults, descriptors[14])) ;
+	DRIVERCRATE_EXPECT( context, isProviderEnabled( amdOnly, descriptors[14])) ;
 
 	// WUAとNVIDIAだけを明示的に有効化するscan設定fixture
 	const ScanOptions selected{.useDefaultProviders = false,

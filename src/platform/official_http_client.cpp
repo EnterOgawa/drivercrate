@@ -2,7 +2,7 @@
 /**
  * @file official_http_client.cpp
  * @brief 公式配布元限定HTTP client実装
- * @version 01.45.00
+ * @version 01.47.00
  * @date 2026/09/23
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -93,6 +93,9 @@
  * Ver.01.43.00 Shunji Ogawa  2026/11/29  Catalog追加配布索引の固定署名ファイル読戻しを追加
  * Ver.01.44.00 Shunji Ogawa  2026/12/02  配置付きSFX専用索引の固定匿名取得を追加
  * Ver.01.45.00 Shunji Ogawa  2026/12/02  配置付きSFX索引の不変署名ファイルを匿名で読み戻す
+ * Ver.01.45.01 Shunji Ogawa  2026/12/22  収集HTMLの媒体型を優先し受信待ちを90秒に調整
+ * Ver.01.46.00 Shunji Ogawa  2026/12/23  収集HTMLの受信上限を短縮して他の系列へ進める
+ * Ver.01.47.00 Shunji Ogawa  2026/12/23  収集ページとJSONの名前解決から受信までの各待機を短縮
  * </pre>
  *
  * @note WinHTTP handleは本file内のRAII wrapperが所有します。Catalog cacheが破損した場合は破棄し、stale fallbackを行わず公式
@@ -479,6 +482,7 @@ private:
  * @param[in] transport Handleを生成したI/O表。本呼出し中だけ借用する
  * @param[in,out] indexControl 非null時だけ固定索引の残期限も適用します
  * @param[in] receiveTimeoutMilliseconds 当該用途の最大受信待ち。正のmillisecond
+ * @param[in] limitAllPhases 収集の短い受信上限を名前解決・接続・送信にも適用する場合true
  * @return 設定成功0、取消し・期限・API失敗は元診断
  */
 //------------------------------------------------------------------------------
@@ -486,14 +490,18 @@ private:
 	HINTERNET handle, MetadataSearchExecutionContext *execution, const bool initial = false,
 	const OfficialHttpTransport &transport	  = NATIVE_HTTP_TRANSPORT,
 	SignedIndexHttpControl		*indexControl = nullptr,
-	const int receiveTimeoutMilliseconds = static_cast<int>( RECEIVE_TIMEOUT_MILLISECONDS)) noexcept
+	const int  receiveTimeoutMilliseconds	  = static_cast<int>( RECEIVE_TIMEOUT_MILLISECONDS),
+	const bool limitAllPhases				  = false) noexcept
 {
 	// 従来経路へchunkごとの追加APIを持ち込まない
 	if( execution == nullptr && !initial && indexControl == nullptr) {
 		return 0 ;
 	}
 
-	int remaining = static_cast<int>( RECEIVE_TIMEOUT_MILLISECONDS) ;	// 最大phaseより長くしない
+	// 収集だけは応答前の待ちも短縮し、通常検索の受信設定を他の段階に流用しない
+	int remaining = limitAllPhases ? receiveTimeoutMilliseconds
+								   : std::max( static_cast<int>( RECEIVE_TIMEOUT_MILLISECONDS),
+											  receiveTimeoutMilliseconds) ;
 	// 索引だけ同一90秒期限を毎同期APIへ反映します
 	if( indexControl != nullptr) {
 		remaining = indexControl->timeoutMilliseconds( remaining) ;
@@ -1098,6 +1106,7 @@ struct EmptyJsonPostContext {
  * @param[in] responseObserver HTTP拒否前に元待機を観測する同期関数です。未指定ならnullです
  * @param[in] receiveTimeoutMilliseconds 当該用途の最大受信待ち。正のmillisecond
  * @param[in] productReferer 公式製品起点に結合済みの同一配布用参照元。nullは送信しない
+ * @param[in] collectorHtml 収集ページのHTML応答を優先するGETだけtrue
  * @return 検査対象status受信時は0、失敗時はHRESULT bit pattern
  */
 //------------------------------------------------------------------------------
@@ -1114,7 +1123,7 @@ struct EmptyJsonPostContext {
 	const std::function<NativeError()>			*delegatedCheckpoint   = nullptr,
 	const std::function<void( HINTERNET, DWORD)> *responseObserver	   = nullptr,
 	const int	   receiveTimeoutMilliseconds = static_cast<int>( RECEIVE_TIMEOUT_MILLISECONDS),
-	const wchar_t *productReferer			  = nullptr)
+	const wchar_t *productReferer = nullptr, const bool collectorHtml = false)
 {
 	status = 0 ;
 	// 新POSTは完全なfactory文脈と同grant制御が揃う場合だけ許す
@@ -1149,8 +1158,9 @@ struct EmptyJsonPostContext {
 	}
 
 	// 有限 timeout を設定できなければ通信を開始しない
-	const NativeError timeoutError = setRequestTimeouts(
-		createdSession.get(), execution, true, transport, indexControl, receiveTimeoutMilliseconds) ;
+	const NativeError timeoutError =
+		setRequestTimeouts( createdSession.get(), execution, true, transport, indexControl,
+						   receiveTimeoutMilliseconds, collectorMetadata) ;
 	// 有限timeoutを設定できないhandleから通信を始めない
 	if( timeoutError != 0) {
 		return timeoutError ;
@@ -1205,9 +1215,12 @@ struct EmptyJsonPostContext {
 
 	constexpr std::wstring_view ACCEPT_HEADER =	// 公式metadataとbinaryの両方を許可するAccept header
 		L"Accept: application/json, application/xml, text/xml, application/octet-stream, */*\r\n" ;
+	// 収集ページのHTMLを優先し、共通入口を通る他の媒体型も交渉対象に残す
+	const std::wstring_view acceptValue =
+		collectorHtml ? L"Accept: text/html, */*;q=0.5\r\n" : ACCEPT_HEADER ;
 	// 固定 Accept header の設定失敗は request 全体の失敗とする
-	if( transport.addHeaders( createdRequest.get(), ACCEPT_HEADER.data(),
-							static_cast<DWORD>( ACCEPT_HEADER.size()),
+	if( transport.addHeaders( createdRequest.get(), acceptValue.data(),
+							static_cast<DWORD>( acceptValue.size()),
 							WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE) == FALSE) {
 		return nativeErrorFromWin32( GetLastError()) ;
 	}
@@ -1541,6 +1554,7 @@ struct EmptyJsonPostContext {
  * @param[in] collectorRedirectUrl 空または元配布と照合済みの別originにある一転送先
  * @param[in] receiveTimeoutMilliseconds 各hopの最大受信待ち。正のmillisecond
  * @param[in] productReferer 最初の元配布だけに結合した公式ページ。nullは送信しない
+ * @param[in] collectorHtml 収集ページのHTML応答を優先するGETだけtrue
  * @return 最終response確定時は0、不正遷移または失敗時はHRESULT
  */
 //------------------------------------------------------------------------------
@@ -1558,7 +1572,7 @@ struct EmptyJsonPostContext {
 	const std::function<NativeError()> *checkpoint			 = nullptr,
 	const std::wstring_view				collectorRedirectUrl = {},
 	const int	   receiveTimeoutMilliseconds = static_cast<int>( RECEIVE_TIMEOUT_MILLISECONDS),
-	const wchar_t *productReferer			  = nullptr)
+	const wchar_t *productReferer = nullptr, const bool collectorHtml = false)
 {
 	status = 0U ;
 	originPolicyIndices.clear() ;
@@ -1636,15 +1650,15 @@ struct EmptyJsonPostContext {
 		const std::wstring_view requestEtag =
 			// 起点専用ETag
 			originPolicyIndices.size() == 1U ? ifNoneMatch : std::wstring_view{} ;
-		const NativeError requestError =
-			openGetRequest( parsed, currentSession, currentConnection, currentRequest, requestEtag,
-						   currentStatus, execution, transport,
-						   requirePublicSameOrigin ? WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH
-												   : WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM,
-						   collectorMetadata, nullptr, collectorTransfer, &cancellationCallback,
-						   nullptr, checkpoint, nullptr, receiveTimeoutMilliseconds,
-						   // 現在hop受信結果
-						   originPolicyIndices.size() == 1U ? productReferer : nullptr) ;
+		const NativeError requestError = openGetRequest(
+			parsed, currentSession, currentConnection, currentRequest, requestEtag, currentStatus,
+			execution, transport,
+			requirePublicSameOrigin ? WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH
+									: WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM,
+			collectorMetadata, nullptr, collectorTransfer, &cancellationCallback, nullptr,
+			checkpoint, nullptr, receiveTimeoutMilliseconds,
+			// 現在hop受信結果
+			originPolicyIndices.size() == 1U ? productReferer : nullptr, collectorHtml) ;
 		// 元のHTTP失敗と未通信を収集台帳で区別する
 		if( collectorMetadata) {
 			status = currentStatus ;
@@ -5915,10 +5929,12 @@ NativeError OfficialHttpClient::getCollectorInspectionPageImpl(
 		   allowRedirects && !asusDriverList && !gooGetIndex && !wchMetadata
 				   ? 2U
 				   : 0U ;	// 固定索引と固定APIは転送しません
-	auto error = openGetRequestFollowingRedirects( url, hosts, redirectLimit, {}, cancellation,
-												  session, connection, request, status, origins,
-												  nullptr, transport, true, &receivedUrl, true,
-												  &recorder) ;	// 共通GET
+	// 未知の起点でworkerを長く占有しないよう各同期操作を制限する
+	constexpr int METADATA_WAIT_MILLISECONDS = 5'000 ;	// 転送先も同じ上限で配布物は対象外
+	auto		  error						 = openGetRequestFollowingRedirects(
+		  url, hosts, redirectLimit, {}, cancellation, session, connection, request, status, origins,
+		  nullptr, transport, true, &receivedUrl, true, &recorder, nullptr, {},
+		  METADATA_WAIT_MILLISECONDS, nullptr, !collectorJson) ;	// 共通GET
 	// 同一origin・全public・HTTP200確認前に本文を認定しない
 	if( error != 0 || status != HTTP_STATUS_OK) {
 		return error != 0 ? error : HRESULT_FROM_WIN32( ERROR_WINHTTP_INVALID_SERVER_RESPONSE) ;

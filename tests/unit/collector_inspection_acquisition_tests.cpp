@@ -2,7 +2,7 @@
 /**
  * @file collector_inspection_acquisition_tests.cpp
  * @brief 外部台帳の一回収集取得scopeを完全非通信で検証する独立試験
- * @version 01.14.00
+ * @version 01.16.00
  * @date 2026/10/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -39,6 +39,9 @@
  * Ver.01.12.00 Shunji Ogawa  2026/11/24  WCH固定APIの送信・転送拒否と本文境界を回帰
  * Ver.01.13.00 Shunji Ogawa  2026/11/27  AMD公式製品ページの参照元と転送拒否を検証
  * Ver.01.14.00 Shunji Ogawa  2026/11/29  ASUS機種別の公式JSON取得と応答境界を検証
+ * Ver.01.14.01 Shunji Ogawa  2026/12/22  収集HTMLの媒体型と受信待ちをJSON・配布から区別して検証
+ * Ver.01.15.00 Shunji Ogawa  2026/12/23  収集HTMLと転送先の短い受信上限を検証
+ * Ver.01.16.00 Shunji Ogawa  2026/12/23  探索の全待機上限と配布物の受信上限を個別に検証
  * </pre>
  *
  * @note 全HTTP／DNSをfixtureへ置換し、実network・導入・Taskを使用しない
@@ -113,6 +116,10 @@ struct Fixture {
 	bool											   failRead{} ;
 	/// 安全なtimeout・cookie・credential条件が維持された場合true
 	bool											   safe{true} ;
+	/// 各sessionで設定した受信待ちの上限をミリ秒で記録する
+	std::vector<int>								   receiveMillis ;
+	/// 各GETの固定AcceptでHTMLを優先した場合にtrue
+	std::vector<bool>								   prefersHtml ;
 	/// 閉model protocolだけがPOSTを使用します
 	bool											   model{} ;
 	/// 元ページを参照元にするAMDの正規配布だけが保持する期待値
@@ -222,6 +229,12 @@ drivercrate::OfficialHttpTransport transport()
 		return fixture ;
 	} ;
 	api.setTimeouts = []( HINTERNET, int resolve, int connect, int send, int receive) -> BOOL {
+		fixture->receiveMillis.push_back( receive) ;
+		// 収集ページとAPIで受信前の各段階にも上限を適用する
+		if( receive == 5'000) {
+			fixture->safe &= resolve == 5'000 && connect == 5'000 && send == 5'000 ;
+		}
+
 		fixture->safe &= resolve > 0 && connect > 0 && send > 0 && receive > 0 ;
 		return TRUE ;
 	} ;
@@ -254,6 +267,11 @@ drivercrate::OfficialHttpTransport transport()
 	} ;
 	api.addHeaders = []( HINTERNET, LPCWSTR text, DWORD size, DWORD) -> BOOL {
 		const std::wstring_view value( text, size) ;	// 共通HTTPが設定する非秘密headerだけ
+		// 共通の再検証要求と媒体型指定を区別して記録する
+		if( value.starts_with( L"Accept: ")) {
+			fixture->prefersHtml.push_back( value == L"Accept: text/html, */*;q=0.5\r\n") ;
+		}
+
 		fixture->safe &=
 			value.starts_with( L"Accept: ") || value == L"Cache-Control: no-cache\r\n" ||
 			(fixture->model &&
@@ -666,6 +684,15 @@ void runAmdProductReferer()
 		check( adapter.acquire( sessionId, source, session, workspace, cost, {}, result, 1024U) ==
 			  expectedErrors[index]) ;
 		check( state.safe && state.closed == state.opened && state.sends == (index == 3U ? 1U : 2U)) ;
+		// 転送先のページでも同じ設定とし、配布へHTML設定を引き継がない
+		check( state.receiveMillis.size() == state.sends && state.prefersHtml.size() == state.sends) ;
+		// この試験で実際に送信した全hopの用途を照合する
+		for( std::size_t hop = 0U; hop < state.sends; ++hop) {
+			const bool pageRequest = hop == 0U || index == 2U ;	// 元ページまたは転送先ページ
+			check( state.receiveMillis.at( hop) == (pageRequest ? 5'000 : 60'000) &&
+				  state.prefersHtml.at( hop) == pageRequest) ;
+		}
+
 		check( adapter.payloadTransfer().attemptedRequests() == (index < 2U ? 1U : 0U)) ;
 		fixture = nullptr ;
 	}
@@ -1570,6 +1597,7 @@ void runWchPublicMetadataHttp()
 		check( error == expected && state.sends == before + 1U && state.dns == state.sends &&
 			  state.safe && state.opened == state.closed && transfer.attemptedRequests() == 1U &&
 			  transfer.terminalStatus() == state.responses[before].status) ;
+		check( state.receiveMillis.at( before) == 5'000 && !state.prefersHtml.at( before)) ;
 		// 原byte・復号・観測の出力は取得完了に結合する
 		if( expected == 0) {
 			check( text == LR"({"code":0,"data":{}})" && raw.size() == sizeof( JSON_BODY) - 1U &&

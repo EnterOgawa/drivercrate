@@ -2,7 +2,7 @@
 /**
  * @file scan_measurement_diagnostics_tests.cpp
  * @brief 固定条件scan profileと非機密ASCII reportの決定的試験
- * @version 01.00.06
+ * @version 01.01.00
  * @date 2026/09/10
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -34,6 +34,7 @@
  * Ver.01.00.04 Shunji Ogawa  2026/10/24  必須解析に合わせ試験の所有・型・失敗制御を明示
  * Ver.01.00.05 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.00.06 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.01.00 Shunji Ogawa  2026/12/23  表示専用のAMDを除いた通常既定9件を確認
  * </pre>
  *
  * @note 架空candidate、公開registryの固定IDおよびfake streamだけを使います
@@ -424,7 +425,7 @@ void testArgumentsAndProfile( TestContext &context)
 											  builtInProviderDescriptors().end(),
 											  []( const ProviderDescriptor &descriptor) {
 												  return descriptor.enabledByDefault ;
-											  }) == 10) ;
+											  }) == 9) ;
 	const ProviderDescriptor *const index =
 		// 新しい通常既定登録
 		findProviderDescriptor( SIGNED_INDEX_PROVIDER_ID) ;
