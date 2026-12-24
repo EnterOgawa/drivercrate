@@ -2,7 +2,7 @@
 /**
  * @file provider_worker.cpp
  * @brief Provider worker実装
- * @version 01.25.01
+ * @version 01.26.00
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -70,6 +70,7 @@
  * Ver.01.24.00 Shunji Ogawa  2026/11/29  通常の索引検索から公式Catalog別配布の固定取得へ接続
  * Ver.01.25.00 Shunji Ogawa  2026/12/02  通常検索に配置付きSFX専用索引を追加
  * Ver.01.25.01 Shunji Ogawa  2026/12/02  取得と検査の後は元表示に結んだ未選択対象へ続行
+ * Ver.01.26.00 Shunji Ogawa  2026/12/24  監査へ同じ操作の検証済み導入意図を渡す
  * </pre>
  *
  * @note COM MTA worker threadと有限command/result queueを実装します。UIへの通知はPostMessageを使用し、COM objectをUI
@@ -1297,9 +1298,11 @@ void ProviderWorker::run() noexcept
 						   result.controlError == 0) {
 							try {
 								result.auditReports =
-									intentProvider ? intentProvider->preparationAuditReports(
-														 result, cancellation)
-												   : provider->preparationAuditReports( result) ;
+									intentProvider
+										? intentProvider->preparationAuditReports(
+											  result, cancellation,
+											  typedCommand.approval.installIntentIdentities)
+										: provider->preparationAuditReports( result) ;
 							} catch( ...) {
 								// 表示集約の失敗は取得成功と分離し、部分reportを表示しない
 								result.auditReports.clear() ;

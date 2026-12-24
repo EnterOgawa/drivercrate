@@ -2,7 +2,7 @@
 /**
  * @file driver_store_provider.cpp
  * @brief Driver Store provider実装
- * @version 02.04.00
+ * @version 02.05.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -169,6 +169,7 @@
  * Ver.02.02.01 Shunji Ogawa  2026/12/03  音声子の現用順位と再確認を元の日時へ結合
  * Ver.02.03.00 Shunji Ogawa  2026/12/03  互換一覧で確認した格納済み新版を現在構成に付記
  * Ver.02.04.00 Shunji Ogawa  2026/12/04  同じStore関連付けを維持する子の指定導入を追加
+ * Ver.02.05.00 Shunji Ogawa  2026/12/24  音声機器直下の関連機能を検索時と導入時に照合
  * </pre>
  *
  * @note SetupAPIによるPnP deviceとDriver Store履歴の列挙を実装します。選択された指定版は実行直前に再照合します。Native device identityと
@@ -8038,6 +8039,100 @@ DriverStoreProvider::IndexInstallProofScope DriverStoreProvider::beginIndexInsta
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 音声親直下のソフトウェア機能と音声効果の元識別子を読み取ります
+ * @param[in] parent 現在存在する音声機器のインスタンスです
+ * @return 正規化した子の集合です。親を開けない場合や列挙の中断時は未確認です
+ * @note 取得済みの識別子は同じworker内に限り使用します
+ */
+//------------------------------------------------------------------------------
+static std::optional<std::vector<std::wstring>> readMediaChildren( std::wstring parent)
+{
+	DEVINST node{} ;	// この観測だけの親です
+	// 以前の非接続ノードを使用しません
+	if( CM_Locate_DevNodeW( &node, parent.data(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) {
+		return std::nullopt ;
+	}
+
+	std::vector<std::wstring> children ;			// 直下にある対象クラスだけです
+	DEVINST					  child{} ;				// 兄弟列挙の現在位置です
+	auto status = CM_Get_Child( &child, node, 0U) ;	// 子なしとAPI失敗を区別します
+	// 不正な循環を避けるため直下の列挙だけを有限に行います
+	for( unsigned index{}; status == CR_SUCCESS && index < 256U; ++index) {
+		GUID		type{} ;				// 現在のセットアップクラスです
+		DEVPROPTYPE kind{} ;				// GUID以外を採用しません
+		ULONG		bytes = sizeof( type) ;	// 受取可能なバイト数です
+		// 固定長GUIDをWindowsのバイト出力へ渡し、型と長さの両方を確認します
+		if( CM_Get_DevNode_PropertyW( child, &DEVPKEY_Device_ClassGuid, &kind,
+									reinterpret_cast<PBYTE>( &type), &bytes, 0U) != CR_SUCCESS ||
+		   kind != DEVPROP_TYPE_GUID || bytes != sizeof( type)) {
+			return std::nullopt ;
+		}
+
+		// 音声端点などの別クラスを関連機能の消失判定に使いません
+		if( type == GUID_DEVCLASS_SOFTWARECOMPONENT || type == GUID_DEVCLASS_AUDIOPROCESSINGOBJECT) {
+			std::array<wchar_t, MAX_DEVICE_ID_LEN> id{} ;	// Windowsが定める終端込み文字数です
+			// 読取不能時は空集合を合成しません
+			if( CM_Get_Device_IDW( child, id.data(), MAX_DEVICE_ID_LEN, 0U) != CR_SUCCESS ||
+			   !id.front()) {
+				return std::nullopt ;
+			}
+
+			children.push_back( normalizeIdentifier( id.data())) ;
+		}
+
+		const auto previous = child ;	// 次の兄弟を求める元です
+		status				= CM_Get_Sibling( &child, previous, 0U) ;
+	}
+
+	// 正常な列挙終端だけを完全な一覧として扱います
+	if( status != CR_NO_SUCH_DEVNODE) {
+		return std::nullopt ;
+	}
+
+	return children ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 検索時に確認した音声の子機器が同じ親の直下に残っているか確認します
+ * @param[in] identity 同じ検索の機器識別子です
+ * @return 元の親から消えた場合と再確認不能時は偽、対象外は真です
+ */
+//------------------------------------------------------------------------------
+bool DriverStoreProvider::mediaChildStillPresent( const std::wstring &identity) const
+{
+	// 元の親子を観測していない試験や別種の構成に追加の実機照会を行いません
+	if( mediaChildren_.empty()) {
+		return true ;
+	}
+
+	const auto child = deviceInstances_.find( identity) ;	// 元の機器です
+	// 元の対象が不明なら処理を進めません
+	if( child == deviceInstances_.end()) {
+		return false ;
+	}
+
+	const auto id = normalizeIdentifier( child->second) ;	// 端末内だけの正規化キーです
+	// 検索時に結び付いた親だけを再度開きます
+	for( const auto &[key, children] : mediaChildren_) {
+		// 元の機能を別の親へ振り替えません
+		if( std::ranges::find( children, id) != children.end()) {
+			const auto parent = deviceInstances_.find( key) ;	// 同じ検索の親です
+			// 元の親が失効した場合は再検索を求めます
+			if( parent == deviceInstances_.end()) {
+				return false ;
+			}
+
+			const auto current = readMediaChildren( parent->second) ;	// 現時点の直下だけです
+			return driver_store_inf_detail::mediaChildrenPresent( std::span{&id, 1U}, current) ;
+		}
+	}
+
+	return true ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 現在属性の非通信内部試験用API表を所有copyする
  * @param[in] transport 完全なSetupAPI代替表。欠損をnative呼出しで補完しない
  * @note このinstanceはscanCurrentInventory専用。通常scanと導入sessionを発行しない
@@ -8968,6 +9063,21 @@ ScanResult DriverStoreProvider::scanInventory( const ScanSessionId			  scanSessi
 
 		// 代表行があり実identityも確認できたdeviceだけを秘密mapへ登録する
 		if( currentRepresented && execution == nullptr && nativeIdentityAvailable) {
+			// 実機の通常検索で音声親に結び付いた機能だけを記録します
+			if( device.ClassGuid == GUID_DEVCLASS_MEDIA && !testInventoryTransport_ &&
+			   driver_store_inf_detail::transport().install == DiInstallDevice) {
+				auto children = readMediaChildren( instanceId) ;	// 現在存在する機能だけです
+				// 関連機能を確認できた親の現在行にだけ注意を付けます
+				if( children && !children->empty()) {
+					mediaChildren_.insert_or_assign( deviceIdentity, std::move( *children)) ;
+					// 今回追加した現在行だけに反映し、他の機器へ転記しません
+					for( auto at = result.candidates.size() - appendedCandidateCount;
+						at < result.candidates.size(); ++at) {
+						result.candidates[at].hasMediaChildren = result.candidates[at].current ;
+					}
+				}
+			}
+
 			deviceInstances_.emplace( deviceIdentity, std::move( instanceId)) ;
 		}
 
@@ -15076,7 +15186,7 @@ std::function<std::vector<PostInstallDeviceObservation>()> DriverStoreProvider::
 		// 同worker fixtureまたは製品固定の完全表です
 		driver_store_inf_detail::transport() ;
 	const DWORD owner = GetCurrentThreadId() ;	// 別threadへread処理を移しません
-	return [targets = std::move( targets), calls, owner, session, this] {
+	return [targets = std::move( targets), calls, owner, session, children = mediaChildren_, this] {
 		std::vector<PostInstallDeviceObservation> observations ;	// 生IDを含まない返却値です
 		observations.reserve( targets.size()) ;
 		// 最大元選択件数だけを一件ずつ再openし、compatible listやdriver候補を列挙しません
@@ -15084,6 +15194,16 @@ std::function<std::vector<PostInstallDeviceObservation>()> DriverStoreProvider::
 			PostInstallDeviceObservation observed ;	// 成功値を候補のmetadataで補完しません
 			observed.observation.scanSessionId	= session ;
 			observed.observation.deviceIdentity = deviceIdentity ;
+			const auto related = children.find( deviceIdentity) ;	// 今回の選択に結ぶ検索時の子です
+			// 親を再確認できなければ未確認を維持します
+			if( related != children.end()) {
+				observed.mediaChildrenUnverified =
+					instance.empty() || owner != GetCurrentThreadId() ||
+					session != scanSessionId_ ||
+					!driver_store_inf_detail::mediaChildrenPresent( related->second,
+																   readMediaChildren( instance)) ;
+			}
+
 			// 解決失敗・thread違いはAPI前に拒否し、元bindingの寿命を延ばしません
 			if( instance.empty() || GetCurrentThreadId() != owner) {
 				observed.error = static_cast<NativeError>( E_INVALIDARG) ;
@@ -15214,6 +15334,7 @@ void DriverStoreProvider::invalidateScanSession() noexcept
 	installTargets_.clear() ;
 	hardwareToDevice_.clear() ;
 	deviceInstances_.clear() ;
+	mediaChildren_.clear() ;
 	officialInfInstallBindings_.clear() ;
 	officialInstallerBindings_.clear() ;
 	stagedOfficialInfs_.clear() ;

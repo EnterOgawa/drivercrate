@@ -2,7 +2,7 @@
 /**
  * @file composite_update_provider.cpp
  * @brief 複合update provider実装
- * @version 01.25.01
+ * @version 01.27.00
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -115,6 +115,8 @@
  * Ver.01.24.00 Shunji Ogawa  2026/11/29  機種別署名行を通常検索の閲覧候補として発行
  * Ver.01.25.00 Shunji Ogawa  2026/11/29  元検索計画を機種別候補の明示検査へ引き渡す
  * Ver.01.25.01 Shunji Ogawa  2026/12/02  継続計画から元表示に結び付かない通常取得を除く
+ * Ver.01.26.00 Shunji Ogawa  2026/12/24  同一INFの監査へ元の選択識別子を同期して渡す
+ * Ver.01.27.00 Shunji Ogawa  2026/12/24  事後観測の例外時にも音声関連機能を未確認として保持
  * </pre>
  *
  * @note 既存registryで検索・選択取得・導入を振り分け、sessionとProviderの一致を維持します
@@ -1231,7 +1233,7 @@ CompositeUpdateProvider::CompositeUpdateProvider()
 			 },
 		 .preparationAuditReport =
 			 [this]( const ScanSessionId session, const std::wstring_view target,
-					const PreparationCancellation &) {
+					const PreparationCancellation &, std::span<const std::wstring>) {
 				 return broadcomUpdateProvider_.preparationAuditReport( session, target) ;
 			 },
 		 .configureReleaseObservations =
@@ -1307,7 +1309,7 @@ CompositeUpdateProvider::CompositeUpdateProvider()
 			 },
 		 .preparationAuditReport =
 			 [this]( const ScanSessionId session, const std::wstring_view target,
-					const PreparationCancellation &) {
+					const PreparationCancellation &, std::span<const std::wstring>) {
 				 return intelEthernetServerOfficialProvider_.preparationAuditReport( session,
 																					target) ;
 			 },
@@ -1383,7 +1385,7 @@ CompositeUpdateProvider::CompositeUpdateProvider()
 			 },
 		 .preparationAuditReport =
 			 [this]( const ScanSessionId session, const std::wstring_view target,
-					const PreparationCancellation &) {
+					const PreparationCancellation &, std::span<const std::wstring>) {
 				 return asixUpdateProvider_.preparationAuditReport( session, target) ;
 			 },
 		 .configureReleaseObservations =
@@ -1543,7 +1545,8 @@ CompositeUpdateProvider::CompositeUpdateProvider()
 			 },
 		 .preparationAuditReport =
 			 [this]( ScanSessionId session, std::wstring_view target,
-					const PreparationCancellation &cancellation) {
+					const PreparationCancellation &cancellation,
+					std::span<const std::wstring>  intent) {
 				 // 同workerの私有元取得recordだけを監査し、公開DTOを権限にしません
 				 if( !signedIndexSession_ || !signedIndexServices_ || session != scanSessionId_) {
 					 return std::optional<OfficialPreparationAuditReport>{} ;
@@ -1551,7 +1554,7 @@ CompositeUpdateProvider::CompositeUpdateProvider()
 
 				 return signedIndexSession_->binding_.auditPreparedRecord(
 					 *signedIndexSession_, driverStoreProvider_, *signedIndexServices_, target,
-					 displayedCandidates_, cancellation) ;
+					 displayedCandidates_, cancellation, intent) ;
 			 }}) ;
 
 	const OfficialDiscoveryFixedRootResolver intelWindows11Resolver =
@@ -3453,9 +3456,18 @@ InstallResult CompositeUpdateProvider::install( const ScanSessionId				   scanSe
 		providerSelections[provider->second].push_back( identity) ;
 	}
 
-	const std::vector<std::wstring> observedDevices{uniqueDevices.begin(),
-													// 元選択deviceだけです
-													uniqueDevices.end()} ;
+	const std::vector<std::wstring>	 observedDevices{uniqueDevices.begin(),
+													 // 元選択deviceだけです
+													 uniqueDevices.end()} ;
+	std::unordered_set<std::wstring> mediaParents ;	// 観測例外でも選択済みの親を区別します
+	// 関連機能が存在した元選択の親だけを保持します
+	for( const auto &key : observedDevices) {
+		// 元の検索に確認済みの子がない機器には警告しません
+		if( driverStoreProvider_.mediaChildren_.contains( key)) {
+			mediaParents.insert( key) ;
+		}
+	}
+
 	const auto observeCurrent = driverStoreProvider_.capturePostInstallObservations(
 		scanSessionId, observedDevices) ;	// 同worker内の読取先だけを保持します
 	installEntered_ = true ;
@@ -3622,6 +3634,7 @@ InstallResult CompositeUpdateProvider::install( const ScanSessionId				   scanSe
 				PostInstallDeviceObservation observed ;	// 導入結果と独立した読取失敗です
 				observed.observation.scanSessionId	= scanSessionId ;
 				observed.observation.deviceIdentity = device ;
+				observed.mediaChildrenUnverified	= mediaParents.contains( device) ;
 				observed.error						= static_cast<NativeError>( E_UNEXPECTED) ;
 				result.currentDevices.push_back( std::move( observed)) ;
 			}
@@ -4081,11 +4094,13 @@ std::vector<OfficialPreparationAuditReport> CompositeUpdateProvider::preparation
  * @brief 同じ取得操作の監査を集約し、全件検証と取消し確認後だけ候補を確定します
  * @param[in] result 取得を終えた同じ操作です
  * @param[in] cancellation 同じ取得操作の停止照会です
+ * @param[in] intent 同じ操作で照合済みの元候補ID。検査のみでは空。呼出し中だけ借用する
  * @return 監査結果とその候補です。取消しでは新規発行を破棄し空を返します
  */
 //------------------------------------------------------------------------------
 std::vector<OfficialPreparationAuditReport> CompositeUpdateProvider::preparationAuditReports(
-	const OfficialPreparationOperationResult &result, const PreparationCancellation &cancellation)
+	const OfficialPreparationOperationResult &result, const PreparationCancellation &cancellation,
+	std::span<const std::wstring> intent)
 {
 	std::vector<OfficialPreparationAuditReport> reports ;	// 最大256対象の表示結果
 	// 別sessionと未承認操作へ保持監査を結び付けない
@@ -4181,8 +4196,9 @@ std::vector<OfficialPreparationAuditReport> CompositeUpdateProvider::preparation
 					continue ;
 				}
 
-				auto report = provider.preparationAuditReport(
-					result.scanSessionId, item.identity, cancellation) ;	// 非機密値の所有snapshot
+				auto report =
+					provider.preparationAuditReport( result.scanSessionId, item.identity,
+													cancellation, intent) ;	// 非機密値の所有snapshot
 				// reportが得られた場合にだけその結合と追加候補を検証する
 				if( report) {
 					// reportのProvider・対象identity不一致と上限超過を全件拒否する

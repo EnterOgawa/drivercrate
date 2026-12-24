@@ -2,7 +2,7 @@
 /**
  * @file main_window.h
  * @brief DriverCrateメインウィンドウ定義
- * @version 01.29.00
+ * @version 01.32.00
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -94,6 +94,9 @@
  * Ver.01.28.00 Shunji Ogawa  2026/11/29  機種別ZIPの新版を閲覧専用の確認候補として表示
  * Ver.01.28.01 Shunji Ogawa  2026/12/02  通常取得した配置付きSFXの結果を元候補へ戻す契約を補足
  * Ver.01.29.00 Shunji Ogawa  2026/12/03  格納版を表示した機器行の状態を追加
+ * Ver.01.30.00 Shunji Ogawa  2026/12/24  準備結果を元配布物に対応付ける表示専用の識別子を保持
+ * Ver.01.31.00 Shunji Ogawa  2026/12/24  同一機器で比較できる最新版を初期選択
+ * Ver.01.32.00 Shunji Ogawa  2026/12/24  推奨表示に残す機器の条件を明記
  * </pre>
  *
  * @note Top-level Win32 Window、TreeTable、およびUI stateを定義します。全member functionは、worker notificationを除き
@@ -303,6 +306,8 @@ private:
 		std::wstring deviceIdentity ;
 		/// 準備開始時点の申告版です。診断logには出しません
 		std::wstring version ;
+		/// 消費済みの取得結果を照合する表示専用の識別子。実行には使わない
+		std::wstring targetIdentity ;
 		/// 元の取得元表示です。診断logには出しません
 		std::wstring sourceName ;
 		/// 元値が未検査の参照であった場合trueです
@@ -529,7 +534,7 @@ private:
 
 	/**
 	 * @brief 有効な推奨/初回の表示選択意図を一device一件で一括構成します
-	 * @note SCAN_READYだけで既defaultと同scan/planの一意な表示eligibleを選びます。未確定複数routeと閲覧専用は選びません
+	 * @note SCAN_READYだけで同じ検索の選択可能な更新を版と日付で比較します。閲覧専用は選びません
 	 * @note 明示一括は手動解除した意図も選び直します。取得/導入許可や同意は発行しません
 	 */
 	void					   selectAllRecommendedUpdates() ;
@@ -966,7 +971,7 @@ private:
 
 	/**
 	 * @brief 既defaultへ有効な表示対象を補い、一device一候補の初期selectionを作成する
-	 * 既defaultと元plan/scanへ結ぶ表示eligibleの一意な更新/初回選択意図を一device一件作成する。矛盾した入力は全て未選択とし、未確定の複数routeを任意選択しない
+	 * 比較可能な更新は版、日付の順で一件に絞る。明示した更新を保ち、取得・導入権限は発行しない
 	 */
 	void			   initializeCandidateSelection() ;
 
@@ -991,7 +996,7 @@ private:
 	/**
 	 * @brief Scan候補を種類と機器の二階層で表示する
 	 *
-	 * 通常表示は更新・初回候補と、端末で確認した格納済み新版を持つ機器を表示する
+	 * 推奨表示では選択可能な更新・初回候補と未完了の処理結果を持つ機器を表示する
 	 * 同機器の現在構成と全候補は詳細へ保持する
 	 * @param[in] candidates 表示する immutable candidate 群
 	 */

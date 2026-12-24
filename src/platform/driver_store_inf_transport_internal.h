@@ -2,7 +2,7 @@
 /**
  * @file driver_store_inf_transport_internal.h
  * @brief 実Driver Store guardの低位APIを同workerの固定表へ結合します
- * @version 01.10.00
+ * @version 01.11.00
  * @date 2026/10/12
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -32,6 +32,7 @@
  * Ver.01.08.00 Shunji Ogawa  2026/11/22  現在ストレージ配布の登録先照会を追加
  * Ver.01.09.00 Shunji Ogawa  2026/12/03  音声親子と現用順位の完全模擬表での確認入口を追加
  * Ver.01.10.00 Shunji Ogawa  2026/12/04  Store関連付け更新の試験用の読取り境界を追加
+ * Ver.01.11.00 Shunji Ogawa  2026/12/24  音声関連機能の元識別子の一致判定を共通化
  * </pre>
  *
  * @note Worker内だけで直列使用し、公開設定から取得権限を生成しません
@@ -44,6 +45,7 @@
 #include "platform/mtd_handler_internal.h"
 #include <AclAPI.h>
 #include <newdev.h>
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -55,6 +57,22 @@ namespace drivercrate {
 struct CollectorInfContentInspection ;
 }
 namespace drivercrate::driver_store_inf_detail {
+//------------------------------------------------------------------------------
+/**
+ * @brief 元の音声関連機能を現在の親の直下で照合します
+ * @param[in] expected 元の正規化済み機能識別子の集合です
+ * @param[in] current 現在の同じ親の列挙結果です。読取不能は空のoptionalです
+ * @return 元の機能をすべて確認したときだけ真です
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] inline bool mediaChildrenPresent(
+	std::span<const std::wstring> expected, const std::optional<std::vector<std::wstring>> &current)
+{
+	return !expected.empty() && current && std::ranges::all_of( expected, [&]( const auto &id) {
+		return !id.empty() && std::ranges::find( *current, id) != current->end() ;
+	}) ;
+}
+
 //------------------------------------------------------------------------------
 /**
  * @brief Windowsが返す一nodeの元Hardware IDとCompatible IDを読み取る

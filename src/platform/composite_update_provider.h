@@ -2,7 +2,7 @@
 /**
  * @file composite_update_provider.h
  * @brief 複合update provider定義
- * @version 01.17.01
+ * @version 01.18.00
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -92,6 +92,7 @@
  * Ver.01.16.00 Shunji Ogawa  2026/11/23  取得操作の取消しを候補発行の確定まで結ぶ
  * Ver.01.17.00 Shunji Ogawa  2026/11/23  明示同意したWiX規約を同じ導入操作内だけに保持
  * Ver.01.17.01 Shunji Ogawa  2026/12/02  継続する署名索引対象を元候補の機器集合へ絞る入口を追加
+ * Ver.01.18.00 Shunji Ogawa  2026/12/24  同一INFの監査へ元の選択識別子を同期して渡す
  * </pre>
  *
  * @note 組み込みProviderの検索・取得・導入を同じregistryで管理し、旧sessionを拒否します
@@ -262,11 +263,12 @@ public:
 	 * @brief 同じ取得操作の監査を集約し、全件検証と取消し確認後だけ候補を確定します
 	 * @param[in] result 取得を終えた同じ操作です
 	 * @param[in] cancellation 同じ取得操作の停止照会です
+	 * @param[in] intent 同じ操作で照合済みの元候補ID。検査のみでは空。呼出し中だけ借用する
 	 * @return 監査結果とその候補です。取消しでは新規発行を破棄し空を返します
 	 */
 	[[nodiscard]] std::vector<OfficialPreparationAuditReport> preparationAuditReports(
 		const OfficialPreparationOperationResult &result,
-		const PreparationCancellation			 &cancellation) ;
+		const PreparationCancellation &cancellation, std::span<const std::wstring> intent = {}) ;
 
 	/**
 	 * @brief 既存installの候補routingを保ち、取得準備用の保持情報だけを失効させる
@@ -460,7 +462,8 @@ private:
 		PreparationAcquireFunction acquireForInspection ;
 		/// 同じ取得対象の監査表示。未接続は空callback
 		std::function<std::optional<OfficialPreparationAuditReport>(
-			ScanSessionId, std::wstring_view, const PreparationCancellation &)>
+			ScanSessionId, std::wstring_view, const PreparationCancellation &,
+			std::span<const std::wstring>)>
 			preparationAuditReport ;
 		/// 前回観測と現在環境のworker内設定
 		std::function<void( std::span<const LocalOfficialReleaseObservation>,

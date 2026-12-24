@@ -2,7 +2,7 @@
 /**
  * @file install_diagnostic_tests.cpp
  * @brief WUA取得段階と復元最終guardの匿名投影をfakeで確認します
- * @version 01.00.12
+ * @version 01.02.00
  * @date 2026/11/12
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -32,6 +32,8 @@
  * Ver.01.00.10 Shunji Ogawa  2026/11/14  導入後の推奨表示から処理済み対象だけを除外
  * Ver.01.00.11 Shunji Ogawa  2026/11/15  既存temp親の所有一意leafへfixtureを限定しcwd依存を除去
  * Ver.01.00.12 Shunji Ogawa  2026/12/05  匿名診断の改訂値を現行仕様と照合
+ * Ver.01.01.00 Shunji Ogawa  2026/12/24  保護の段階別欠測を再照会にも適用
+ * Ver.01.02.00 Shunji Ogawa  2026/12/24  音声関連機能の維持と欠測を架空識別子だけで検証
  * </pre>
  * @note 新規fixtureと完全fakeだけを使い、実WUA/driver/復元/設定へ作用しません
  * @see docs/adr/0427-local-anonymous-scan-diagnostics.md
@@ -39,6 +41,8 @@
 //------------------------------------------------------------------------------
 
 #include "core/protected_install.h"
+#include "platform/driver_store_inf_transport_internal.h"
+#include <optional>
 #include "platform/windows_restore_point_service.h"
 #include "platform/local_scan_diagnostics.h"
 #include "platform/local_diagnostic_log.h"
@@ -146,8 +150,12 @@ std::unique_ptr<IRestorePointService> restore( const std::shared_ptr<RestoreStat
 	calls.points = [state]( auto &points) {	// 元番号/時刻はlogへ出しません
 		++state->lists ;
 		points.clear() ;
-		// 指定した一phaseだけで実在を欠かせます
-		if( state->lists != state->missing) {
+		// 指定した段階の全照会で返却番号を欠測させます
+		const unsigned phase = state->ends != 0U	 ? 3U
+							   : state->begins != 0U ? 2U
+													 : 1U ;	// 終了後、開始後、開始前を区別します
+		// 再照会でも指定段階の消失を維持します
+		if( phase != state->missing) {
 			points.push_back( {710001, 1999999900LL}) ;
 		}
 
@@ -537,6 +545,16 @@ int main()
 		check( base.parent_path() == parent && fs::create_directory( base)) ;
 		projections( base) ;
 		guardMatrix() ;
+		const std::array				expected{std::wstring{L"child-a"},
+									 std::wstring{L"child-b"}} ;	// 元の二機能です
+		const std::vector<std::wstring> present{L"child-b", L"child-a",
+												L"added"} ;					// 順序の変更は許容します
+		const std::vector<std::wstring> replaced{L"child-a", L"added"} ;	// 別の子で補いません
+		check( driver_store_inf_detail::mediaChildrenPresent( expected, present)) ;
+		check( !driver_store_inf_detail::mediaChildrenPresent( expected, replaced)) ;
+		check( !driver_store_inf_detail::mediaChildrenPresent( expected, std::nullopt)) ;
+		check(
+			!driver_store_inf_detail::mediaChildrenPresent( expected, std::vector<std::wstring>{})) ;
 		// 共有temp親や既存leafを削除せず、新規所有したbaseだけを片付けます
 		check( base.parent_path() == parent && fs::remove_all( base) > 0) ;
 		std::printf(

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.28)
 
 project(
     DriverCrate
-    VERSION 1.0.35
+    VERSION 1.0.41
     DESCRIPTION "Torrent-free Windows driver update manager"
     LANGUAGES C CXX RC
 )
@@ -862,7 +862,7 @@ if(BUILD_TESTING)
     drivercrate_apply_linker_options(drivercrate_common_driver_content_tests)
     add_test(NAME drivercrate_common_driver_content_tests COMMAND drivercrate_common_driver_content_tests)
     foreach(drivercrate_ui_mode IN ITEMS close queue index binding multi unknown
-            components component-scope needs extension formats preparation refresh)
+            components component-scope needs extension formats preparation preparation-failure selection846 history-keys refresh)
         add_test(NAME drivercrate_metadata_ui_${drivercrate_ui_mode}_tests
             COMMAND drivercrate_metadata_ui_tests --run-ui-tests ${drivercrate_ui_mode})
         set_tests_properties(drivercrate_metadata_ui_${drivercrate_ui_mode}_tests PROPERTIES

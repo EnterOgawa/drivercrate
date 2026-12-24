@@ -2,7 +2,7 @@
 /**
  * @file signed_index_candidate_binding_internal.h
  * @brief 私有索引候補sessionの内部固定fixture接続を定義します
- * @version 01.07.01
+ * @version 01.08.00
  * @date 2026/10/12
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -33,6 +33,7 @@
  * Ver.01.06.00 Shunji Ogawa  2026/11/23  元規約への同意だけを照合する隔離試験入口を追加
  * Ver.01.07.00 Shunji Ogawa  2026/11/27  同一の署名配布形式で再照合する試験入口を追加
  * Ver.01.07.01 Shunji Ogawa  2026/11/28  取得前参照に同scanの表示時刻を渡す
+ * Ver.01.08.00 Shunji Ogawa  2026/12/24  一つの機器とINFに一致した複数参照を元選択で解決
  * </pre>
  *
  * @note Worker内だけで直列使用し、公開設定から取得権限を生成しません
@@ -45,7 +46,9 @@
 #include "platform/common_driver_package.h"
 #include "platform/official_driver_closure.h"
 #include <Windows.h>
+#include <algorithm>
 #include <chrono>
+#include <string>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -57,6 +60,38 @@ namespace drivercrate::provider_worker_index_detail {
 struct Services ;
 }
 namespace drivercrate::signed_index_candidate_binding_detail {
+//------------------------------------------------------------------------------
+/**
+ * @brief 同じ機器とINFに完全一致した複数参照を、承認時に選んだ一件だけに絞る
+ * @tparam Identity 参照位置から元候補IDを借用する関数型
+ * @param[in,out] matches 参照位置と関係位置の対。競合時は一意な元選択か空になる
+ * @param[in] intent 検査中だけ借用する照合済みの導入意図。検査単独では空
+ * @param[in] identity 同期呼出し中だけ元参照を参照する関数
+ * @return 一致が零件か一件、または競合を一意に解決できたとき真
+ */
+//------------------------------------------------------------------------------
+template <class Identity>
+[[nodiscard]] bool narrowInfReferences( std::vector<std::pair<std::size_t, std::size_t>> &matches,
+									   std::span<const std::wstring> intent, Identity identity)
+{
+	// 単独一致と一致なしの検査経路を保持する
+	if( matches.size() <= 1U) {
+		return true ;
+	}
+
+	// 表示名や一致した順序を候補の指定に使わない
+	std::erase_if( matches, [&]( const auto &entry) {
+		return std::ranges::find( intent, identity( entry.first)) == intent.end() ;
+	}) ;
+	// 複数選択や元選択なしでは一件も順位検査へ渡さない
+	if( matches.size() != 1U) {
+		matches.clear() ;
+		return false ;
+	}
+
+	return true ;
+}
+
 /** @brief 公式installer引継ぎの完全な低位Windows呼出し表です */
 struct InstallerNativeCalls {
 	/// 指定applicationと変更可能command bufferだけを実行します

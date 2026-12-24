@@ -2,7 +2,7 @@
 /**
  * @file driver_store_provider.h
  * @brief Driver Store provider定義
- * @version 01.46.00
+ * @version 01.47.00
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -88,6 +88,7 @@
  * Ver.01.44.00 Shunji Ogawa  2026/11/29  PCIフィルター追記の元認可と同じ端末の現在値を保持
  * Ver.01.45.00 Shunji Ogawa  2026/12/03  公式音声子の機器・順位・現用所有を読取り照合
  * Ver.01.46.00 Shunji Ogawa  2026/12/04  Store関連付けと親子を照合する選択検査を追加
+ * Ver.01.47.00 Shunji Ogawa  2026/12/24  同じ検索で確認した音声関連機能をworker内に保持
  * </pre>
  *
  * @note 現在のPnP deviceとlocal Driver Storeの互換driver providerを定義します。Hardware IDとdevice instance IDは
@@ -1382,6 +1383,14 @@ private:
 	std::unordered_map<std::wstring, std::wstring>	hardwareToDevice_ ;
 	/// Opaque device identityからSetupAPI再open用instance IDへ戻すworker内限定表
 	std::unordered_map<std::wstring, std::wstring>	deviceInstances_ ;
+	/// 検索した音声親のopaque identityから直下の機能の秘密instance群を引きます
+	std::unordered_map<std::wstring, std::vector<std::wstring>> mediaChildren_ ;
+	/**
+	 * @brief 検索時に確認した音声の子機器が同じ親の直下に残っているか確認します
+	 * @param[in] identity 同じ検索の機器識別子です
+	 * @return 元の親から消えた場合と再確認不能時は偽、対象外は真です
+	 */
+	[[nodiscard]] bool mediaChildStillPresent( const std::wstring &identity) const ;
 	/// Opaque tokenから秘密device状態とcandidate nodeへ解決する一scan限定表
 	std::unordered_map<std::uint64_t, OfficialInfInstallBindingRecord> officialInfInstallBindings_ ;
 	/// 元親の同期中だけ借用する一子proofです。外部へ公開しません

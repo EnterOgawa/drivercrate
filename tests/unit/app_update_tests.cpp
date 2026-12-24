@@ -2,7 +2,7 @@
 /**
  * @file app_update_tests.cpp
  * @brief App更新の版/JSON/worker/完全fake HTTPを確認します
- * @version 01.00.02
+ * @version 01.01.00
  * @date 2026/11/11
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -22,6 +22,7 @@
  * Ver.01.00.00 Shunji Ogawa  2026/11/11  新規作成
  * Ver.01.00.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.00.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.01.00 Shunji Ogawa  2026/12/24  正式版APIの利用枠消費時に公式配布の更新情報を照合
  * </pre>
  * @note 実network・署名鍵・driver操作・Setup実行を行いません
  * @see docs/adr/0481-app-inno-setup-and-update-checks.md
@@ -325,6 +326,8 @@ struct Response {
 } ;
 /** @brief 全WinHTTPを非通信で置換する所有状態です */
 struct HttpState {
+	/// APIが匿名残数0を明示する例です
+	bool					  exhausted{} ;
 	/// 順に返す応答です
 	std::vector<Response>	  responses ;
 	/// 実送信数です
@@ -522,7 +525,12 @@ BOOL WINAPI query( HINTERNET handle, DWORD level, LPCWSTR name, LPVOID buffer, L
 
 	std::wstring value ;	// 対象headerだけです
 	// 必要な固定header以外を欠損として返します
-	if( kind == WINHTTP_QUERY_CONTENT_TYPE) {
+	if( kind == WINHTTP_QUERY_CUSTOM && name &&
+	   std::wstring_view( name) == L"X-RateLimit-Remaining" && active->exhausted) {
+		value = L"0" ;
+	}
+	// 通常の応答形式を返します
+	else if( kind == WINHTTP_QUERY_CONTENT_TYPE) {
 		value = response.mime ;
 	}
 	// 厳密なbody実長を宣言します
@@ -688,8 +696,33 @@ void http()
 	state.responses = {{302U, L"text/html", {}, L"https://github.com/EnterOgawa/drivercrate", {}}} ;
 	expect( get( state, result) != 0 && state.sends == 1U) ;
 	state			= {} ;
+	state.responses = {{403U, L"application/json", {}, {}, {}}} ;
+	expect( get( state, result) != 0 && state.sends == 1U) ;
+	state			= {} ;
+	state.exhausted = true ;
+	state.responses = {
+		{403U, L"application/json", {}, {}, {}},
+		{302U,
+		 L"text/html",
+		 {},
+		 L"https://github.com/EnterOgawa/drivercrate/releases/download/v1.0.5/DriverCrate-update.json",
+		 {}},
+		{302U, L"text/html", {}, L"https://release-assets.githubusercontent.com/example", {}},
+		{200U, L"application/octet-stream", metadata( release), {}, {}}} ;
+	expect( get( state, result) == 0 && state.sends == 4U && result.metadata == metadata( release)) ;
+	state.sends = 0U ;
+	state.responses[1].location =
+		L"https://github.com/EnterOgawa/drivercrate/releases/download/v1.0.6/DriverCrate-update.json" ;
+	expect( get( state, result) != 0 && result.metadata.empty() && state.sends == 4U) ;
+	state.sends = 0U ;
+	state.responses[1].location =
+		L"https://github.com/other/drivercrate/releases/download/v1.0.5/DriverCrate-update.json" ;
+	expect( get( state, result) != 0 && state.sends == 2U) ;
+	state			= {} ;
+	state.exhausted = true ;
 	state.responses = {{429U, L"application/json", {}, {}, L"120"}} ;
-	expect( get( state, result) != 0 && result.status == 429U && result.retryAfterSeconds == 120U) ;
+	expect( get( state, result) != 0 && result.status == 429U && result.retryAfterSeconds == 120U &&
+		   state.sends == 1U) ;
 	state			= {} ;
 	state.responses = {{200U, L"text/html", "<html/>", {}, {}}} ;
 	expect( get( state, result) != 0 && result.metadata.empty()) ;

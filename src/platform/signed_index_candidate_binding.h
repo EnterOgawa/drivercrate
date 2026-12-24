@@ -2,7 +2,7 @@
 /**
  * @file signed_index_candidate_binding.h
  * @brief 元認証recordと実取得閉包から候補と指定導入routeを私有保持します
- * @version 01.25.00
+ * @version 01.26.00
  * @date 2026/10/12
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -50,6 +50,7 @@
  * Ver.01.23.00 Shunji Ogawa  2026/11/30  表示から集約した公式Catalog取得対象を通信前に拒否
  * Ver.01.24.00 Shunji Ogawa  2026/12/03  公式Catalog音声子の非実行内容を元取得に保持
  * Ver.01.25.00 Shunji Ogawa  2026/12/03  音声子の元作用検査の診断を保持
+ * Ver.01.26.00 Shunji Ogawa  2026/12/24  同一機器とINFに重なる参照を元選択だけに限定
  * </pre>
  *
  * @note Worker内だけで直列使用し、公開設定から取得権限を生成しません
@@ -386,13 +387,15 @@ private:
 	 * @param[in] targetIdentity 元取得target
 	 * @param[in] displayed 同scan既表示行
 	 * @param[in] cancellation 検査後の候補発行も停止する同取得操作の取消しです
+	 * @param[in] intent 同じ操作の元選択。複数の参照が一致したときだけ同期照合する
 	 * @return 当該取得成功を保持する有限report。別targetでは空です
 	 */
 	[[nodiscard]] std::optional<OfficialPreparationAuditReport> auditPreparedRecord(
 		SignedIndexScanSession &owner, DriverStoreProvider &store,
 		const provider_worker_index_detail::Services &services, std::wstring_view targetIdentity,
 		std::span<const UpdateCandidate> displayed,
-		const PreparationCancellation	&cancellation = {}) ;
+		const PreparationCancellation	&cancellation = {},
+		std::span<const std::wstring>	 intent		  = {}) ;
 	/**
 	 * @brief WiXの同じ元機器一台に、元規約への同意を要する単一起動候補を発行します
 	 * @param[in,out] owner 元取得と索引の所有者です

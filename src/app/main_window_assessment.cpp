@@ -2,7 +2,7 @@
 /**
  * @file main_window_assessment.cpp
  * @brief Device観測と全候補の詳細表示・一候補の明示選択
- * @version 01.27.00
+ * @version 01.28.00
  * @date 2026/09/15
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -52,6 +52,7 @@
  * Ver.01.25.00 Shunji Ogawa  2026/11/29  ASUS公式ZIPの内容検査を候補詳細から案内
  * Ver.01.26.00 Shunji Ogawa  2026/11/29  端末適合性の検査結果を詳細の要約に表示
  * Ver.01.27.00 Shunji Ogawa  2026/12/03  音声コンポーネントの確認状態と現用設定を候補詳細に表示
+ * Ver.01.28.00 Shunji Ogawa  2026/12/24  推奨表示から同じ機器の旧版を明示選択できるように変更
  * </pre>
  *
  * @note UI thread限定。固定理由と診断だけを表示し、取得・導入・同意を実行しない
@@ -1358,10 +1359,17 @@ bool MainWindow::showSelectedCandidateDetails()
 			}
 		}
 
-		entry.selectable = controller_.state() == ApplicationState::SCAN_READY &&
-						   controller_.scanPurpose() == ScanPurpose::STANDARD && session != 0U &&
-						   isSelectableCandidate( candidate) &&
-						   (!showRecommendedOnly_ || visibleInRecommendedFilter( candidate)) ;
+		// 推奨表示からでも同じ機器の旧版を本人が指定できるようにする
+		const bool older =
+			candidate.action == DriverAction::DOWNGRADE ||
+			(!candidate.installable && !candidate.preparationTargetIdentity.empty() &&
+			 classifyPendingReferenceVersion( candidate, candidates_, session) ==
+				 PendingReferenceVersion::OLDER) ;
+		entry.selectable =
+			controller_.state() == ApplicationState::SCAN_READY &&
+			controller_.scanPurpose() == ScanPurpose::STANDARD && session != 0U &&
+			isSelectableCandidate( candidate) &&
+			(!showRecommendedOnly_ || visibleInRecommendedFilter( candidate) || older) ;
 		const auto *inspection = inspectionTargetFor( candidate) ;	// 導入選択とは別の現計画です
 		// 検査を許す行だけに、他候補への差替えを拒む元識別子と方式を写します
 		if( inspection) {
@@ -1502,8 +1510,8 @@ bool MainWindow::showSelectedCandidateDetails()
 		}
 
 		// 推奨filterの影響は元の選択条件と区別して付記します
-		if( !candidate.current && showRecommendedOnly_ && isSelectableCandidate( candidate) &&
-		   !visibleInRecommendedFilter( candidate)) {
+		if( !candidate.current && showRecommendedOnly_ && !entry.selectable &&
+		   isSelectableCandidate( candidate) && !visibleInRecommendedFilter( candidate)) {
 			explanation += L" " + loadString( IDS_DETAIL_TIP_FILTERED) ;
 		}
 
@@ -1862,6 +1870,13 @@ bool MainWindow::showSelectedCandidateDetails()
 			}
 			// 通常の候補選択で、選択可能と判定した行を対象デバイスの選択へ反映します
 			else if( choice.selectable) {
+				// 明示された旧版が主画面から消えないように全候補表示と同期する
+				if( showRecommendedOnly_ && !visibleInRecommendedFilter( candidate) &&
+				   isSelectableCandidate( candidate) && canChangeRecommendedFilter()) {
+					SendMessageW( recommendedOnlyCheckbox_, BM_SETCHECK, BST_UNCHECKED, 0) ;
+					handleRecommendedFilterChange() ;
+				}
+
 				static_cast<void>( selectDeviceCandidate( choice.candidateIndex)) ;
 			}
 		}

@@ -2,7 +2,7 @@
 /**
  * @file signed_index_candidate_binding.cpp
  * @brief 索引の私有取得根拠とWindows指定bindingを原子的候補へ接続します
- * @version 01.62.00
+ * @version 01.64.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -101,6 +101,8 @@
  * Ver.01.60.00 Shunji Ogawa  2026/12/03  公式音声子の同一候補へ端末適合と共有設定の診断を返す
  * Ver.01.61.00 Shunji Ogawa  2026/12/04  同版のDriverVer日付を元参照と実Windows候補に結合
  * Ver.01.62.00 Shunji Ogawa  2026/12/04  作用を確認した元端末とStore関連付けの導入資格を結合
+ * Ver.01.63.00 Shunji Ogawa  2026/12/24  同一機器とINFに重なる参照を元選択だけに限定
+ * Ver.01.64.00 Shunji Ogawa  2026/12/24  先行更新で親との関係を失った音声機能への導入を停止
  * </pre>
  *
  * @note Worker内だけで直列使用し、公開設定から取得権限を生成しません
@@ -3225,6 +3227,7 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
  * @param[in] targetIdentity 元取得target
  * @param[in] displayed 同scan既表示行
  * @param[in] cancellation 検査後の候補発行も停止する同取得操作の取消しです
+ * @param[in] intent 同じ操作の元選択。複数の参照が一致したときだけ同期照合する
  * @return 当該取得成功を保持する有限report。別targetでは空です
  */
 //------------------------------------------------------------------------------
@@ -3233,7 +3236,8 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 						const provider_worker_index_detail::Services &services,
 						const std::wstring_view						  targetIdentity,
 						const std::span<const UpdateCandidate>		  displayed,
-						const PreparationCancellation				 &cancellation)
+						const PreparationCancellation				 &cancellation,
+						std::span<const std::wstring>				  intent)
 {
 	const auto found = std::find_if( records_.begin(), records_.end(), [&]( const auto &record) {
 		return record.task.target.identity == targetIdentity ;
@@ -3258,6 +3262,8 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 			? records_[*record.ownedBodyRecordIndex]
 			: record ;										// reverifyRecordで直接ownerを検証します
 	OfficialPreparationAuditReport report ;					// 非機密reportだけを本体へ渡します
+	std::set<std::size_t>		   alternateReferences ;	// 同じINFに一致したが元選択ではない参照
+
 	std::set<std::size_t>		   applicableReferences ;	// 当該取得で完全な順位監査に合格した元参照
 	std::set<std::size_t>		   inboxNullReferences ;	// 同じ端末と元署名で委譲が確認できた元参照
 	bool observedStorageDelegation{} ;						// ストレージ委譲を端末ごとに照会したか
@@ -3574,6 +3580,23 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 					   }
 				   }
 
+				   // 同じINFの別参照に合格を転記しないため、競合した参照位置を保存する
+				   if( matchingReferences.size() > 1U) {
+					   // 別のINFで独立に合格した参照は最終表示で区別する
+					   for( const auto &match : matchingReferences) {
+						   alternateReferences.insert( match.first) ;
+					   }
+				   }
+
+				   // 同じ機器とINFの一回の検査から複数の適合や導入権限を発行しない
+				   if( !signed_index_candidate_binding_detail::narrowInfReferences(
+						  matchingReferences, intent,
+						  [&]( const std::size_t index) -> std::wstring_view {
+							  return references_[index].candidate.identity ;
+						  })) {
+					   return static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_DUP_NAME)) ;
+				   }
+
 				   // 同tupleの元recordがないINFではWindows rank/tokenを発行しません
 				   if( matchingReferences.empty()) {
 					   return NativeError{} ;
@@ -3719,7 +3742,7 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 					   }
 				   }
 
-				   // 同INFへ完全一致した全recordを保持し、別recordへ結果を再割当てしません
+				   // 同INFで確定した一件にだけ順位を結び、別参照へ結果を転用しない
 				   for( const auto &[referenceIndex, relationIndex] : matchingReferences) {
 					   Pair pair ;	// 元HRESULTとoptional rankを件数から推測しません
 					   pair.recordIndex	   = recordIndex ;
@@ -4447,10 +4470,14 @@ std::optional<OfficialPreparationAuditReport> SignedIndexCandidateBindingSession
 				applicability = CandidateAuditGateState::INBOX_NULL_DRIVER ;
 			}
 			// 混在する空サービスや未確認の端末へ別端末の適合結果を転用しません
-			else if( (includesDeclarativeClass || record.scopedInspection ||
-					 observedStorageDelegation) &&
-					applicability == CandidateAuditGateState::PASSED &&
-					!applicableReferences.contains( index)) {
+			// 同じ機器でも別参照に対する順位の成功を適用または不適用の根拠にしない
+			else if( alternateReferences.contains( index) && !applicableReferences.contains( index) &&
+					applicability == CandidateAuditGateState::PASSED) {
+				applicability = CandidateAuditGateState::PENDING ;
+			} else if( (includesDeclarativeClass || record.scopedInspection ||
+					   observedStorageDelegation) &&
+					  applicability == CandidateAuditGateState::PASSED &&
+					  !applicableReferences.contains( index)) {
 				applicability = report.applicabilityError == 0U && report.failedPairCount == 0U
 									? CandidateAuditGateState::REJECTED
 									: CandidateAuditGateState::PENDING ;
@@ -4937,8 +4964,12 @@ InstallResult SignedIndexCandidateBindingSession::executeBoundInstall(
 
 		// 各対象の元エラーを後段の導入結果へ反映します
 		NativeError error{} ;
-		// WiXの元規約と取得票を同じ単一起動の指定INFだけに結びます
-		if( record.wixInspection) {
+		// 先に適用した親ドライバーで消失した子を元選択のまま導入しません
+		if( !store.mediaChildStillPresent( route.deviceIdentity)) {
+			error = static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_DEVICE_NOT_CONNECTED)) ;
+		}
+		// 元の親子関係が残る場合だけ取得時の検証を継続します
+		else if( record.wixInspection) {
 			const auto authorize = [&]() {
 				return reverifyRecordBinding( owner, record, services) ;
 			} ; // 同期の登録・適用直前まで、元取得の所有権と同意表示を保ちます

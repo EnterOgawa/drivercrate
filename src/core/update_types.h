@@ -2,7 +2,7 @@
 /**
  * @file update_types.h
  * @brief Driver update共通値型定義
- * @version 01.32.00
+ * @version 01.33.00
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -98,6 +98,7 @@
  * Ver.01.30.00 Shunji Ogawa  2026/11/29  Windows同梱版からの切替確認と検査結果を表示値に追加
  * Ver.01.31.00 Shunji Ogawa  2026/12/03  音声子の適合確認段階と現用サービス設定を表示値に追加
  * Ver.01.32.00 Shunji Ogawa  2026/12/03  格納済み互換新版の表示値を追加
+ * Ver.01.33.00 Shunji Ogawa  2026/12/24  関連する音声機能の検索時と導入後の確認状態を追加
  * </pre>
  *
  * @note Provider、状態管理、およびUI間で交換する値型を定義します。Windows固有型を公開せず、unit testからも利用できる構成とします
@@ -901,6 +902,8 @@ struct UpdateCandidate {
 	std::wstring								 inspectionTargetIdentity ;
 	/// 原規約を要する発行済みWiX候補に対応する同スキャンの元検査行です。同意を表しません
 	std::wstring								 wixInspectionSourceIdentity ;
+	/// 現在行の直下に音声効果またはソフトウェア機能が存在した場合のみ真です
+	bool										 hasMediaChildren{} ;
 } ;
 
 /**
@@ -1223,6 +1226,8 @@ struct PostInstallDeviceObservation {
 	NativeError		  error{} ;
 	/// 実指定導入したprivate INF/provider/版と事後現在driverが一致した読取事実です
 	bool			  selectedTargetMatched{} ;
+	/// 元の音声関連機能が一件以上再確認できなかった場合だけ真です
+	bool			  mediaChildrenUnverified{} ;
 } ;
 
 /** @brief 復元保護の取得事実であり、新規作成と再利用を区別します */

@@ -2,7 +2,7 @@
 /**
  * @file resource.h
  * @brief DriverCrateリソースID定義
- * @version 01.54.00
+ * @version 01.56.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -132,6 +132,8 @@
  * Ver.01.52.01 Shunji Ogawa  2026/12/03  導入結果に付記する再起動案内の表示IDを定義
  * Ver.01.53.00 Shunji Ogawa  2026/12/03  音声子の候補詳細に保留理由と共有設定の案内を追加
  * Ver.01.54.00 Shunji Ogawa  2026/12/03  格納済み更新の候補版と件数の文字列IDを追加
+ * Ver.01.55.00 Shunji Ogawa  2026/12/24  準備できない更新の一覧と除外操作の識別子を追加
+ * Ver.01.56.00 Shunji Ogawa  2026/12/24  音声機能の事前注意と復旧案内を追加
  * </pre>
  *
  * @note Win32 control、icon、および日本語文字列のresource IDを定義します
@@ -145,7 +147,26 @@
 #define IDC_INSTALL_TERMS_NOTE 2301
 // 原規約の閲覧だけを行い、同意操作を持たないdialogです
 #define IDD_INSTALL_TERMS 2302
-#define IDD_WIX_TERMS 2303	// 元の検査済み規約を閲覧するだけの画面
+#define IDD_PREP_ISSUES 2304			// 準備未成立の一覧
+#define IDC_PREP_ISSUES 2305			// 対象と理由のリスト
+#define IDC_PREP_SUMMARY 2306			// 今回の未成立件数
+#define IDS_PREP_ISSUE_DEVICE 1571		// 機器名の列見出し
+#define IDS_PREP_ISSUE_WHY 1572			// 理由の列見出し
+#define IDS_PREP_ISSUE_CODE 1573		// 診断コードの列見出し
+#define IDS_PREP_ISSUE_CONTENT 1574		// 配布内容の検査失敗
+#define IDS_PREP_ISSUE_RANK 1575		// Windowsの順位確認失敗
+#define IDS_PREP_ISSUE_APPLY 1576		// 機器への適用性未確認
+#define IDS_PREP_ISSUE_COM 1577			// INFのCOM登録情報未確認
+#define IDS_PREP_ISSUE_PLAN 1578		// 必須構成の未確認
+#define IDS_PREP_ISSUE_UNKNOWN 1579		// 原因を特定できない場合の案内
+#define IDS_PREP_ISSUE_MULTIPLE 1580	// 複数候補の選択案内
+#define IDS_PREP_ISSUE_OLDER 1581		// 旧版の確認案内
+#define IDS_PREP_ISSUE_STOP 1582		// 準備中止の件数
+#define IDS_PREP_ISSUE_READY 1583		// 除外後の操作案内
+#define IDS_PREP_ISSUE_MISSING 1584		// 配布ファイルの欠落
+#define IDS_PREP_ISSUE_TITLE 1585		// 未成立件数の案内
+#define IDS_PREP_ISSUE_ACTION 1586		// 問題項目の除外操作
+#define IDD_WIX_TERMS 2303				// 元の検査済み規約を閲覧するだけの画面
 // 規約が必要な元選択への明示実行文言です
 #define IDS_INSTALL_TERMS_BUTTON 1492
 // 同意・導入を行わない全文閲覧buttonです
@@ -1098,3 +1119,7 @@
 #define IDS_DRIVER_STORE_UPDATE_VERSION 9122
 // 格納版を案内した機器数の検索結果
 #define IDS_STATUS_DRIVER_STORE_UPDATE_COUNT 9123
+// 元の音声機能が利用できなくなる可能性を示します
+#define IDS_MEDIA_CHILD_WARNING 9124
+// 更新後の関連機能の再確認を案内します
+#define IDS_MEDIA_CHILD_RECOVERY 9125

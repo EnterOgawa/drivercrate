@@ -2,7 +2,7 @@
 /**
  * @file windows_restore_point_service.cpp
  * @brief Windows復元ポイントサービス実装
- * @version 01.01.02
+ * @version 01.02.00
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -32,6 +32,7 @@
  * Ver.01.01.00 Shunji Ogawa  2026/11/10  最新実確認の選択表示と日内復元保護の実在再利用を接続
  * Ver.01.01.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.01.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
+ * Ver.01.02.00 Shunji Ogawa  2026/12/24  復元開始直後の番号欠測だけを同一期限で再照会
  * </pre>
  *
  * @note MicrosoftのSystem Restore契約に従いCOM securityを初期化し、SrClient.dllのSRSetRestorePointWを動的に呼び出します
@@ -282,10 +283,12 @@ using SrSetRestorePointFunction = BOOL( WINAPI *)( PRESTOREPOINTINFOW, PSTATEMGR
 /**
  * @brief SystemRestore一覧だけを有限read-only照会します
  * @param[out] points 元sequence/CreationTimeだけです
+ * @param[in] deadline 列挙終了の単調時計期限です
  * @return 原HRESULTです
  */
 //------------------------------------------------------------------------------
-[[nodiscard]] NativeError readRestorePoints( std::vector<restore_point_detail::Point> &points)
+[[nodiscard]] NativeError readRestorePoints( std::vector<restore_point_detail::Point> &points,
+											ULONGLONG								  deadline)
 {
 	points.clear() ;
 	Microsoft::WRL::ComPtr<IWbemLocator> locator ;	// 同worker apartmentだけです
@@ -340,7 +343,6 @@ using SrSetRestorePointFunction = BOOL( WINAPI *)( PRESTOREPOINTINFOW, PSTATEMGR
 		return static_cast<NativeError>( error) ;
 	}
 
-	const auto deadline = GetTickCount64() + 10000ULL ;	// 列挙全体を10秒に制限します
 	// Windows一覧は元1024件と全体期限の内側だけを読みます
 	for( std::size_t index = 0; index <= 1024U; ++index) {
 		Microsoft::WRL::ComPtr<IWbemClassObject> row ;						// 一pointだけの所有です
@@ -538,9 +540,11 @@ WindowsRestorePointService::WindowsRestorePointService() noexcept
 	setRestorePoint_ = reinterpret_cast<SrSetRestorePointFunction>( procedure) ;
 	try {
 		calls_.clock  = readRestoreClock ;
-		calls_.points = readRestorePoints ;
-		calls_.begin  = [this]( auto description) { return nativeBegin( description) ; } ;
-		calls_.end	  = [this]( auto sequence) { return nativeEnd( sequence) ; } ;
+		calls_.points = []( auto &points) {
+			return readRestorePoints( points, GetTickCount64() + 10000ULL) ;
+		} ;
+		calls_.begin = [this]( auto description) { return nativeBegin( description) ; } ;
+		calls_.end	 = [this]( auto sequence) { return nativeEnd( sequence) ; } ;
 		auto store =
 			std::make_shared<OfficialReleaseObservationStore>() ;	// 固定ProgramData用途だけです
 		calls_.lock		= [store]( auto &lease) { return store->lockDailyRestoreMemo( lease) ; } ;
@@ -768,7 +772,23 @@ RestorePointOperationResult WindowsRestorePointService::begin(
 		activeSequence_			   = result.sequenceNumber ;
 		protection_.sequenceNumber = result.sequenceNumber ;
 		std::vector<restore_point_detail::Point> after ;	// API TRUEからpoint存在を推測しません
-		error				   = calls_.points( after) ;
+		const auto deadline = GetTickCount64() + 10000ULL ;	// 再照会にも同じ列挙期限を使用します
+		error				= calls_.points( after) ;
+		// 正常に列挙できても返却番号がまだない場合だけ、作成や導入を繰り返さず再照会します
+		if( error == 0 &&
+		   std::ranges::find( after, result.sequenceNumber,
+							 &restore_point_detail::Point::sequenceNumber) == after.end() &&
+		   calls_.clock().utc >= now.utc && GetTickCount64() + 750ULL < deadline) {
+			after.clear() ;
+			// 実機ではworkerだけで反映を待ち、試験では架空の一覧を即座に進めます
+			if( setRestorePoint_ != nullptr) {
+				Sleep( 750U) ;
+				error = readRestorePoints( after, deadline) ;
+			} else {
+				error = calls_.points( after) ;
+			}
+		}
+
 		const auto observedNow = calls_.clock() ;	// BEGIN後の実観測時刻で未来値を判定します
 		const auto point =
 			std::ranges::find( after, result.sequenceNumber,

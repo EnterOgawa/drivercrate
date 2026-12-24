@@ -2,7 +2,7 @@
 /**
  * @file protected_install_tests.cpp
  * @brief 復元ポイント保護付きinstall単体試験実装
- * @version 01.01.04
+ * @version 01.02.00
  * @date 2026/09/01
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -34,6 +34,7 @@
  * Ver.01.01.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.01.03 Shunji Ogawa  2026/11/12  導入前保護失敗に結合した一回の明示復元なし続行を接続
  * Ver.01.01.04 Shunji Ogawa  2026/11/14  日次memo試験を既存temp親の新規一意leafへ限定
+ * Ver.01.02.00 Shunji Ogawa  2026/12/24  作成直後の一覧反映遅延と継続欠測を検証
  * </pre>
  *
  * @note fake Providerとfake復元ポイントサービスだけを使用します。SRSetRestorePointW、download、driver installは呼び出しません
@@ -684,8 +685,8 @@ void testDailyRestoreBoundaries( TestContext &context)
 							   result.restorePointCompletion.outcome == OutcomeCode::SUCCESS) ;
 	}
 
-	// 固定16条件を全て独立したfake状態で確認します
-	for( unsigned variant = 0; variant < 16U; ++variant) {
+	// 固定17条件を全て独立したfake状態で確認します
+	for( unsigned variant = 0; variant < 17U; ++variant) {
 		auto	   state	  = std::make_shared<DailyRestoreFixture>() ;	// 各ケースで独立所有します
 		auto	   calls	  = dailyRestoreCalls( state) ;					// 常に完全fakeです
 		const auto denied	  = static_cast<NativeError>( 0x80070005U) ;	// 固定拒否です
@@ -803,6 +804,15 @@ void testDailyRestoreBoundaries( TestContext &context)
 				} ;
 				break ;
 
+			case 16:	// 最初の作成後照会だけ返却番号が未反映です
+				calls.points = [state]( auto &points) {
+					++state->queries ;
+					points = state->queries == 2U ? std::vector<restore_point_detail::Point>{}
+												  : state->points ;
+					return NativeError{} ;
+				} ;
+				break ;
+
 			case 15:	// Windows一覧自体が読めなければ保護未成立です
 				calls.points = [state, denied]( auto &points) {
 					++state->queries ;
@@ -826,7 +836,12 @@ void testDailyRestoreBoundaries( TestContext &context)
 													  L"fixture") ;	// 元製品経路です
 		const bool expected = variant <= 5U || variant == 10U || variant == 13U ||
 							  // 保護が成立する固定集合です
-							  variant == 14U ;
+							  variant == 14U || variant == 16U ;
+		// 欠測の継続と解消の双方で事前、開始後二回、終了後の計四回だけ照会します
+		if( variant == 7U || variant == 16U) {
+			DRIVERCRATE_EXPECT( context, state->queries == 4U) ;
+		}
+
 		DRIVERCRATE_EXPECT( context, result.succeeded == expected) ;
 		const unsigned providers =
 			expected || variant == 8U ? 1U : 0U ;	// END失敗でも実個別結果は保持します

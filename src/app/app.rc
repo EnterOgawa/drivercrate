@@ -2,7 +2,7 @@
 /**
  * @file app.rc
  * @brief DriverCrate Windows resource定義
- * @version 01.54.00
+ * @version 01.58.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -138,6 +138,10 @@
  * Ver.01.52.01 Shunji Ogawa  2026/12/03  導入結果に付記する再起動案内を追加
  * Ver.01.53.00 Shunji Ogawa  2026/12/03  音声子の候補詳細に保留理由と共有設定を表示
  * Ver.01.54.00 Shunji Ogawa  2026/12/03  格納済み更新の候補版と件数の表示を追加
+ * Ver.01.55.00 Shunji Ogawa  2026/12/24  準備できなかった機器と理由を一覧で確認して除外する画面を追加
+ * Ver.01.56.00 Shunji Ogawa  2026/12/24  復元ポイント一覧の確認失敗と再検索の案内を明確化
+ * Ver.01.57.00 Shunji Ogawa  2026/12/24  成功時も再起動要求を結果の先頭に表示
+ * Ver.01.58.00 Shunji Ogawa  2026/12/24  音声機能を伴う更新の事前確認と復旧案内を追加
  * </pre>
  *
  * @note Application icon、executable version、manifest、および日本語UI文字列を定義します
@@ -156,6 +160,20 @@
 // Icon resource定義
 //------------------------------------------------------------------------------
 IDI_DRIVERCRATE ICON "assets\\drivercrate.ico"
+
+// 準備できなかった対象だけを表示し、除外後も主画面で利用者の確認を待つ
+IDD_PREP_ISSUES DIALOGEX 0, 0, 540, 220
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "準備できなかった更新"
+FONT 9, "Segoe UI"
+BEGIN
+	LTEXT "", IDC_PREP_SUMMARY, 10, 10, 520, 16
+	CONTROL "準備できなかった更新", IDC_PREP_ISSUES, "SysListView32",
+		WS_BORDER | WS_TABSTOP | WS_VSCROLL | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, 10, 28, 520, 140
+	LTEXT "問題のある項目を外すと、準備できた更新だけが選択されます。", -1, 10, 174, 520, 14
+	PUSHBUTTON "", IDRETRY, 263, 193, 180, 18
+	DEFPUSHBUTTON "閉じる(&C)", IDCANCEL, 450, 193, 80, 18
+END
 
 // 主画面で案内した規約を任意閲覧するだけで、同意・取得commandを持ちません
 IDD_INSTALL_TERMS DIALOGEX 0, 0, 560, 380
@@ -300,6 +318,22 @@ BEGIN
 	IDS_DEVICE_ACQUIRE_VERIFY "取得して確認"
 	IDS_DEVICE_DETAIL_PREPARATION_REPORT "取得・検査結果（全体）"
 	IDS_DEVICE_DETAIL_PREPARATION_SCOPE "今回の検索・取得全体の結果です。このデバイスだけの検査結果ではありません。"
+	IDS_PREP_ISSUE_DEVICE "デバイス"
+	IDS_PREP_ISSUE_WHY "準備できなかった理由"
+	IDS_PREP_ISSUE_CODE "診断コード"
+	IDS_PREP_ISSUE_CONTENT "配布ファイルの内容を確認できませんでした"
+	IDS_PREP_ISSUE_RANK "現在のドライバーとの優先順位を確認できませんでした"
+	IDS_PREP_ISSUE_APPLY "この機器に適用できることを確認できませんでした"
+	IDS_PREP_ISSUE_COM "必要なINFのCOM登録情報を確認できませんでした"
+	IDS_PREP_ISSUE_PLAN "インストールに必要な構成を確認できませんでした"
+	IDS_PREP_ISSUE_UNKNOWN "インストールできる候補を確認できませんでした"
+	IDS_PREP_ISSUE_MULTIPLE "候補が複数あります。詳細で選択してください"
+	IDS_PREP_ISSUE_OLDER "現在より古い版です。詳細で確認してください"
+	IDS_PREP_ISSUE_STOP "%1 件を準備できなかったため、インストールを開始していません。"
+	IDS_PREP_ISSUE_READY "準備できた %1 件を選択しました。内容を確認してインストールしてください。"
+	IDS_PREP_ISSUE_MISSING "配布先にファイルが見つかりませんでした"
+	IDS_PREP_ISSUE_TITLE "%1 件を準備できませんでした。まだインストールしていません。"
+	IDS_PREP_ISSUE_ACTION "問題のある項目を外す（残り %1 件）(&R)"
 	IDS_INSTALL_PREPARATION_NOT_READY "導入条件が未成立の対象があるため、インストールを開始していません。詳細で理由を確認してください。"
 	IDS_INSTALL_PREPARATION_BINDING_REJECTED "準備結果を元の選択対象へ安全に照合できなかったため、インストールを開始していません。詳細で理由を確認してください。"
 	IDS_PREPARATION_DISPLAY_READONLY "前回選択した候補（閲覧専用・再検索が必要）"
@@ -494,7 +528,7 @@ BEGIN
 	IDS_CONFIRM_PREFIX            "次の %1 件をダウンロードしてインストールします。\r\n\r\n"
 	IDS_CONFIRM_SUFFIX            "\r\n続行前にWindowsの復元ポイントを作成します。失敗時はインストールしません。更新の使用許諾に同意し、処理中は電源を切らないでください。続行しますか？"
 	IDS_RESULT_SUCCESS            "選択したドライバー更新をインストールしました。"
-	IDS_RESULT_SUCCESS_REBOOT     "選択したドライバー更新をインストールしました。完了にはWindowsの再起動が必要です。"
+	IDS_RESULT_SUCCESS_REBOOT     "Windowsの再起動が必要です。\r\n\r\n選択したドライバー更新をインストールしました。"
 	IDS_RESULT_FAILURE            "一部または全てのドライバー更新をインストールできませんでした。結果欄を確認してください。"
 	IDS_RESULT_REBOOT_REQUIRED    "Windowsの再起動が必要です。"
 	IDS_DETAIL_AUDIO_CONTENT "配布物の音声コンポーネントを確認できませんでした。"
@@ -832,6 +866,8 @@ BEGIN
 	IDS_ASUS_ZIP_INSPECTION_PROGRESS "ZIP内容検査の確定件数: %1"
 	IDS_ASUS_ZIP_PENDING_VERSION "%1（ZIP検査前）"
 	IDS_DRIVER_STORE_UPDATE_VERSION "%1（格納済み）"
+	IDS_MEDIA_CHILD_WARNING "音声ドライバーを更新すると、現在の音声効果や関連機能が使えなくなる場合があります。機能を維持するには「いいえ」を選び、音声ドライバーのチェックを外してください。"
+	IDS_MEDIA_CHILD_RECOVERY "更新前にあった音声関連機能をすべて確認できませんでした。Windowsを再起動して再検索し、機能が戻らない場合はPCまたはマザーボードメーカーの音声パッケージで修復してください。"
 	IDS_STATUS_DRIVER_STORE_UPDATE_COUNT "格納済みの更新 %1 件。"
 	IDS_ASUS_ZIP_RANK_APPLICABLE "ZIPの内容と、このデバイスへの適合性を確認しました。"
 	IDS_ASUS_ZIP_RANK_MISMATCH "ZIPの内容を確認しました。このデバイスに適合するドライバーは見つかりませんでした。"
@@ -863,7 +899,7 @@ STRINGTABLE
 BEGIN
  IDS_RESTORE_WINDOWS_SELECTED "Windowsが選んだ既存の復元ポイントを確認しました（番号: %1）。"
  IDS_RESTORE_DAY_REUSED "同日の復元ポイントを確認して再利用しました（番号: %1）。"
- IDS_RESTORE_VERIFICATION_ERROR "Windowsの復元ポイントを確認できませんでした。ドライバー処理結果とシステム保護を確認してください。\r\n\r\n"
+ IDS_RESTORE_VERIFICATION_ERROR "Windowsの一覧で復元ポイントを確認できませんでした。システムの保護が有効でも発生します。\r\n\r\n"
  IDS_RESTORE_MEMO_WARNING "同日の再利用情報を保持できませんでした。次の操作では保護を再確認します。"
  IDS_STATUS_VERIFYING_RESTORE "Windowsの復元ポイントを確認しています…"
  IDS_STATUS_REUSING_RESTORE "確認済みの復元ポイントを利用しています…"
@@ -887,7 +923,7 @@ END
 STRINGTABLE
 BEGIN
 	IDS_RESTORE_DISABLED_GUIDANCE "Windowsのシステム保護が無効、または関連サービスを開始できない可能性があります。\r\nスタートで「復元ポイントの作成」を検索し、「システムの保護」タブで対象ドライブの「構成」を確認してください。"
-	IDS_RESTORE_CONTINUE_WARNING "この操作では復元ポイントによる保護がありません。同じ選択対象のドライバーを導入します。\r\n設定を確認する場合は「中止」を選んでください。"
+	IDS_RESTORE_CONTINUE_WARNING "この操作では復元ポイントによる保護がありません。同じ選択対象のドライバーを導入します。\r\n保護を優先する場合は「中止」を選び、少し待ってから更新を再検索してください。"
 	IDS_RESTORE_CONTINUE_TITLE "復元ポイントなしで続行しますか？"
 	IDS_RESTORE_CONTINUATION_REJECTED "復元ポイントなしでの処理は、開始条件を再確認した結果、実行しませんでした。診断: "
 	IDS_RESTORE_CONTINUE_BUTTON "復元ポイントなしで続行"

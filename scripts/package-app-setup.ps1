@@ -142,5 +142,19 @@ $result = [ordered]@{
     setupSha256 = $sha; appSha256 = $pins[0].sourceSha256; profileSha256 = $pins[1].sourceSha256
     inputs = $pins; signing = $signing; output = $target; workspace = $workspace
 }
+# 署名済みの製品Setupから正式版確認用の公開情報だけを生成します
+if ($CodeSigning) {
+    $name = 'DriverCrateSetup-windows-x64.exe'
+    $update = [ordered]@{
+        tag_name = "v$version"; draft = $false; prerelease = $false
+        assets = @([ordered]@{
+            name = $name; state = 'uploaded'; size = (Get-Item -LiteralPath $target).Length
+            digest = "sha256:$sha"
+            browser_download_url = "https://github.com/EnterOgawa/drivercrate/releases/download/v$version/$name"
+        })
+    }
+    $result.updateMetadata = Join-Path $workspace 'DriverCrate-update.json'
+    [IO.File]::WriteAllText($result.updateMetadata, ($update | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+}
 [IO.File]::WriteAllText((Join-Path $workspace 'package-result.json'), ($result | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
 [pscustomobject]$result

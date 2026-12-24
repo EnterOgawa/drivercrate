@@ -2,7 +2,7 @@
 /**
  * @file official_http_client.cpp
  * @brief 公式配布元限定HTTP client実装
- * @version 01.47.00
+ * @version 01.48.00
  * @date 2026/09/23
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -96,6 +96,7 @@
  * Ver.01.45.01 Shunji Ogawa  2026/12/22  収集HTMLの媒体型を優先し受信待ちを90秒に調整
  * Ver.01.46.00 Shunji Ogawa  2026/12/23  収集HTMLの受信上限を短縮して他の系列へ進める
  * Ver.01.47.00 Shunji Ogawa  2026/12/23  収集ページとJSONの名前解決から受信までの各待機を短縮
+ * Ver.01.48.00 Shunji Ogawa  2026/12/24  正式版APIの利用枠消費時に公式配布の更新情報を照合
  * </pre>
  *
  * @note WinHTTP handleは本file内のRAII wrapperが所有します。Catalog cacheが破損した場合は破棄し、stale fallbackを行わず公式
@@ -6726,7 +6727,9 @@ NativeError OfficialHttpClient::getAppUpdateResource( const AppUpdateRelease		  
 	std::unordered_set<std::wstring> visited ;										// 循環を送信前に拒否します
 	std::vector<std::uint32_t>		 origins ;										// ルート検査の内部値です
 	const std::uint64_t maximum = metadata ? 256U * 1024U : release->sizeBytes ;	// 実byte上限です
-	// Metadataは一回、Setupは最大四redirectで終了します
+	bool				mirror{} ;													// 匿名APIの残数0だけが同じ正式版の添付情報へ進めます
+	std::optional<AppVersion> tag ;													// latestの転送先と本文の一致を要求します
+	// API一回と添付情報の三要求、またはSetupの最大四転送を元期限内に限定します
 	for( std::uint32_t hop{}; hop < 5U; ++hop) {
 		// DNS前にも取消しと元期限を確認します
 		if( control.checkpoint() != 0) {
@@ -6740,7 +6743,9 @@ NativeError OfficialHttpClient::getAppUpdateResource( const AppUpdateRelease		  
 			appendValidatedRouteUrl( url, hosts, visited, origins, parsed) ;
 		// 起点の固定用途とCDNへの一方向遷移を要求します
 		if( error != 0 || parsed.port != INTERNET_DEFAULT_HTTPS_PORT ||
-		   (metadata && (hop != 0U || parsed.host != hosts[0])) ||
+		   (metadata && !mirror && (hop != 0U || parsed.host != hosts[0])) ||
+		   (mirror && (hop <= 2U ? parsed.host != hosts[1]
+								 : (parsed.host != hosts[2] && parsed.host != hosts[3]))) ||
 		   (!metadata && ((hop == 0U && parsed.host != hosts[1]) ||
 						  (hop != 0U && parsed.host != hosts[2] && parsed.host != hosts[3])))) {
 			return error != 0 ? error : static_cast<NativeError>( E_ACCESSDENIED) ;
@@ -6758,9 +6763,20 @@ NativeError OfficialHttpClient::getAppUpdateResource( const AppUpdateRelease		  
 		InternetHandle connection( nullptr) ;	// このhopの所有connectionです
 		InternetHandle request( nullptr) ;		// このhopの所有requestです
 		DWORD		   status{} ;				// 実HTTP statusです
-		const std::function<void( HINTERNET, DWORD)> observer = [&result, &transport](
+		bool		   exhausted{} ;			// 同じ応答で利用枠の残数0を確認した場合だけ真です
+		const std::function<void( HINTERNET, DWORD)> observer = [&result, &transport, &exhausted](
 																   HINTERNET response, DWORD code) {
 			result.status = code ;
+			// 拒否時には要求の所有権が戻らないため応答の有効期間内に残数を読みます
+			if( code == 403U || code == 429U) {
+				wchar_t remaining[4]{} ;			// 単一の0だけを受けます
+				DWORD	size = sizeof( remaining) ;	// 終端込みの容量です
+				exhausted =
+					transport.queryHeaders( response, WINHTTP_QUERY_CUSTOM, L"X-RateLimit-Remaining",
+										   remaining, &size, nullptr) &&
+					size == sizeof( wchar_t) && remaining[0] == L'0' ;
+			}
+
 			CollectorHttpObservation wait ;	// 共通parserの待機数値だけを使います
 			collectorRetryAfter( response, transport, wait) ;
 			FILETIME now{} ;	// header観測時の現在UTCです
@@ -6786,15 +6802,24 @@ NativeError OfficialHttpClient::getAppUpdateResource( const AppUpdateRelease		  
 							   WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH, true, &control, nullptr,
 							   nullptr, nullptr, nullptr, &observer) ;
 		result.status = status ;
+		// 匿名APIの利用上限だけを区別し、通常の拒否や明示待機を再試行しません
+		if( metadata && hop == 0U && exhausted && result.retryAfterSeconds == 0U &&
+		   control.checkpoint() == 0) {
+			mirror = true ;
+			url =
+				L"https://github.com/EnterOgawa/drivercrate/releases/latest/download/DriverCrate-update.json" ;
+			continue ;
+		}
+
 		// HTTPの失敗と観測待機をそのまま返します
 		if( error != 0) {
 			return error ;
 		}
 
-		// 固定Setupだけのredirectを追います
+		// 固定添付情報とSetupの配布経路だけを追います
 		if( isRedirectStatus( status)) {
 			// APIの転送と上限超過を送信前に止めます
-			if( metadata || hop == 4U) {
+			if( (metadata && !mirror) || hop == 4U || (mirror && hop >= 3U)) {
 				return nativeErrorFromWin32( ERROR_WINHTTP_REDIRECT_FAILED) ;
 			}
 
@@ -6803,6 +6828,41 @@ NativeError OfficialHttpClient::getAppUpdateResource( const AppUpdateRelease		  
 			// 不正Locationから探索し直しません
 			if( error != 0) {
 				return error ;
+			}
+
+			// latestから同一repoの正規版への一回の転送だけを許可します
+			if( mirror && hop == 1U) {
+				// 同じ公開先の正式タグだけを対象とします
+				constexpr std::wstring_view PREFIX =
+					L"https://github.com/EnterOgawa/drivercrate/releases/download/v" ;
+				// 更新情報の名前は固定します
+				constexpr std::wstring_view SUFFIX = L"/DriverCrate-update.json" ;
+				// 別repoや別assetへの遷移を送信前に拒否します
+				if( !location.starts_with( PREFIX) || !location.ends_with( SUFFIX) ||
+				   location.size() <= PREFIX.size() + SUFFIX.size()) {
+					return E_ACCESSDENIED ;
+				}
+
+				const auto version =
+					location.substr( PREFIX.size(), location.size() - PREFIX.size() -
+													   // 正規表記の版だけです
+													   SUFFIX.size()) ;
+				// ASCII以外を縮小変換しません
+				if( version.find_first_not_of( L"0123456789.") != std::wstring::npos) {
+					return E_ACCESSDENIED ;
+				}
+
+				std::string ascii ;	// 数字と点に限定した版です
+				// 検査済みの文字だけを縮小します
+				for( const auto digit : version) {
+					ascii.push_back( static_cast<char>( digit)) ;
+				}
+
+				tag = parseAppVersion( ascii) ;
+				// 無効な版を新しい正式版にしません
+				if( !tag) {
+					return E_ACCESSDENIED ;
+				}
 			}
 
 			url = std::move( location) ;
@@ -6822,7 +6882,8 @@ NativeError OfficialHttpClient::getAppUpdateResource( const AppUpdateRelease		  
 		// HTTP成功だけでHTMLや未知圧縮を受理しません
 		if( status != HTTP_STATUS_OK || !mime || !encoding ||
 		   (!encoding->empty() && *encoding != L"identity") ||
-		   (metadata ? !matchesOfficialPayloadContentType( *mime, L"application/json")
+		   (metadata ? (!matchesOfficialPayloadContentType( *mime, L"application/json") &&
+						!(mirror && *mime == L"application/octet-stream"))
 					 : !binaryMime)) {
 			return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
 		}
@@ -6854,6 +6915,17 @@ NativeError OfficialHttpClient::getAppUpdateResource( const AppUpdateRelease		  
 		// 同期受信中の停止と部分結果を成功へ変えません
 		if( control.checkpoint() != 0 || error != 0) {
 			return control.stopped != 0 ? control.stopped : error ;
+		}
+
+		// 転送された正式版と本文が一致した場合だけ通常の現用版比較へ戻します
+		if( mirror) {
+			std::optional<AppUpdateRelease> declared ;	// 取得許可には使わない照合用の値です
+			// 元のJSON検査で固定Setupの宣言全体を確認します
+			if( !tag ||
+			   parseAppUpdateReleaseJson( text, {}, declared).kind != AppUpdateFailureKind::NONE ||
+			   !declared || declared->version != *tag) {
+				return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
+			}
 		}
 
 		// 成功metadataだけを所有移転します

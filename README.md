@@ -10,6 +10,8 @@ DriverCrateは、Windows Updateやメーカーの公式配布元、PC内から�
 
 ## 📥 ダウンロード
 
+起動時に新しい正式版が見つかると、現在の版と更新先を表示します。「更新する」を選ぶと、インストーラーを取得して検証します。「ヘルプ」から手動確認と自動確認の切り替えができます。
+
 **[最新バージョンをダウンロード（Windows x64）](https://github.com/EnterOgawa/drivercrate/releases/latest)**
 
 配布ページの`DriverCrateSetup-windows-x64.exe`を開き、画面の案内に沿ってインストールしてください。必要なファイルはインストーラーがまとめて準備します。終わったら、スタートメニューからDriverCrateを開きましょう。
@@ -117,6 +119,7 @@ Windowsのドライバークラスと配布情報をもとに、デバイスの�
 
 ## 📚 もっと詳しく
 
+- [1.0.41の変更点](docs/release-notes-1.0.41.md)
 - [1.0.35の変更点](docs/release-notes-1.0.35.md)
 - [1.0.31の変更点](docs/release-notes-1.0.31.md)
 - [1.0.29の変更点](docs/release-notes-1.0.29.md)

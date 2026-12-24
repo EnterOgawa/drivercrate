@@ -2,7 +2,7 @@
 /**
  * @file main_window_preparation.cpp
  * @brief 公式配布物の取得確認と結果表示
- * @version 01.20.02
+ * @version 01.21.00
  * @date 2026/09/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -62,6 +62,7 @@
  * Ver.01.20.00 Shunji Ogawa  2026/12/02  配置付きSFXの順位確認と導入保留を表示
  * Ver.01.20.01 Shunji Ogawa  2026/12/02  通常取得した配置付きSFXの保留を元候補の詳細に反映
  * Ver.01.20.02 Shunji Ogawa  2026/12/02  集約前の索引診断件数を取得と検査の詳細へ反映
+ * Ver.01.21.00 Shunji Ogawa  2026/12/24  準備未成立の対象と理由を一覧表示し明示操作で成立分だけ選び直す
  * </pre>
  *
  * @note UI thread専用です。Payload URL・端末識別子は非表示で、EULA内のURLは文字列に限ります
@@ -77,6 +78,8 @@
 #include "core/official_preparation.h"
 #include "core/provider_registry.h"
 #include "platform/windows_error.h"
+#include "platform/system_inf_effects_internal.h"
+#include <format>
 #include "platform/local_scan_diagnostics.h"
 #include "platform/signed_index_scan.h"
 
@@ -281,6 +284,179 @@ UINT preparationStateResource( const OfficialPreparationItemState state) noexcep
 		default:
 			return IDS_PREPARATION_ITEM_FAILED ;
 	}
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 一つの取得対象で確認できた停止段階と元の診断コードを返す
+ * @param[in] result 元選択と同じ操作の確定結果
+ * @param[in] target 準備前に記録した配布物の識別子。空の場合は未確認とする
+ * @return 表示する文字列の識別子と元エラー。複数機器の判定を区別できない場合は原因を断定しない
+ */
+//------------------------------------------------------------------------------
+std::pair<UINT, NativeError> preparationIssue( const OfficialPreparationOperationResult &result,
+											  const std::wstring					   &target)
+{
+	const auto item =
+		// 対応する取得
+		std::ranges::find( result.items, target, &OfficialPreparationItem::identity) ;
+	// 対応不明の配布物に別件の取得結果を表示しない
+	if( target.empty() || item == result.items.end()) {
+		return {IDS_PREP_ISSUE_UNKNOWN, 0} ;
+	}
+
+	const auto &transfer = item->result ;	// 転送段階の結果
+	// 取得失敗を適合性の不成立と混同しない
+	if( transfer.state != OfficialPreparationItemState::ACQUIRED_FOR_INSPECTION &&
+	   transfer.state != OfficialPreparationItemState::LOCAL_INSPECTION_COMPLETED) {
+		return {preparationTransferHintResource( transfer.error) == IDS_PREPARATION_TRANSFER_MISSING
+					? IDS_PREP_ISSUE_MISSING
+					: preparationStateResource( transfer.state),
+				transfer.error} ;
+	}
+
+	const auto audit =
+		std::ranges::find( result.auditReports, target,
+						  &OfficialPreparationAuditReport::targetIdentity) ;	// 元配布物の監査
+	// 監査結果の欠落時は未確認を保つ
+	if( audit == result.auditReports.end()) {
+		return {IDS_PREP_ISSUE_UNKNOWN, 0} ;
+	}
+
+	// 内容検査が成立しない場合は機器別の照合へ進んだと表現しない
+	if( audit->content != CandidateAuditGateState::PASSED) {
+		return {IDS_PREP_ISSUE_CONTENT,
+				audit->contentError ? audit->contentError : audit->firstContentRejection} ;
+	}
+
+	// 共有配布物の別機器や別INFの先頭エラーを今回の機器へ流用しない
+	if( audit->examinedPairCount != 1U) {
+		return {IDS_PREP_ISSUE_UNKNOWN, 0} ;
+	}
+
+	// 順位確認と一般の適用性未確定を区別する
+	if( !audit->applicablePairCount) {
+		const auto &failure = audit->firstPairDiagnostic ;	// 元の機器照合の判定段階
+		const bool	rank	= audit->firstPairError && failure.error == audit->firstPairError &&
+						  failure.path == InfDiagnosticPath::FULL_RANK_AUDIT &&
+						  failure.stage == InfDiagnosticStage::RANK_EVIDENCE ;
+		return {rank ? IDS_PREP_ISSUE_RANK : IDS_PREP_ISSUE_APPLY,
+				audit->firstPairError ? audit->firstPairError : audit->applicabilityError} ;
+	}
+
+	const auto &plan = audit->publication ;	// 適合確認後の導入構成
+	// 適合を確認できても構成を確定できない場合だけ元診断を示す
+	if( plan.excludedPairCount == 1U && plan.publishedCount == 0U) {
+		return {plan.bindingStage ==
+						static_cast<std::uint32_t>( SystemInfDiagnosticStage::COM_METADATA)
+					? IDS_PREP_ISSUE_COM
+					: IDS_PREP_ISSUE_PLAN,
+				plan.firstError} ;
+	}
+
+	return {IDS_PREP_ISSUE_UNKNOWN, 0} ;
+}
+
+/** @brief 同期ダイアログを閉じるまで所有する表示専用の要約と一覧 */
+struct PreparationIssues {
+	/// デバイス、理由、コードの見出し
+	std::array<std::wstring, 3>				 headers ;
+	/// 今回の選択で未成立だった行だけを元順で保持
+	std::vector<std::array<std::wstring, 3>> rows ;
+	/// 一覧の件数と未実行の案内
+	std::wstring							 summary ;
+	/// 残る件数を示す選択変更ボタン
+	std::wstring							 action ;
+	/// 準備済みの項目が残る場合だけ真
+	bool									 canRemove{} ;
+} ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 未成立の一覧を表示し、除外または閉じる操作だけを受け付ける
+ * @param[in] dialog 同期表示中のダイアログ
+ * @param[in] message Windowsからの通知
+ * @param[in] command 操作したボタンの識別子を含む値
+ * @param[in] parameter 初期化時だけ借用する一覧へのポインター
+ * @return 処理済みなら真。初期化失敗は除外を行わず終了する
+ */
+//------------------------------------------------------------------------------
+INT_PTR CALLBACK preparationIssuesProc( HWND dialog, UINT message, WPARAM command,
+									   LPARAM parameter) noexcept
+{
+	// 閉じる操作や描画失敗で導入対象を変更しない
+	if( message == WM_CLOSE || (message == WM_COMMAND && LOWORD( command) == IDCANCEL)) {
+		EndDialog( dialog, IDCANCEL) ;
+		return TRUE ;
+	}
+
+	// 明示された除外だけを元画面へ返す
+	if( message == WM_COMMAND && LOWORD( command) == IDRETRY &&
+	   IsWindowEnabled( GetDlgItem( dialog, IDRETRY))) {
+		EndDialog( dialog, IDRETRY) ;
+		return TRUE ;
+	}
+
+	// 初期表示以外の通知は標準処理へ戻す
+	if( message != WM_INITDIALOG) {
+		return FALSE ;
+	}
+
+	// DialogBoxParamの呼出中だけ有効な所有データを元の型へ戻す
+	auto	  &data = *reinterpret_cast<PreparationIssues *>( parameter) ;
+	const HWND list = GetDlgItem( dialog, IDC_PREP_ISSUES) ;	// 標準の報告形式リスト
+	RECT	   bounds{} ;										// 利用できる横幅
+	// 不完全な表示で除外を許さない
+	if( !GetClientRect( list, &bounds) ||
+	   !SetDlgItemTextW( dialog, IDC_PREP_SUMMARY, data.summary.c_str()) ||
+	   !SetDlgItemTextW( dialog, IDRETRY, data.action.c_str())) {
+		EndDialog( dialog, -1) ;
+		return TRUE ;
+	}
+
+	ListView_SetExtendedListViewStyle( list,
+									  LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP) ;
+	const int width = bounds.right - GetSystemMetrics( SM_CXVSCROLL) ;	// スクロールバーの余白
+	// 表示倍率に応じて理由欄へ半分の幅を割り当てる
+	for( int col = 0; col < 3; ++col) {
+		LVCOLUMNW column{} ;	// 標準コントロールへ同期コピーする列
+		column.mask	   = LVCF_TEXT | LVCF_WIDTH ;
+		column.pszText = data.headers[col].data() ;
+		column.cx	   = col == 0 ? width / 3 : col == 1 ? width / 2 : width / 6 ;
+		// 列の欠落で理由やコードがずれないようにする
+		if( ListView_InsertColumn( list, col, &column) < 0) {
+			EndDialog( dialog, -1) ;
+			return TRUE ;
+		}
+	}
+
+	// 全ての未成立行について元の機器名と同じ行に理由とコードを表示する
+	for( auto &row : data.rows) {
+		LVITEMW entry{} ;	// 同じ行へ順番に設定する文字列
+		entry.mask	  = LVIF_TEXT ;
+		entry.iItem	  = ListView_GetItemCount( list) ;
+		entry.pszText = row[0].data() ;
+		// 一件でも欠落したら選択変更を認めない
+		if( ListView_InsertItem( list, &entry) < 0) {
+			EndDialog( dialog, -1) ;
+			return TRUE ;
+		}
+
+		// 理由とコードも表示成否を確認する
+		for( int col = 1; col < 3; ++col) {
+			entry.iSubItem = col ;
+			entry.pszText  = row[col].data() ;
+			// 同期メッセージに限り借用中の行情報をLPARAMで渡す
+			if( !SendMessageW( list, LVM_SETITEMTEXTW, entry.iItem,
+							 reinterpret_cast<LPARAM>( &entry))) {
+				EndDialog( dialog, -1) ;
+				return TRUE ;
+			}
+		}
+	}
+
+	EnableWindow( GetDlgItem( dialog, IDRETRY), data.canRemove) ;
+	return TRUE ;
 }
 
 //------------------------------------------------------------------------------
@@ -857,21 +1033,64 @@ void MainWindow::continuePreparedInstall( const OfficialPreparationOperationResu
 	std::vector<std::size_t>	  resolved ;							// 全件照合後だけ実行checkへ反映します
 	// 全件照合前は件数不一致を既定の停止理由とします
 	PreparationContinuationReason reason = PreparationContinuationReason::COUNT_MISMATCH ;
+	PreparationIssues			  issues ;	// 今回の操作で準備できない機器だけを集める
 	// 空集合や欠測を全件成立へ補完しません
 	bool complete = !intent.empty() && result.installResolutions.size() == intent.size() ;
 	// 元順序・件数・deviceを全照合し、一つ目の原拒否理由を保持します
 	for( std::size_t index{}; complete && index < intent.size(); ++index) {
 		const auto &resolution = result.installResolutions[index] ;	// 同操作のworker解決です
-		// NOT_READYには候補IDが無いので、派生する欠測をUI拒否へ変えません
-		if( resolution.state != PreparedInstallResolutionState::READY) {
-			reason =
-				resolution.state == PreparedInstallResolutionState::AMBIGUOUS
-					? PreparationContinuationReason::AMBIGUOUS
-				: resolution.state == PreparedInstallResolutionState::DOWNGRADE_REQUIRES_SELECTION
-					? PreparationContinuationReason::DOWNGRADE
-					: PreparationContinuationReason::NOT_READY ;
+		// 未成立でも元の選択順と照合し、別機器の結果を表示しない
+		if( resolution.originalIdentity != intent[index]) {
+			reason	 = PreparationContinuationReason::ORIGINAL_MISMATCH ;
 			complete = false ;
 			break ;
+		}
+
+		// 準備が整わなかった対象を全て集め、成立分の検証を続ける
+		if( resolution.state != PreparedInstallResolutionState::READY) {
+			// 既存の診断には最初の未成立区分を残す
+			if( issues.rows.empty()) {
+				reason = resolution.state == PreparedInstallResolutionState::AMBIGUOUS
+							 ? PreparationContinuationReason::AMBIGUOUS
+						 : resolution.state ==
+								 PreparedInstallResolutionState::DOWNGRADE_REQUIRES_SELECTION
+							 ? PreparationContinuationReason::DOWNGRADE
+							 : PreparationContinuationReason::NOT_READY ;
+			}
+
+			const auto binding = std::ranges::find(
+				preparationDisplayBindings_, intent[index],
+				&PreparationDisplayBinding::candidateIdentity) ;	// 準備前の表示用情報
+			// 保存した選択が見つからない場合は全選択を保持して中止する
+			if( binding == preparationDisplayBindings_.end() || !binding->checked ||
+			   binding->deviceIdentity.empty()) {
+				complete = false ;
+				reason	 = PreparationContinuationReason::SOURCE_MISSING ;
+				break ;
+			}
+
+			// 表示中の機器名だけを取り出し、不透明な識別子は出力しない
+			const auto row = std::ranges::find_if( treeRows_, [&]( const TreeRow &entry) {
+				return entry.kind == TreeRowKind::DEVICE &&
+					   entry.deviceIndex < candidates_.size() &&
+					   candidates_[entry.deviceIndex].deviceIdentity == binding->deviceIdentity ;
+			}) ;
+			auto [label, error] =
+				// 確認できた停止理由
+				preparationIssue( result, binding->targetIdentity) ;
+			// 適合する候補の選び直しは取得エラーと区別する
+			if( resolution.state != PreparedInstallResolutionState::NOT_READY) {
+				label = resolution.state == PreparedInstallResolutionState::AMBIGUOUS
+							? IDS_PREP_ISSUE_MULTIPLE
+							: IDS_PREP_ISSUE_OLDER ;
+				error = 0 ;
+			}
+
+			issues.rows.push_back(
+				{row == treeRows_.end() ? loadString( IDS_DEVICE_NAME_UNKNOWN) : row->primaryText,
+				 loadString( label),
+				 error ? std::format( L"0x{:08X}", static_cast<std::uint32_t>( error)) : L""}) ;
+			continue ;
 		}
 
 		// 元checkを付けた候補だけを照合します
@@ -883,11 +1102,6 @@ void MainWindow::continuePreparedInstall( const OfficialPreparationOperationResu
 		// 元表示を失った選択を別候補へ補完しません
 		if( original == candidates_.end()) {
 			reason	 = PreparationContinuationReason::SOURCE_MISSING ;
-			complete = false ;
-		}
-		// 別の元選択へ解決した通知を採用しません
-		else if( resolution.originalIdentity != intent[index]) {
-			reason	 = PreparationContinuationReason::ORIGINAL_MISMATCH ;
 			complete = false ;
 		}
 		// 解決候補を表示集合の先頭から補完しません
@@ -926,6 +1140,50 @@ void MainWindow::continuePreparedInstall( const OfficialPreparationOperationResu
 		return ;
 	}
 
+	// 一部だけの自動導入は行わず、主画面へ戻す選択を確認する
+	if( !issues.rows.empty()) {
+		failPreparedInstall( result, reason) ;
+		// 終了中は新しいモーダル画面を開かない
+		if( closing_ || closeAfterPreparation_) {
+			return ;
+		}
+
+		const auto count =
+			// 取得対象数ではなく元選択の未成立件数
+			std::to_wstring( issues.rows.size()) ;
+		issues.headers	 = {loadString( IDS_PREP_ISSUE_DEVICE), loadString( IDS_PREP_ISSUE_WHY),
+							loadString( IDS_PREP_ISSUE_CODE)} ;
+		issues.summary	 = formatResource( IDS_PREP_ISSUE_TITLE, count) ;
+		issues.action	 = formatResource( IDS_PREP_ISSUE_ACTION, std::to_wstring( resolved.size())) ;
+		issues.canRemove = !resolved.empty() ;
+		setStatus( formatResource( IDS_PREP_ISSUE_STOP, count), false) ;
+#if defined( DRIVERCRATE_INTERNAL_UI_TESTS)
+		// 非対話試験では結果を保持するだけで選択変更を承認しない
+		if( testSuppressPreparationResultDialog_) {
+			return ;
+		}
+#endif
+		preparationReviewOpen_ = true ;
+		// 同期モーダルの初期化だけでローカル所有の一覧を借用する
+		const auto choice =
+			DialogBoxParamW( instance_, MAKEINTRESOURCEW( IDD_PREP_ISSUES), window_,
+							preparationIssuesProc, reinterpret_cast<LPARAM>( &issues)) ;
+		preparationReviewOpen_ = false ;
+		// 表示失敗後も元の詳細を読めるようにする
+		if( choice == -1) {
+			setStatus( loadString( IDS_INSTALL_PREPARATION_NOT_READY), false) ;
+			return ;
+		}
+
+		// 閉じる、空集合、別操作への移行では一件も選び直さない
+		if( choice != IDRETRY || !issues.canRemove || closing_ || closeAfterPreparation_ ||
+		   controller_.state() != ApplicationState::SCAN_READY ||
+		   controller_.activeOperationId() != result.operationId ||
+		   controller_.scanSessionId() != result.scanSessionId) {
+			return ;
+		}
+	}
+
 	// 一意に解決した元選択だけを通常のdevice選択guardへ戻します
 	for( const auto index : resolved) {
 		// 部分的な選択成立を実行へ流さず全件解除します
@@ -934,6 +1192,30 @@ void MainWindow::continuePreparedInstall( const OfficialPreparationOperationResu
 			failPreparedInstall( result, PreparationContinuationReason::SELECTION_REJECTED) ;
 			return ;
 		}
+	}
+
+	// 除外後は実行せず、残す候補を通常の明示選択として利用者へ返す
+	if( !issues.rows.empty()) {
+		// 全件の選択成功後に限り、手動指定した非推奨候補も実行選択へ戻す
+		for( const auto index : resolved) {
+			treeRows_[candidateRowIndexes_[index]].explicitCandidateChoice = true ;
+			std::erase_if( preparationDisplayBindings_, [&]( const auto &binding) {
+				return binding.deviceIdentity == candidates_[index].deviceIdentity ;
+			}) ;
+		}
+
+		// 元の表示用チェックだけを消費し、除外した対象の再実行権限は作らない
+		for( auto &binding : preparationDisplayBindings_) {
+			// 今回の選択だけを更新し、別操作の読み取り専用表示を保つ
+			if( std::ranges::find( intent, binding.candidateIdentity) != intent.end()) {
+				binding.checked = false ;
+			}
+		}
+
+		applyCandidateSelectionToTree() ;
+		updateCommandState() ;
+		setStatus( formatResource( IDS_PREP_ISSUE_READY, std::to_wstring( resolved.size())), false) ;
+		return ;
 	}
 
 	recordPreparationContinuationDiagnostics(

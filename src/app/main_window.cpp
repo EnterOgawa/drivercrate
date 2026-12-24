@@ -2,7 +2,7 @@
 /**
  * @file main_window.cpp
  * @brief DriverCrateメインウィンドウ実装
- * @version 01.49.00
+ * @version 01.53.00
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -140,6 +140,10 @@
  * Ver.01.48.00 Shunji Ogawa  2026/11/29  機種別ZIPの新版を閲覧専用の確認候補として表示
  * Ver.01.48.01 Shunji Ogawa  2026/12/03  一部導入失敗時も完了画面に再起動の案内を表示
  * Ver.01.49.00 Shunji Ogawa  2026/12/03  格納済みの互換更新を通常検索に表示
+ * Ver.01.50.00 Shunji Ogawa  2026/12/24  取得前の対象を未成立理由の表示用に保持
+ * Ver.01.51.00 Shunji Ogawa  2026/12/24  複数の選択可能な更新を版と日付で比較して初期選択
+ * Ver.01.52.00 Shunji Ogawa  2026/12/24  選択できる候補に推奨表示を絞り再起動要求を結果の先頭に表示
+ * Ver.01.53.00 Shunji Ogawa  2026/12/24  音声関連機能の変更を事前確認し未確認の結果を残す
  * </pre>
  *
  * @note Win32 TreeTable、候補選択、およびworker eventの表示を実装します。全UI操作はUI threadで実行します
@@ -176,6 +180,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -2265,11 +2270,6 @@ bool MainWindow::visibleInRecommendedFilter( const UpdateCandidate &candidate) c
 {
 	// 検証前の初回と更新確認を、検証済み導入候補から分けて表示します
 	if( !candidate.installable) {
-		// 署名行の機種別ZIPは、現用より新しい場合に閲覧の入口を表示します
-		if( isAsusZipUpdateReference( candidate)) {
-			return true ;
-		}
-
 		// 同scanの取得計画を失った場合は確認対象に含めません
 		if( !isSelectableCandidate( candidate)) {
 			return false ;
@@ -2471,7 +2471,7 @@ void MainWindow::handleRecommendedFilterChange()
 		return ;
 	}
 
-	// Checked時は更新・初回候補と格納済み新版を持つ機器を表示します
+	// 推奨表示では選択できる更新・初回候補と処理結果を残します
 	showRecommendedOnly_ = SendMessageW( recommendedOnlyCheckbox_, BM_GETCHECK, 0, 0) == BST_CHECKED ;
 	populateCandidates( candidates_) ;
 	updateScanSummaryStatus() ;
@@ -2481,7 +2481,7 @@ void MainWindow::handleRecommendedFilterChange()
 //------------------------------------------------------------------------------
 /**
  * @brief 有効な推奨/初回の表示選択意図を一device一件で一括構成します
- * @note SCAN_READYだけで既defaultと同scan/planの一意な表示eligibleを選びます。未確定複数routeと閲覧専用は選びません
+ * @note SCAN_READYだけで同じ検索の選択可能な更新を版と日付で比較します。閲覧専用は選びません
  * @note 明示一括は手動解除した意図も選び直します。取得/導入許可や同意は発行しません
  */
 //------------------------------------------------------------------------------
@@ -3649,6 +3649,7 @@ void MainWindow::beginInstall(
 	// 対象一覧と同意事項を含む最終確認文
 	std::wstring confirmation =
 		formatResource( IDS_CONFIRM_PREFIX, std::to_wstring( checkedIndexes.size())) ;
+	bool includesMediaChildren{} ;				// 選択した親の関連機能に対する明示確認です
 	bool includesDowngrade{} ;					// trueの場合は旧版切替の追加警告を表示する
 	bool includesComponentGeneric{} ;			// trueの場合はOEM未検証候補の警告を表示する
 	bool includesRelaxedDiscovery{} ;			// trueの場合は探索区分B／Cの警告を表示する
@@ -3815,6 +3816,11 @@ void MainWindow::beginInstall(
 			includesOfficialInstaller ||
 			(candidate.assessment &&
 			 candidate.assessment->installMethod == CandidateInstallMethod::OFFICIAL_INSTALLER) ;
+		// 元の現在行に関連機能を確認できた機器だけを対象にします
+		includesMediaChildren |= std::ranges::any_of( candidates_, [&]( const auto &current) {
+			return current.current && current.hasMediaChildren &&
+				   current.deviceIdentity == candidate.deviceIdentity ;
+		}) ;
 		includesDowngrade = includesDowngrade || candidate.action == DriverAction::DOWNGRADE ;
 		includesComponentGeneric =
 			includesComponentGeneric ||
@@ -3926,6 +3932,11 @@ void MainWindow::beginInstall(
 	const InstallProtectionMode protectionMode =
 		windowsServer ? InstallProtectionMode::SERVER_WITHOUT_RESTORE_POINT
 					  : InstallProtectionMode::WINDOWS_RESTORE_POINT ;
+	// 既存の確認にまとめ、既定の中止で親を選択から外せるようにします
+	if( includesMediaChildren) {
+		confirmation = loadString( IDS_MEDIA_CHILD_WARNING) + L"\r\n\r\n" + confirmation ;
+	}
+
 	confirmation += loadString( windowsServer ? IDS_SERVER_CONFIRM_SUFFIX : IDS_CONFIRM_SUFFIX) ;
 	// 取得同意とは別の最終操作確認で、公式installerの作用と結果境界を明示します
 	if( includesOfficialInstaller) {
@@ -3959,10 +3970,10 @@ void MainWindow::beginInstall(
 
 	// 通常Client標準INFはInstall clickを実行意思とし、同じ件数確認を重ねません
 	const bool requiresNewConsent =
-		windowsServer || includesDowngrade || includesOfficialInstaller || includesUnacceptedEula ||
-		includesRequiredComponents || includesSetupClassRegistration || includesStorageAutoLogger ||
-		includesStorageAuxiliaryService || includesAutomaticStorageSettings ||
-		includesStorageSingleBoot || !wixTerms->empty() ;
+		includesMediaChildren || windowsServer || includesDowngrade || includesOfficialInstaller ||
+		includesUnacceptedEula || includesRequiredComponents || includesSetupClassRegistration ||
+		includesStorageAutoLogger || includesStorageAuxiliaryService ||
+		includesAutomaticStorageSettings || includesStorageSingleBoot || !wixTerms->empty() ;
 	// Install clickと必要な新条件への明示判断だけを今回の実行意思へ結合します
 	const InstallConfirmation installConfirmation =
 		!requiresNewConsent ||
@@ -3971,7 +3982,8 @@ void MainWindow::beginInstall(
 			? InstallConfirmation::CONFIRMED
 			: InstallConfirmation::NOT_CONFIRMED ;
 	// 最終確認で同意した後にも、同じスキャン・元選択・規約だけをworkerへ渡します
-	if( !wixTerms->empty() && installConfirmation == InstallConfirmation::CONFIRMED &&
+	if( (includesMediaChildren || !wixTerms->empty()) &&
+	   installConfirmation == InstallConfirmation::CONFIRMED &&
 	   (closing_ || controller_.scanSessionId() != scanSessionId ||
 		checkedCandidateIndexes() != checkedIndexes ||
 		selectedWixTerms( checkedIndexes) != wixTerms)) {
@@ -4480,14 +4492,26 @@ void MainWindow::processInstallCompleted( const WorkerEvent &event)
 		std::ranges::any_of( event.installResult.updates, []( const auto &update) {
 			return update.installerHandoff ;
 		}) ; // 個別導入未確認を全体導入成功へ変換しません
-	setStatus( loadString( succeeded ? IDS_STATUS_COMPLETED : IDS_STATUS_FAILED), false) ;
+	// 一部失敗でも個別ドライバーが要求した再起動を案内します
+	const bool needsReboot = event.installResult.rebootRequired ||
+							 std::ranges::any_of( event.installResult.updates, []( const auto &item) {
+								 return item.rebootRequired ;
+							 }) ;
+	auto statusText =
+		// 結果を保持します
+		loadString( succeeded ? IDS_STATUS_COMPLETED : IDS_STATUS_FAILED) ;
+	// 結果ダイアログを閉じた後にも必要な操作を残します
+	if( needsReboot) {
+		statusText = loadString( IDS_RESULT_REBOOT_REQUIRED) + L" " + statusText ;
+	}
+
+	setStatus( statusText, false) ;
 	updateCommandState() ;
 
 	// Success、再起動要求、failureに対応するmessage resource ID
-	const UINT messageId =
-		succeeded
-			? (event.installResult.rebootRequired ? IDS_RESULT_SUCCESS_REBOOT : IDS_RESULT_SUCCESS)
-			: IDS_RESULT_FAILURE ;
+	const UINT	 messageId = succeeded
+								 ? (needsReboot ? IDS_RESULT_SUCCESS_REBOOT : IDS_RESULT_SUCCESS)
+								 : IDS_RESULT_FAILURE ;
 	UINT		 feedbackResource{} ;												// 実本文が使用した固定resourceだけを記録します
 	NativeError	 feedbackError{} ;													// 同本文の元errorだけです
 	std::wstring message ;															// 復元ポイント診断またはinstall結果を示すdialog本文
@@ -4565,9 +4589,16 @@ void MainWindow::processInstallCompleted( const WorkerEvent &event)
 		}
 	}
 
+	// 親のAPI結果とは別に、更新後に確認できなかった機能の復旧手順を案内します
+	if( std::ranges::any_of( event.installResult.currentDevices,
+						   []( const auto &item) { return item.mediaChildrenUnverified ; })) {
+		message += L"\r\n\r\n" + loadString( IDS_MEDIA_CHILD_RECOVERY) ;
+		messageIcon = MB_ICONWARNING ;
+	}
+
 	// 結果や診断を示す本文に再起動が含まれない場合は、元の再起動要求を付記します
-	if( event.installResult.rebootRequired && feedbackResource != IDS_RESULT_SUCCESS_REBOOT) {
-		message += L"\r\n\r\n" + loadString( IDS_RESULT_REBOOT_REQUIRED) ;
+	if( needsReboot && feedbackResource != IDS_RESULT_SUCCESS_REBOOT) {
+		message = loadString( IDS_RESULT_REBOOT_REQUIRED) + L"\r\n\r\n" + message ;
 	}
 
 	// メモの診断は実導入結果と分けて付記します
@@ -4692,7 +4723,10 @@ void MainWindow::processInstallCompleted( const WorkerEvent &event)
 		return ;
 	}
 
-	MessageBoxW( window_, message.c_str(), loadString( IDS_APP_TITLE).c_str(), MB_OK | messageIcon) ;
+	// 完了通知は一度だけ表示し、再起動の実行は利用者に委ねます
+	const auto title = loadString( needsReboot ? IDS_RESULT_REBOOT_REQUIRED
+											  : IDS_APP_TITLE) ;	// 終端通知の見出しです
+	MessageBoxW( window_, message.c_str(), title.c_str(), MB_OK | messageIcon) ;
 }
 
 //------------------------------------------------------------------------------
@@ -4719,7 +4753,7 @@ void MainWindow::initializeCandidateSelection()
 
 	const auto deferredGpu = deferredIntegratedGpuSelections(
 		candidates_, controller_.scanSessionId()) ;	// 現在の物理GPU観測に結び付く保留位置
-	std::unordered_set<std::wstring> chosen ;		// 既defaultの一device choiceは上書きしません
+	std::unordered_set<std::wstring> chosen ;		// 比較対象に含まれない既定選択を保護する
 	std::unordered_map<std::wstring, std::vector<std::size_t>>
 		eligible ;	// 同deviceの有効な表示候補だけです
 	// 既defaultを保持し、取得前/検査済み初回の同じ手動選択guardを使います
@@ -4744,27 +4778,64 @@ void MainWindow::initializeCandidateSelection()
 		}
 	}
 
-	// 既choice又は一意な有効候補に限り、一device一候補を補います
+	// 同じ機器の選択可能な候補だけを比較し、選択意図を一件に保つ
 	for( const auto &[device, indexes] : eligible) {
-		// 旧defaultの優先順位を新しい版比較で置き換えません
-		if( chosen.contains( device)) {
+		// 版が不明な管理サービスの既定選択に別の取得意図を重ねない
+		if( chosen.contains( device) && !std::ranges::any_of( indexes, [&]( const auto index) {
+			   return candidateSelected_[index] ;
+		   })) {
 			continue ;
 		}
 
-		const auto explicitRow = std::ranges::find_if( treeRows_, [&]( const auto &row) {
-			return row.kind == TreeRowKind::DEVICE && row.explicitCandidateChoice &&
-				   row.deviceIndex < candidates_.size() &&
-				   candidates_[row.deviceIndex].deviceIdentity == device &&
-				   row.hasCandidateChoice &&
-				   std::ranges::find( indexes, row.candidateIndex) != indexes.end() ;
-		}) ; // 明示済みの有効choiceだけを借用します
-		// 未確定の複数routeを先頭へ丸めません
+		// 同じ検索内で詳細から指定した更新を一括操作でも保持する
+		const auto	explicitRow = std::ranges::find_if( treeRows_, [&]( const auto &row) {
+			 return row.kind == TreeRowKind::DEVICE && row.explicitCandidateChoice &&
+					row.deviceIndex < candidates_.size() &&
+					candidates_[row.deviceIndex].deviceIdentity == device &&
+					row.hasCandidateChoice &&
+					std::ranges::find( indexes, row.candidateIndex) != indexes.end() ;
+		 }) ;
+		std::size_t selected	= indexes.front() ;	// 同順位なら元の順を維持する
+		// 明示選択を版の比較より優先する
 		if( explicitRow != treeRows_.end()) {
-			candidateSelected_[explicitRow->candidateIndex] = true ;
+			selected = explicitRow->candidateIndex ;
 		}
-		// 元集合で唯一のeligibleだけを補完します
-		else if( indexes.size() == 1U) {
-			candidateSelected_[indexes.front()] = true ;
+		// 単独の初回候補には版の有無を追加条件にしない
+		else if( indexes.size() > 1U) {
+			std::optional<std::tuple<std::uint64_t, std::uint32_t, bool, bool>>
+				best ;	// 版、日付、既定、取得元
+			// 比較不能な版が一つでもあれば、既存の選択をそのまま残す
+			for( const auto index : indexes) {
+				const auto &candidate = candidates_[index] ;	// 同機器の候補
+				const auto	version =
+					// 数値化した四要素
+					parseFourPartDriverVersion( candidate.version) ;
+				// 不明な版を旧版として扱わない
+				if( !version) {
+					best.reset() ;
+					break ;
+				}
+
+				const auto key =
+					std::tuple{*version, parseDriverCalendarDate( candidate.driverDate).value_or( 0U),
+							   static_cast<bool>( candidateSelected_[index]),
+							   candidate.preferredSource} ;	// 比較専用
+				// 比較結果を実行権限や推奨属性には反映しない
+				if( !best || key > *best) {
+					best	 = key ;
+					selected = index ;
+				}
+			}
+
+			// 一部だけ比較できた場合に暫定値を採用しない
+			if( !best) {
+				continue ;
+			}
+		}
+
+		// 同機器の旧選択を外し、一件だけを主画面へ渡す
+		for( const auto index : indexes) {
+			candidateSelected_[index] = index == selected ;
 		}
 	}
 }
@@ -4818,6 +4889,7 @@ std::vector<MainWindow::PreparationDisplayBinding> MainWindow::capturePreparatio
 			   std::ranges::count( candidates_, candidate.identity, &UpdateCandidate::identity) ==
 				   1) {
 				binding.candidateIdentity = candidate.identity ;
+				binding.targetIdentity	  = candidate.preparationTargetIdentity ;
 				binding.version			  = candidate.version ;
 				binding.sourceName		  = candidate.sourceName ;
 				binding.reference =
@@ -4850,6 +4922,7 @@ std::vector<MainWindow::PreparationDisplayBinding> MainWindow::capturePreparatio
 			{.candidateIdentity = candidate.identity,
 			 .deviceIdentity	= candidate.deviceIdentity,
 			 .version			= candidate.version,
+			 .targetIdentity	= candidate.preparationTargetIdentity,
 			 .sourceName		= candidate.sourceName,
 			 .reference = !candidate.installable && !candidate.preparationTargetIdentity.empty(),
 			 .frame		= true,
@@ -5358,7 +5431,7 @@ bool MainWindow::selectDeviceCandidate( const std::size_t candidateIndex,
 /**
  * @brief Scan候補を種類と機器の二階層で表示する
  *
- * 通常表示は更新・初回候補と、端末で確認した格納済み新版を持つ機器を表示する
+ * 推奨表示では選択可能な更新・初回候補と未完了の処理結果を持つ機器を表示する
  * 同機器の現在構成と全候補は詳細へ保持する
  * @param[in] candidates 表示する immutable candidate 群
  */
@@ -5448,12 +5521,9 @@ void MainWindow::populateCandidates( const std::span<const UpdateCandidate> cand
 		const auto &device		 = candidates[displayIndex] ;	// 同じopaque deviceの元観測
 		const bool	recommended =
 			std::any_of( indexes.begin(), indexes.end(), [this, &candidates]( const auto index) {
-				return visibleInRecommendedFilter( candidates[index]) ;
+				return isSelectableCandidate( candidates[index]) &&
+					   visibleInRecommendedFilter( candidates[index]) ;
 			}) ; // Spanは同期構築中だけ借用し、filterはdevice単位で適用する
-		const bool localUpdate = device.current && !device.localDriverStoreUpdateVersion.empty() &&
-								 controller_.scanSessionId() != 0U &&
-								 // 同検索の格納版
-								 isCandidateDetailsValid( device, controller_.scanSessionId()) ;
 		const bool hasExecutionResult =
 			std::any_of( indexes.begin(), indexes.end(), [this]( const auto index) {
 				return index < candidateResultTexts_.size() &&
@@ -5462,7 +5532,7 @@ void MainWindow::populateCandidates( const std::span<const UpdateCandidate> cand
 		// Filterで除くdeviceの候補selectionは保持し、別deviceへ移さない
 		if( controller_.scanPurpose() == ScanPurpose::STANDARD && showRecommendedOnly_ &&
 		   (hideCompletedInstallDevice( device.deviceIdentity) ||
-			(!recommended && !localUpdate && !hasExecutionResult))) {
+			(!recommended && !hasExecutionResult))) {
 			continue ;
 		}
 
@@ -5714,7 +5784,7 @@ void MainWindow::recordResolvedInstallDevices( const InstallResult &result,
 			return v.observation.deviceIdentity == original->deviceIdentity ;
 		}) ; // 同対象の実観測です
 		// 元deviceの有効な実一致と必要role完了を要求します
-		if( observed == result.currentDevices.end() ||
+		if( observed == result.currentDevices.end() || observed->mediaChildrenUnverified ||
 		   std::ranges::count_if( result.currentDevices,
 								 [&]( const auto &v) {
 									 return v.observation.deviceIdentity ==
@@ -5802,6 +5872,14 @@ void MainWindow::recordCompletedInstallCandidates( const InstallResult &result,
 		}
 
 		completedInstallCandidates_.insert_or_assign( original->deviceIdentity, L"") ;
+		// 基本ドライバーの成功だけで関連機能の確認が必要な行を隠しません
+		if( std::ranges::any_of( result.currentDevices, [&]( const auto &item) {
+			   return item.mediaChildrenUnverified &&
+					  item.observation.deviceIdentity == original->deviceIdentity ;
+		   })) {
+			continue ;
+		}
+
 		// 同deviceの未完了/曖昧な別結果があれば成功一件で隠しません
 		const bool uniqueDevice = std::ranges::count_if( result.updates, [&]( const auto &other) {
 									  const auto match = std::ranges::find(
@@ -6305,6 +6383,14 @@ void MainWindow::displayInstallResult( const InstallResult &result,
 			statusText =
 				loadString( IDS_INSTALL_FAILED) +
 				formatOperationError( updateResult->installError, updateResult->installOutcome) ;
+		}
+
+		// 基本ドライバーの成否と関連機能の状態を詳細に併記します
+		if( std::ranges::any_of( result.currentDevices, [&]( const auto &item) {
+			   return item.mediaChildrenUnverified &&
+					  item.observation.deviceIdentity == candidate.deviceIdentity ;
+		   })) {
+			statusText += L"\r\n" + loadString( IDS_MEDIA_CHILD_RECOVERY) ;
 		}
 
 		// 必要nullはdevice/roleへ変えず、登録済み/未実行/失敗を元順に表示します

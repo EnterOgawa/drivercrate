@@ -2,7 +2,7 @@
 /**
  * @file metadata_ui_tests.cpp
  * @brief 製品と同じWin32画面の情報検索専用内部試験
- * @version 01.71.00
+ * @version 01.77.00
  * @date 2026/11/11
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -135,6 +135,12 @@
  * Ver.01.69.03 Shunji Ogawa  2026/12/03  一部導入失敗時も完了画面で再起動を案内することを確認
  * Ver.01.70.00 Shunji Ogawa  2026/12/03  音声コンポーネントの保留理由を元候補の実区分欄で確認
  * Ver.01.71.00 Shunji Ogawa  2026/12/03  選択なしで格納済み新版を表示する回帰を確認
+ * Ver.01.72.00 Shunji Ogawa  2026/12/24  準備失敗の一覧と選択解除、全件未成立時の無効状態を実画面で確認
+ * Ver.01.73.00 Shunji Ogawa  2026/12/24  同版、異なる版と日付、手動選択の優先を確認
+ * Ver.01.74.00 Shunji Ogawa  2026/12/24  初期表示直後に最新版の行とチェック状態を検証
+ * Ver.01.75.00 Shunji Ogawa  2026/12/24  同一機器とINFの重複参照を一件へ解決することを確認
+ * Ver.01.76.00 Shunji Ogawa  2026/12/24  閲覧専用行の表示切替と部分失敗時の再起動通知を確認
+ * Ver.01.77.00 Shunji Ogawa  2026/12/24  音声機能の確認未完了時は基本更新成功でも行を保持
  * </pre>
  *
  * @note 明示optionでのみ起動し、実device・network・取得・復旧・導入へ接続しない
@@ -160,6 +166,7 @@
 #include "platform/indexed_driver_package_inspection.h"
 #include "platform/official_acquisition.h"
 #include "platform/official_file_verifier.h"
+#include "platform/signed_index_candidate_binding_internal.h"
 #include "platform/signed_index_scan.h"
 #include "platform/signed_index_task_observer_internal.h"
 #include "platform/official_download_grant.h"
@@ -3895,15 +3902,6 @@ struct MainWindowMetadataTestAccess {
 				  << std::flush ;
 	}
 	/**
-	 * @brief 実checkboxから全候補表示へ切り替えます
-	 * @param[in,out] window 元plan/候補を保持するWindowです
-	 */
-	static void historyShowAll( MainWindow &window)
-	{
-		SendMessageW( window.recommendedOnlyCheckbox_, BM_SETCHECK, BST_UNCHECKED, 0) ;
-		window.handleRecommendedFilterChange() ;
-	}
-	/**
 	 * @brief 同版/未知/計画欠測を同じ元参照の表示copyへ一要因で与えます
 	 * @param[in,out] window 所有する原planと候補です
 	 * @param[in] variant 0同版、1未知版、2計画欠測、3元旧版へ復帰します
@@ -4003,6 +4001,8 @@ struct MainWindowMetadataTestAccess {
 		window.showRecommendedOnly_ = true ;
 		SendMessageW( window.recommendedOnlyCheckbox_, BM_SETCHECK, BST_CHECKED, 0) ;
 		window.populateCandidates( window.candidates_) ;
+		// 参照の自動選択を解除し、承認する二件だけを選ぶ
+		window.clearCandidateSelection() ;
 		DRIVERCRATE_EXPECT( context,
 						   window.selectDeviceCandidate( 1U) && window.selectDeviceCandidate( 6U)) ;
 		std::map<std::wstring, bool> expansion ;	// 開状態と閉状態を正規分類keyで固定します
@@ -4069,6 +4069,12 @@ struct MainWindowMetadataTestAccess {
 										  : PreparedInstallResolutionState::NOT_READY},
 									 {candidates[6].identity, candidates[6].identity,
 									  PreparedInstallResolutionState::READY}} ;
+		// 全件が未成立のときは残せる選択を作らない
+		if( variant == 10U) {
+			result.installResolutions.back().candidateIdentity.clear() ;
+			result.installResolutions.back().state = PreparedInstallResolutionState::NOT_READY ;
+		}
+
 		// 非空reportによる最初の再描画でも元開閉・版を失わせません
 		if( acquired) {
 			OfficialPreparationAuditReport report ;	// 正規validatorへ通す内容/適用性の人工結果です
@@ -4148,6 +4154,22 @@ struct MainWindowMetadataTestAccess {
 		}
 
 		window.processPreparationCompleted( result, summary) ;
+		// 除外操作は準備済みの一件だけを選び直し、実行を開始しない
+		if( variant >= 9U) {
+			const auto selected = window.checkedCandidateIndexes() ;	// 主画面へ戻した実際の選択
+			DRIVERCRATE_EXPECT(
+				context,
+				variant == 9U
+					? selected.size() == 1U && selected.front() == 6U &&
+						  IsWindowEnabled( window.installButton_) &&
+						  window.treeRows_[window.candidateRowIndexes_[6]].explicitCandidateChoice
+					: selected.empty()) ;
+			DRIVERCRATE_EXPECT( context,
+							   window.controller_.state() == ApplicationState::SCAN_READY &&
+								   !window.candidateSelected_[1]) ;
+			return ;
+		}
+
 		DRIVERCRATE_EXPECT( context, window.controller_.state() == ApplicationState::SCAN_READY &&
 										window.controller_.preparationPlan() == nullptr &&
 										window.controller_.scanSessionId() == plan.scanSessionId) ;
@@ -4362,7 +4384,7 @@ struct MainWindowMetadataTestAccess {
 											: DriverPlanReflectionState::INSTALL_API_COMPLETED ;
 		result.requiredRoles.push_back( role) ;
 		// 未処理には個別結果そのものを作りません
-		if( variant != 3U) {
+		if( variant != 3U && variant != 8U) {
 			event.installResult.updates.push_back( result) ;
 		}
 
@@ -4391,13 +4413,17 @@ struct MainWindowMetadataTestAccess {
 										window.checkedCandidateIndexes().empty() &&
 										!window.selectDeviceCandidate( 6U) &&
 										window.showRecommendedOnly_) ;
+		// 推奨表示では正常終了した行だけが消え、未完了の行は履歴のチェックを保持する
+		const auto item = window.candidateItems_[6] ;	// 処理した行
+		DRIVERCRATE_EXPECT( context, variant == 0U
+										? item == nullptr
+										: item && (TreeView_GetItemState( window.updateTree_, item,
+																		 TVIS_STATEIMAGEMASK) >>
+												   12U) == 4U) ;
 		DRIVERCRATE_EXPECT( context,
-						   (TreeView_GetItemState( window.updateTree_, window.candidateItems_[6],
+						   (TreeView_GetItemState( window.updateTree_, window.candidateItems_[1],
 												  TVIS_STATEIMAGEMASK) >>
-							12U) == (variant == 0U ? 3U : 4U) &&
-							   (TreeView_GetItemState( window.updateTree_, window.candidateItems_[1],
-													  TVIS_STATEIMAGEMASK) >>
-								12U) == (variant == 8U ? 3U : 4U) &&
+							12U) == (variant == 8U ? 3U : 4U) &&
 							   (TreeView_GetItemState( window.updateTree_, window.candidateItems_[4],
 													  TVIS_STATEIMAGEMASK) >>
 								12U) == 3U) ;
@@ -5350,7 +5376,7 @@ struct MainWindowMetadataTestAccess {
 	 * @brief 新scanと同planから初期checkと拒否条件を実UIで確認します
 	 * @param[in,out] window 同じprivate desktop上の所有Windowです
 	 * @param[in,out] context 元assertion集計先です
-	 * @param[in] variant 0は七対象、1～6は同版/旧版/未知/無route/競合/初回です
+	 * @param[in] variant 0は七対象、1～8は同版/旧版/未知/無route/同順位/初回/版差/日付差です
 	 */
 	static void defaultSelection846( MainWindow &window, test::TestContext &context,
 									const unsigned variant)
@@ -5439,10 +5465,30 @@ struct MainWindowMetadataTestAccess {
 											: variant == 2U ? L"0.9.0.0"
 											: variant == 3U ? L""
 															: L"2.0.0.0" ;
+			// 文字列順と数値順が異なる版、または同じ版で異なる日付を用意する
+			if( variant == 7U) {
+				ref.version = L"2.9.0.0" ;
+			}
+
+			// 元日付は後続候補より古い
+			if( variant == 8U) {
+				ref.driverDate = L"2025-10-03" ;
+			}
+
 			event.scanResult.candidates.push_back( ref) ;
-			// 同じdeviceに未確定二routeがあれば先頭へ丸めません
-			if( variant == 5U) {
+			// 一機器に二件の選択可能な参照を用意する
+			if( variant == 5U || variant == 7U || variant == 8U) {
 				ref.identity += L"-second" ;
+				// 新しい版が後に並ぶ条件
+				if( variant == 7U) {
+					ref.version = L"2.10.0.0" ;
+				}
+
+				// 同版で新しい日付が後に並ぶ条件
+				if( variant == 8U) {
+					ref.driverDate = L"2026/03/19" ;
+				}
+
 				event.scanResult.candidates.push_back( ref) ;
 			}
 		}
@@ -5454,11 +5500,34 @@ struct MainWindowMetadataTestAccess {
 		std::cerr << "SELECTION846 variant=" << variant << " stage=applied" << std::endl ;
 		const std::size_t expected =
 			// 利用者要件から固定した期待です
-			variant == 0U || variant == 6U ? 7U : 4U ;
+			variant == 0U || variant >= 5U ? 7U : 4U ;
 		DRIVERCRATE_EXPECT( context, window.checkedCandidateIndexes().size() == expected) ;
+		// 一括選択や詳細操作の前に、同じ機器で最新版だけがチェックされていることを確認する
+		if( variant == 5U || variant == 7U || variant == 8U) {
+			const auto	index = variant == 5U ? 5U : 6U ;										// 同順位は先頭、版差と日付差は後者
+			const auto &row = window.treeRows_.at( window.candidateRowIndexes_.at( index)) ;	// 表示行
+			DRIVERCRATE_EXPECT( context, row.hasCandidateChoice && row.candidateIndex == index &&
+											window.candidateSelected_.at( index) &&
+											!window.candidateSelected_.at( 11U - index) &&
+											(TreeView_GetItemState( window.updateTree_,
+																   window.candidateItems_.at( index),
+																   TVIS_STATEIMAGEMASK) >>
+											 12U) == 2U) ;
+		}
+
 		window.clearCandidateSelection() ;
 		window.selectAllRecommendedUpdates() ;
 		DRIVERCRATE_EXPECT( context, window.checkedCandidateIndexes().size() == expected) ;
+		// 同順位は先頭、版差と日付差は後者だけを選ぶ
+		if( variant == 5U || variant == 7U || variant == 8U) {
+			DRIVERCRATE_EXPECT( context, window.candidateSelected_[5] == (variant == 5U) &&
+											window.candidateSelected_[6] == (variant != 5U)) ;
+			DRIVERCRATE_EXPECT( context, window.selectDeviceCandidate( 5U)) ;
+			window.selectAllRecommendedUpdates() ;
+			DRIVERCRATE_EXPECT( context,
+							   window.candidateSelected_[5] && !window.candidateSelected_[6]) ;
+		}
+
 		DRIVERCRATE_EXPECT(
 			context,
 			!window.presentedInstallTerms_ ||
@@ -6041,10 +6110,13 @@ struct MainWindowMetadataTestAccess {
 	 * @param[in,out] window 非通信factoryを持つ所有Windowです
 	 * @param[in,out] context 原assertion集計先です
 	 * @param[in] deliver 元結果dialogを閉じる同期関数です
+	 * @param[in] cancelMedia 音声の事前注意を既定の拒否で閉じる同期関数です
 	 */
 	static void verifyRemainingInstallDisplay( MainWindow &window, test::TestContext &context,
 											  void ( *deliver)( MainWindow &, const WorkerEvent &,
-															  test::TestContext &))
+															  test::TestContext &),
+											  void ( *cancelMedia)( MainWindow &,
+																  test::TestContext &))
 	{
 		DRIVERCRATE_EXPECT( context, window.controller_.state() == ApplicationState::IDLE &&
 										!window.canChangeRecommendedFilter()) ;
@@ -6091,6 +6163,15 @@ struct MainWindowMetadataTestAccess {
 
 		window.candidateSelected_[7] = false ;
 		window.applyCandidateSelectionToTree() ;
+		// 元の音声親を一時的に加え、注意を拒否した操作が実行に進まないことを確認します
+		UpdateCandidate currentMedia ;	// 選択中の音声機器に対応する現在行です
+		currentMedia.deviceIdentity	  = window.candidates_[4].deviceIdentity ;
+		currentMedia.current		  = true ;
+		currentMedia.hasMediaChildren = true ;
+		window.candidates_.push_back( std::move( currentMedia)) ;
+		cancelMedia( window, context) ;
+		window.candidates_.pop_back() ;
+		DRIVERCRATE_EXPECT( context, window.controller_.state() == ApplicationState::SCAN_READY) ;
 		const auto remaining = window.candidateItems_[7] ;	// 再生成してはならない残行です
 		// 分類を開いて元の残行へcaret/先頭を結びます
 		for( auto item = TreeView_GetRoot( window.updateTree_); item;
@@ -6240,7 +6321,7 @@ struct MainWindowMetadataTestAccess {
 		}
 
 		// 同じ分類器へ一条件ずつの未完了/曖昧入力を渡し、成功へ補完しません
-		for( unsigned mode = 0U; mode < 14U; ++mode) {
+		for( unsigned mode = 0U; mode < 16U; ++mode) {
 			window.completedInstallCandidates_.clear() ;
 			window.candidates_[0].requiredExtensionCount = mode == 8U ? 1U : 0U ;
 			InstallResult		  boundary ;	// 観測なし成功と表示未完了を区別します
@@ -6332,6 +6413,18 @@ struct MainWindowMetadataTestAccess {
 						 .reflection	 = DriverPlanReflectionState::INSTALL_API_COMPLETED}) ;
 					break ;
 
+				// 元機器だけが関連機能を再確認できなかった場合は表示を続けます
+				case 14U:
+				// 他機器の関連機能の確認結果を流用しません
+				case 15U: {
+					PostInstallDeviceObservation observed ;	// 元の関連機能の確認不成立です
+					observed.observation.deviceIdentity =
+						mode == 14U ? window.candidates_[0].deviceIdentity : L"another-parent" ;
+					observed.mediaChildrenUnverified = true ;
+					boundary.currentDevices.push_back( std::move( observed)) ;
+					break ;
+				}
+
 				// 有限列挙の外側には試験入力を補いません
 				default:
 					break ;
@@ -6341,7 +6434,7 @@ struct MainWindowMetadataTestAccess {
 			window.recordCompletedInstallCandidates( boundary, mode == 11U ? session + 1U : session) ;
 			DRIVERCRATE_EXPECT(
 				context, window.hideCompletedInstallDevice( window.candidates_[0].deviceIdentity) ==
-							 (mode == 0U || mode == 13U)) ;
+							 (mode == 0U || mode == 13U || mode == 15U)) ;
 		}
 
 		window.candidates_[0].requiredExtensionCount = 0U ;
@@ -7303,10 +7396,16 @@ struct MainWindowMetadataTestAccess {
 				return ;
 			}
 
+			// 閲覧だけの機器や空分類は推奨一覧に残しません
+			DRIVERCRATE_EXPECT( context, !window.candidateItems_[1] && !window.candidateItems_[3] &&
+											!window.candidateItems_[4] &&
+											TreeView_GetCount( window.updateTree_) == 0U) ;
+			SendMessageW( window.recommendedOnlyCheckbox_, BM_SETCHECK, BST_UNCHECKED, 0) ;
+			window.handleRecommendedFilterChange() ;
 			const auto &reference = window.candidates_[1] ;				// 登録版より新しい元ZIP参照です
 			const auto	item	  = window.candidateItems_[1] ;			// 同端末の実Tree行です
 			const auto	rowIndex  = window.candidateRowIndexes_[1] ;	// 表示列の元行位置です
-			DRIVERCRATE_EXPECT( context, window.visibleInRecommendedFilter( reference) && item &&
+			DRIVERCRATE_EXPECT( context, !window.visibleInRecommendedFilter( reference) && item &&
 											rowIndex < window.treeRows_.size()) ;
 			// 表示された場合だけ三列の値とWin32のstate imageを調べます
 			if( item && rowIndex < window.treeRows_.size()) {
@@ -7333,7 +7432,7 @@ struct MainWindowMetadataTestAccess {
 			}
 
 			DRIVERCRATE_EXPECT(
-				context, !window.candidateItems_[3] && window.inspectionTargetFor( reference) &&
+				context, window.candidateItems_[3] && window.inspectionTargetFor( reference) &&
 							 !window.selectDeviceCandidate( 1U) &&
 							 !window.controller_.isInstallCandidateAllowed( reference.identity) &&
 							 window.checkedCandidateIndexes().empty() &&
@@ -7342,6 +7441,9 @@ struct MainWindowMetadataTestAccess {
 			unbound.inspectionTargetIdentity = L"ui-zip-absent-target" ;
 			DRIVERCRATE_EXPECT( context, !window.inspectionTargetFor( unbound) &&
 											!window.visibleInRecommendedFilter( unbound)) ;
+			SendMessageW( window.recommendedOnlyCheckbox_, BM_SETCHECK, BST_CHECKED, 0) ;
+			window.handleRecommendedFilterChange() ;
+			DRIVERCRATE_EXPECT( context, TreeView_GetCount( window.updateTree_) == 0U) ;
 
 			OfficialPreparationApproval approval{
 				0U,
@@ -8533,114 +8635,118 @@ bool isPreparationDialogMode( const DialogMode mode) noexcept
 
 /** @brief 同期dialog内のtimerが借用する、UI thread限定の操作状態 */
 struct DialogState {
+	/// 未成立一覧の操作を選ぶ人工ケース番号。通常の詳細画面では未指定
+	std::optional<unsigned> issueCase ;
 	/// 検索後の実確認中にcommand再入だけを検査する同scopeの非所有Windowです
-	MainWindow			 *searchWindow{} ;
+	MainWindow			   *searchWindow{} ;
 	/// 復元なし本人判断の直前にだけ与える原期限/選択変更のfixtureです
-	std::function<void()> restoreBeforeChoice ;
+	std::function<void()>	restoreBeforeChoice ;
 	/// 同TaskDialog中の実Tree選択を変更する拒否例です
-	bool				  restoreChangeSelection{} ;
+	bool					restoreChangeSelection{} ;
 	/// 本体がpostした元通知のcopyです。確認中に一度だけ同通知を再送します
-	std::optional<MSG>	  searchReplay ;
+	std::optional<MSG>		searchReplay ;
 	/// 同確認中の検索・準備・重複通知の再入拒否を観測済みの場合trueです
-	bool				  searchReentryChecked{} ;
+	bool					searchReentryChecked{} ;
 	/// 原HTML文書から抽出される固定title付き全文を照合する場合trueです
-	bool				  htmlTerms{} ;
+	bool					htmlTerms{} ;
 	/// 原対象別TaskDialogへの明示取得判断数です
-	unsigned			  acquisitionDecisionDialogs{} ;
+	unsigned				acquisitionDecisionDialogs{} ;
 	/// 原最終件数MessageBoxへの明示判断数です
-	unsigned			  finalConfirmationDialogs{} ;
+	unsigned				finalConfirmationDialogs{} ;
 	/// 第二EULAだけの元署名source subject差を固定期待へ結びます
-	bool				  secondTermsSubject{} ;
+	bool					secondTermsSubject{} ;
 	/// 第二EULAだけの元署名公開revision差を固定期待へ結びます
-	bool				  secondTermsRevision{} ;
+	bool					secondTermsRevision{} ;
 	/// 実EULA全文controlを読んだ回数です
-	unsigned			  eulaDialogs{} ;
+	unsigned				eulaDialogs{} ;
 	/// 最初の所有dialogの低位control構成を一度だけ観測します
-	unsigned			  popupObservations{} ;
+	unsigned				popupObservations{} ;
 	/// 元MainWindowが順序固定で表示するTaskDialog数です
-	unsigned			  preparationTaskDialogs{} ;
+	unsigned				preparationTaskDialogs{} ;
 	/// 原全文・出典・改訂の表示が一致した場合trueです
-	bool				  eulaValid{true} ;
+	bool					eulaValid{true} ;
 	/// Assertionの集計先。Timerより長く生存する
-	TestContext			 *context{} ;
+	TestContext			   *context{} ;
 	/// 本試験が所有するMainWindow
-	HWND				  owner{} ;
+	HWND					owner{} ;
 	/// 今回操作するdialog種別
-	DialogMode			  mode{DialogMode::ACCEPT} ;
+	DialogMode				mode{DialogMode::ACCEPT} ;
 	/// 同じ確認本文に表示する対象端末の名前です。同期dialog中だけ借用します
-	std::wstring_view	  firmwareDeviceName{} ;
+	std::wstring_view		firmwareDeviceName{} ;
 	/// 確認本文に表示しない相手端末の名前です。同期dialog中だけ借用します
-	std::wstring_view	  firmwarePeerName{} ;
+	std::wstring_view		firmwarePeerName{} ;
 	/// 対象端末の公式必須版です。同期dialog中だけ借用します
-	std::wstring_view	  firmwareVersion{} ;
+	std::wstring_view		firmwareVersion{} ;
 	/// 機器別のYES/NO、0はEnterで既定NOを選びます
-	int					  firmwareResponse{} ;
+	int						firmwareResponse{} ;
 	/// 初期選択空を検査済みの場合true
-	bool				  handled{} ;
+	bool					handled{} ;
 	/// Queue拒否に伴う固定error dialogを期待する場合true
-	bool				  allowError{} ;
+	bool					allowError{} ;
 	/// 期待されたerror dialog数
-	unsigned			  errors{} ;
+	unsigned				errors{} ;
 	/// Timer tick数。250回でdialog待ちを打ち切る
-	unsigned			  ticks{} ;
+	unsigned				ticks{} ;
 	/// Timeoutまたはcallback例外を検出した場合true
-	bool				  failed{} ;
+	bool					failed{} ;
 	/// 読取り専用詳細本文
-	std::wstring		  details ;
+	std::wstring			details ;
+	/// 結果メッセージボックスのタイトルを保持します
+	std::wstring			resultTitle ;
 	/// 合成画像だけの固定出力名
-	std::wstring		  captureName{L"details"} ;
+	std::wstring			captureName{L"details"} ;
 	/// 二段階の通常導線で汎用取得dialogが一つでも出たら失敗にする場合trueです
-	bool				  twoStep{} ;
+	bool					twoStep{} ;
 	/// 通常SearchでEULAが表示された場合も自動同意せず拒否する場合trueです
-	bool				  rejectEula{} ;
+	bool					rejectEula{} ;
 	/// この有限caseで画像を保存する場合trueです。Release回帰はcontrol検査だけを行えます
-	bool				  captureDetails{true} ;
+	bool					captureDetails{true} ;
 	/// 任意規約の閲覧で同意button不在と偽装IDYESの非実行を確認する場合trueです
-	bool				  inlineTermsView{} ;
+	bool					inlineTermsView{} ;
 	/// 実際にdialogへ渡した生成本文を比較する同scopeの非所有Windowです
-	MainWindow			 *refreshWindow{} ;
+	MainWindow			   *refreshWindow{} ;
 	/// 元freshならtrue、元503/E_FAIL cacheならfalseです
-	bool				  refreshFresh{} ;
+	bool					refreshFresh{} ;
 	/// 修正後の具体値と閲覧座標を独立期待へassertする場合trueです
-	bool				  refreshStrict{} ;
+	bool					refreshStrict{} ;
 	/// 原probeと前後を区別する固定ASCII観測名です
-	const char			 *refreshStage{"none"} ;
+	const char			   *refreshStage{"none"} ;
 	/// 五列/原順/通知/ordinal境界を実tableで確認する場合trueです
-	bool				  historyTableProbe{} ;
+	bool					historyTableProbe{} ;
 	/// 表示集約後のordinal・連番・非選択hoverだけを照合する場合trueです
-	bool				  detailDisplayProbe{} ;
+	bool					detailDisplayProbe{} ;
 	/// 同表示で残した別情報のsuffix/tipを期待する場合trueです
-	bool				  detailDistinctInformation{} ;
+	bool					detailDistinctInformation{} ;
 	/// 初期highlightなしで閲覧可能かを元実controlで確認します
-	bool				  detailExpectNoInitial{} ;
+	bool					detailExpectNoInitial{} ;
 	/// 自作画像fixtureの初回描画がmessage loopを一巡した場合trueです
-	bool				  historyCaptureReady{} ;
+	bool					historyCaptureReady{} ;
 	/// 狭幅の実dialogへresizeする場合trueです
-	bool				  detailNarrow{} ;
+	bool					detailNarrow{} ;
 	/// 非負なら元choiceの初期highlightを照合します
-	int					  detailInitialEntry{-1} ;
+	int						detailInitialEntry{-1} ;
 	/// Enterで閲覧終了する場合trueです。候補を適用しません
-	bool				  detailEnterClose{} ;
+	bool					detailEnterClose{} ;
 	/// 明示選択buttonへAlt+Sを送る場合trueです
-	bool				  detailApplyAccessKey{} ;
+	bool					detailApplyAccessKey{} ;
 	/// 明示選択buttonへSpaceを送る場合trueです
-	bool				  detailApplySpace{} ;
+	bool					detailApplySpace{} ;
 	/// Device詳細の標準tableで閲覧するentry。負値なら初期表示を維持する
-	int					  detailEntry{-1} ;
+	int						detailEntry{-1} ;
 	/// この候補を選択buttonを明示操作する場合true
-	bool				  chooseDetailCandidate{} ;
+	bool					chooseDetailCandidate{} ;
 	/// 現在構成・失効候補の選択拒否を確認する場合false
-	bool				  detailSelectable{true} ;
+	bool					detailSelectable{true} ;
 	/// 非0なら同deviceの全観測・候補entry数を照合する
-	unsigned			  detailEntryCount{} ;
+	unsigned				detailEntryCount{} ;
 	/// 空でなければ実ボタンの表示文言を照合する同期中の借用値
-	std::wstring_view	  detailActionText{} ;
+	std::wstring_view		detailActionText{} ;
 	/// 空でなければ選択行の区分列を照合する同期中の借用値
-	std::wstring_view	  detailStateText{} ;
+	std::wstring_view		detailStateText{} ;
 	/// 音声候補をキーボードで移動して区分欄を照合する場合trueです
-	bool				  inspectAudioDetail{} ;
+	bool					inspectAudioDetail{} ;
 	/// 実ボタンを押す直前にのみ渡すスナップショット差替えの試験処理
-	std::function<void()> detailBeforeChoice ;
+	std::function<void()>	detailBeforeChoice ;
 } ;
 
 //------------------------------------------------------------------------------
@@ -9189,6 +9295,31 @@ void CALLBACK dialogTimer( HWND window, UINT message, UINT_PTR timer, DWORD tick
 	}
 
 	try {
+		// 実際の未成立画面で件数と各列の本文、除外ボタンの可否を検査する
+		if( state.issueCase && GetDlgItem( popup, IDC_PREP_ISSUES)) {
+			const auto list = GetDlgItem( popup, IDC_PREP_ISSUES) ;	// 実際の一覧
+			const bool all	= *state.issueCase == 10U ;				// 準備済みが一件もない条件
+			state.handled	= true ;
+			state.failed	= ListView_GetItemCount( list) != (all ? 2 : 1) ||
+						   (IsWindowEnabled( GetDlgItem( popup, IDRETRY)) != FALSE) == all ;
+			// 先頭のデバイス名と停止理由が空欄でないことを確かめる
+			for( int col = 0; col < 2; ++col) {
+				wchar_t value[256]{} ;	// 標準リストから取得する一行
+				ListView_GetItemText( list, 0, col, value, 256) ;
+				state.failed |= value[0] == 0 ;
+			}
+
+			// 内容検査の失敗では元の診断コードを同じ行で読めることを確認する
+			if( *state.issueCase == 1U) {
+				wchar_t code[32]{} ;	// 元のE_FAIL
+				ListView_GetItemText( list, 0, 2, code, 32) ;
+				state.failed |= std::wstring_view( code) != L"0x80004005" ;
+			}
+
+			SendMessageW( popup, WM_COMMAND, *state.issueCase == 9U ? IDRETRY : IDCANCEL, 0) ;
+			return ;
+		}
+
 		// 五秒を超える未処理dialogを残さず、試験失敗として閉じる
 		if( ++state.ticks > 250U) {
 			state.failed = true ;
@@ -9403,6 +9534,7 @@ void CALLBACK dialogTimer( HWND window, UINT message, UINT_PTR timer, DWORD tick
 		if( (state.mode == DialogMode::INDEX_INSTALL_RESULT ||
 			state.mode == DialogMode::INDEX_INSTALL_SELECTION_REQUIRED) &&
 		   (GetDlgItem( popup, IDOK) != nullptr || GetDlgItem( popup, IDCANCEL) != nullptr)) {
+			state.resultTitle = windowText( popup) ;
 			// 元結果の標準controlだけを読み、別Windowやdesktopをcaptureしません
 			for( HWND child = GetWindow( popup, GW_CHILD); child != nullptr;
 				child	   = GetWindow( child, GW_HWNDNEXT)) {
@@ -12081,8 +12213,8 @@ void runDefaultSelection846Ui( TestContext &context)
 	std::cerr << "SELECTION846 stage=created" << std::endl ;
 	const auto handle = Access::handle( *owner) ;	// private desktop上の所有HWNDです
 	ShowWindow( handle, SW_SHOW) ;
-	// 同じproduction scan入口へ固定七条件を順に渡します
-	for( unsigned variant = 1U; variant <= 6U; ++variant) {
+	// 同じproduction scan入口へ固定九条件を順に渡します
+	for( unsigned variant = 1U; variant <= 8U; ++variant) {
 		Access::defaultSelection846( *owner, context, variant) ;
 	}
 
@@ -12095,6 +12227,11 @@ void runDefaultSelection846Ui( TestContext &context)
 			DRIVERCRATE_EXPECT( context, captureWindow( handle, dpi == 96U ? L"selection846-96"
 																		 : L"selection846-192")) ;
 		}
+	}
+
+	// 撮影を伴わない同じ倍率の往復を先に済ませ、計測の両端を通常描画後に揃える
+	for( const UINT dpi : std::array{144U, 192U, 96U}) {
+		Access::checkboxDpi846( *owner, context, dpi) ;
 	}
 
 	GdiFlush() ;
@@ -12621,7 +12758,18 @@ void runInstallTreeViewUiScenarios( TestContext &context)
 
 		DRIVERCRATE_EXPECT( assertions, dialog.handled && !dialog.failed) ;
 	} ; // Captureを持たず、同期callback中だけ元Windowと集計先を借用します
-	Access::verifyRemainingInstallDisplay( window, context, deliver) ;
+	// 元のウィンドウだけを借り、音声機能の注意を拒否します
+	const auto cancelMedia = []( MainWindow &target, TestContext &assertions) {
+		DialogState	 dialog{.context = &assertions,
+							.owner	 = Access::handle( target),
+							.mode	 = DialogMode::INDEX_INSTALL_CANCEL} ;	// 既定ボタンも確認します
+		DialogDriver driver( dialog) ;										// 非通信の本画面に限定します
+		SendMessageW( dialog.owner, WM_COMMAND, MAKEWPARAM( IDC_INSTALL, BN_CLICKED), 0) ;
+		DRIVERCRATE_EXPECT( assertions, dialog.handled && !dialog.failed &&
+										   dialog.details.find( L"音声ドライバーを更新すると") !=
+											   std::wstring::npos) ;
+	} ;
+	Access::verifyRemainingInstallDisplay( window, context, deliver, cancelMedia) ;
 	Access::verifyPostInstallDisplay( window, context, deliver) ;
 	// Filter ON/OFFで同じ非零scroll・部分選択の保持を確認します
 	for( const bool filter : {true, false}) {
@@ -13156,8 +13304,37 @@ void runHistoryDisplayUiScenarios( TestContext &context)
 //------------------------------------------------------------------------------
 void runPreparationFailureUiScenarios( TestContext &context)
 {
-	// 九つの固定原因だけを別Windowへ送り、実取得や実導入は行いません
-	for( unsigned variant{}; variant < 9U; ++variant) {
+	// 同じ一組の検査へ二参照が一致する条件で、順位へ進む元参照数と関係位置を確認する
+	const std::array<std::wstring, 2> ids{L"first", L"second"} ;	// 別々の元候補
+	const auto						  identity = [&]( const std::size_t index) -> std::wstring_view {
+		   return ids.at( index) ;
+	} ; // この試験内でのみ識別子を借用する
+	using Matches = std::vector<std::pair<std::size_t, std::size_t>> ;
+	const Matches both{{0U, 11U}, {1U, 17U}} ;	// 同じINFと機器へ一致する二つの関係
+	// 先頭と末尾の両方で、選択した元位置だけを残す
+	for( std::size_t index{}; index < ids.size(); ++index) {
+		auto	   matches = both ;									// 元の順序を復元する
+		const auto intent  = std::span{ids}.subspan( index, 1U) ;	// 承認した一件
+		DRIVERCRATE_EXPECT( context, signed_index_candidate_binding_detail::narrowInfReferences(
+										matches, intent, identity) &&
+										matches.size() == 1U && matches.front() == both[index]) ;
+	}
+
+	auto ambiguous = both ;	// 同じ機器へ二つの意図を結合しない
+	DRIVERCRATE_EXPECT( context, !signed_index_candidate_binding_detail::narrowInfReferences(
+									ambiguous, ids, identity) &&
+									ambiguous.empty()) ;
+	ambiguous = both ;
+	DRIVERCRATE_EXPECT( context, !signed_index_candidate_binding_detail::narrowInfReferences(
+									ambiguous, {}, identity) &&
+									ambiguous.empty()) ;
+	Matches single{both.front()} ;	// 単独の検査は元の位置を保持する
+	DRIVERCRATE_EXPECT(
+		context, signed_index_candidate_binding_detail::narrowInfReferences( single, {}, identity) &&
+					 single.size() == 1U && single.front() == both.front()) ;
+
+	// 元の九条件と除外・全件未成立を別Windowで確認し、実取得や実導入は行わない
+	for( unsigned variant{}; variant < 11U; ++variant) {
 		MSG previousQuit{} ;	// 前Windowの通常終了通知だけを消費します
 		// WM_QUITを次のmodal driverへ持ち越しません
 		while( PeekMessageW( &previousQuit, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {
@@ -13175,7 +13352,26 @@ void runPreparationFailureUiScenarios( TestContext &context)
 
 		const auto handle = Access::handle( window) ;	// 同private desktopの実HWNDです
 		ShowWindow( handle, SW_SHOWNOACTIVATE) ;
-		Access::preparationFailure( window, context, variant) ;
+		// 正規に照合された未成立だけで一覧を開く
+		DialogState issues{.issueCase = variant,
+						   .context	  = &context,
+						   .owner	  = handle,
+						   .mode	  = DialogMode::DETAILS} ;
+		{
+			DialogDriver driver( issues) ;	// 同期画面が閉じるまでの操作
+			Access::preparationFailure( window, context, variant) ;
+		}
+		DRIVERCRATE_EXPECT( context,
+						   !issues.failed &&
+							   issues.handled == (variant <= 3U || variant == 7U || variant >= 9U)) ;
+		// 除外の確認と全件未成立では旧表示維持試験の操作を送らない
+		if( variant >= 9U) {
+			DRIVERCRATE_EXPECT( context, state->forbiddenCalls == 0U && state->restoreCalls == 0U &&
+											state->normalCalls == 0U) ;
+			SendMessageW( handle, WM_CLOSE, 0, 0) ;
+			continue ;
+		}
+
 		const auto	before = Access::simpleSelection( window) ;	// 閲覧で変更しない元選択です
 		// 元参照のreadonly初期highlightを実dialogで確認します
 		DialogState detail{.context = &context, .owner = handle, .mode = DialogMode::DETAILS} ;
@@ -13453,27 +13649,29 @@ void runHistoryUiScenarios( TestContext &context, const bool keysOnly = false)
 		return ;
 	}
 
-	const auto	before = Access::simpleSelection( window) ;	// 元別deviceの選択も保持します
 	DialogState restricted{
 		.context = &context, .owner = handle, .mode = DialogMode::DETAILS} ;	// filter ONです
 	restricted.captureDetails		 = false ;
 	restricted.historyTableProbe	 = true ;
 	restricted.detailEntry			 = 2 ;
 	restricted.detailEntryCount		 = 4U ;
-	restricted.detailSelectable		 = false ;
+	restricted.detailSelectable		 = true ;
 	restricted.chooseDetailCandidate = true ;
 	{
-		DialogDriver driver( restricted) ;	// readonly行への偽装commandも元guardへ渡します
+		DialogDriver driver( restricted) ;	// 推奨表示のまま詳細で旧版を選びます
 		Access::openCandidateDetails( window, 1U, NM_DBLCLK) ;
 	}
 	DRIVERCRATE_EXPECT( context, restricted.handled && !restricted.failed &&
-									Access::simpleSelection( window) == before) ;
-	Access::historyShowAll( window) ;
+									SendMessageW( GetDlgItem( handle, IDC_RECOMMENDED_ONLY),
+												 BM_GETCHECK, 0, 0) == BST_UNCHECKED) ;
+	const auto oldChoice = Access::simpleSelection( window) ;	// 旧版と別機器の選択
+	DRIVERCRATE_EXPECT( context, oldChoice.size() >= 2U && oldChoice[0] == 2U && oldChoice[1] == 4U) ;
 	DialogState all{.context = &context,
 					.owner	 = handle,
 					.mode	 = DialogMode::DETAILS} ;	// 同じ原候補のfilter OFFです
 	all.captureDetails		  = false ;
 	all.historyTableProbe	  = true ;
+	all.detailInitialEntry	  = 2 ;
 	all.detailEntry			  = 2 ;
 	all.detailEntryCount	  = 4U ;
 	all.detailSelectable	  = true ;
@@ -16907,6 +17105,9 @@ void runSignedIndexConsentFormatUiScenarios( TestContext			  &context,
 					display.handled && !display.failed && plan.scanSessionId != 0U &&
 						Access::controller( window).scanSessionId() == plan.scanSessionId &&
 						Access::controller( window).state() == ApplicationState::SCAN_READY) ;
+				DRIVERCRATE_EXPECT( context,
+								   (display.resultTitle == L"Windowsの再起動が必要です。") ==
+									   result.rebootRequired) ;
 				DRIVERCRATE_EXPECT( context, (display.details.find( L"Windowsの再起動が必要です") !=
 											 std::wstring::npos) == result.rebootRequired) ;
 				// 固定R01の復旧前停止では元選択を保持し、続行を明示的に中止します
