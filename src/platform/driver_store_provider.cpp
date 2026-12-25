@@ -2,7 +2,7 @@
 /**
  * @file driver_store_provider.cpp
  * @brief Driver Store provider実装
- * @version 02.05.00
+ * @version 02.05.01
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -170,6 +170,7 @@
  * Ver.02.03.00 Shunji Ogawa  2026/12/03  互換一覧で確認した格納済み新版を現在構成に付記
  * Ver.02.04.00 Shunji Ogawa  2026/12/04  同じStore関連付けを維持する子の指定導入を追加
  * Ver.02.05.00 Shunji Ogawa  2026/12/24  音声機器直下の関連機能を検索時と導入時に照合
+ * Ver.02.05.01 Shunji Ogawa  2026/12/25  順位監査と導入前後で重複IDの選択行を照合
  * </pre>
  *
  * @note SetupAPIによるPnP deviceとDriver Store履歴の列挙を実装します。選択された指定版は実行直前に再照合します。Native device identityと
@@ -3398,7 +3399,8 @@ NativeError bindingFailure( RequiredInfBindingDiagnostic *diagnostic, const Nati
 	nativeError				   = collectUniqueCandidateDriverNode(
 		   instanceId, infPath, package.className, package.providerName, candidateVersion,
 		   candidateDate, candidateSnapshot,
-		   confirmedModel != nullptr || storageModel || indexCompatible) ;
+		   confirmedModel != nullptr || storageModel || indexCompatible ||
+			   requiresDriverRankModel( before.hardwareIds, before.compatibleIds)) ;
 	// 検出した失敗を後続処理で上書きせず、同じ診断値を呼出し元へ返す
 	if( nativeError != 0) {
 		return bindingFailure( diagnostic, nativeError, InfBindingReject::CANDIDATE_NODE) ;
@@ -3465,7 +3467,7 @@ NativeError bindingFailure( RequiredInfBindingDiagnostic *diagnostic, const Nati
 		.candidateNativeClassGuid = candidateSnapshot.classGuid,
 	} ;
 	// 取得した証拠からrank判断を成立させられなければbindingを作らない
-	if( !evaluateOfficialDriverRank( evidence, rankAudit)) {
+	if( !evaluateOfficialDriverModelRank( evidence, candidateSnapshot.modelIds, rankAudit)) {
 		return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
 	}
 
@@ -9799,6 +9801,23 @@ NativeError DriverStoreProvider::auditOfficialInfRank( const ScanSessionId	  sca
 			   return nativeError ;
 		   }
 
+		   CandidateDriverNodeSnapshot selected ;	// 重複時の唯一最良のWindows行
+		   // 全行の順位だけでは端末の重複IDを解決できないため同じINFの選択行を固定する
+		   if( requiresDriverRankModel( before.hardwareIds, before.compatibleIds)) {
+			   const auto date = normalizeInfDriverDate( package.driverDate) ;	// Windowsと比較する暦日
+			   nativeError = collectUniqueCandidateDriverNode(
+				   instance->second, candidateInfPath, package.className, package.providerName,
+				   *candidateVersion, date.value_or( L""), selected, true) ;
+			   // 別の順位やクラス、同順位の複数行から選択を推測しない
+			   if( nativeError != 0 || selected.rank != candidateRank ||
+				  selected.infClassGuid != candidateInfClassGuid ||
+				  selected.classGuid != candidateNativeClassGuid) {
+				   markInfFailure( &failure, InfDiagnosticStage::RANK_EVIDENCE,
+								  InfDiagnosticOrigin::INTERNAL_CONTRACT) ;
+				   return nativeError != 0 ? nativeError : nativeErrorFromWin32( ERROR_RETRY) ;
+			   }
+		   }
+
 		   DeviceRankSnapshot after ;	// Rank取得後に再取得するdeviceと現在driver metadata
 		   failure.phase = InfDiagnosticPhase::CURRENT_AFTER ;
 		   nativeError	 = readDeviceRankSnapshot( instance->second, after, &failure) ;
@@ -9839,7 +9858,7 @@ NativeError DriverStoreProvider::auditOfficialInfRank( const ScanSessionId	  sca
 			   .candidateNativeClassGuid = candidateNativeClassGuid,
 		   } ;
 		   // rank判定に必要な証拠が整合しなければ監査成功としない
-		   if( !evaluateOfficialDriverRank( evidence, audit)) {
+		   if( !evaluateOfficialDriverModelRank( evidence, selected.modelIds, audit)) {
 			   markInfFailure( &failure, InfDiagnosticStage::RANK_EVIDENCE,
 							  InfDiagnosticOrigin::INTERNAL_CONTRACT) ;
 			   return nativeErrorFromWin32( ERROR_INVALID_DATA) ;
@@ -11551,7 +11570,7 @@ NativeError DriverStoreProvider::createOfficialInfInstallBindingImpl(
 	}
 
 	// 元Modelsを固定したWindows選択は登録後の同じnodeへ全IDを引き継ぎます
-	if( storageModel || signedModelSelection) {
+	if( storageModel || signedModelSelection || !candidateSnapshot.modelIds.empty()) {
 		record.candidate.modelIds = std::move( candidateSnapshot.modelIds) ;
 	}
 

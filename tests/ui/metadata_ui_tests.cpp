@@ -2,7 +2,7 @@
 /**
  * @file metadata_ui_tests.cpp
  * @brief 製品と同じWin32画面の情報検索専用内部試験
- * @version 01.77.00
+ * @version 01.77.01
  * @date 2026/11/11
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -141,6 +141,7 @@
  * Ver.01.75.00 Shunji Ogawa  2026/12/24  同一機器とINFの重複参照を一件へ解決することを確認
  * Ver.01.76.00 Shunji Ogawa  2026/12/24  閲覧専用行の表示切替と部分失敗時の再起動通知を確認
  * Ver.01.77.00 Shunji Ogawa  2026/12/24  音声機能の確認未完了時は基本更新成功でも行を保持
+ * Ver.01.77.01 Shunji Ogawa  2026/12/25  音声登録移行の保留と候補選択不可を確認
  * </pre>
  *
  * @note 明示optionでのみ起動し、実device・network・取得・復旧・導入へ接続しない
@@ -4553,6 +4554,8 @@ struct MainWindowMetadataTestAccess {
 				Stage::PARENT, static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_NOT_READY))},
 			AudioComponentAuditStatus{
 				Stage::CONTENT, static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_INVALID_DATA))},
+			AudioComponentAuditStatus{Stage::OWNERSHIP, static_cast<NativeError>( HRESULT_FROM_WIN32(
+															ERROR_REVISION_MISMATCH))},
 			AudioComponentAuditStatus{}} ;	// 親停止では設定を補わず、一般候補に音声状態を付けません
 		// 異なる元候補と版を対応づけるため、元順を保って索引候補を作ります
 		for( std::size_t index{}; index < STATES.size(); ++index) {
@@ -8877,12 +8880,13 @@ std::wstring hoverDeviceCell( const HWND dialog, const int row, const int column
 //------------------------------------------------------------------------------
 void inspectAudioDetailRows( const HWND dialog, const HWND table, TestContext &context)
 {
-	constexpr std::array<std::wstring_view, 6U> STATUSES{
+	constexpr std::array<std::wstring_view, 7U> STATUSES{
 		L"導入保留（依存設定の保持は未確認）",
 		L"導入保留（障害回復設定の保持は未確認）",
 		L"導入保留（依存・障害回復の保持は未確認）",
 		L"音声コンポーネントの親機器が動作中か確認できませんでした。",
 		L"配布物の音声コンポーネントを確認できませんでした。",
+		L"既存の音声COM登録を引き継げません。メーカーの音声パッケージを確認してください。",
 		L"配布情報のみ・未取得・導入不可"} ;	// 元候補の順で独立に固定した表示期待です
 	constexpr std::wstring_view DEPENDENCIES =
 		L"依存設定を更新後も保持できるか未確認" ;	// 依存設定の補足です
@@ -8926,10 +8930,12 @@ void inspectAudioDetailRows( const HWND dialog, const HWND table, TestContext &c
 						ListView_GetStringWidth( table, status) + padding &&
 					tip.starts_with( L"この機器への適合を確認しました。インストールは保留中です。")) ;
 		}
-		// 親停止と配布物内容不成立では、同じ行にだけ元診断を表示します
-		else if( row <= 5) {
-			DRIVERCRATE_EXPECT( context, tip == std::wstring{expected} +
-												   (row == 4 ? L" 0x80070015" : L" 0x8007000D")) ;
+		// 親停止、配布物内容不成立と共有登録不一致では、同じ行にだけ元診断を表示します
+		else if( row <= 6) {
+			DRIVERCRATE_EXPECT( context,
+							   tip == std::wstring{expected} + (row == 4   ? L" 0x80070015"
+																: row == 5 ? L" 0x8007000D"
+																		   : L" 0x8007051A")) ;
 		}
 		// 同じ機器の別候補へ音声の診断を転用しません
 		else {

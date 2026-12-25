@@ -2,7 +2,7 @@
 /**
  * @file app.rc
  * @brief DriverCrate Windows resource定義
- * @version 01.58.00
+ * @version 01.58.01
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -142,6 +142,7 @@
  * Ver.01.56.00 Shunji Ogawa  2026/12/24  復元ポイント一覧の確認失敗と再検索の案内を明確化
  * Ver.01.57.00 Shunji Ogawa  2026/12/24  成功時も再起動要求を結果の先頭に表示
  * Ver.01.58.00 Shunji Ogawa  2026/12/24  音声機能を伴う更新の事前確認と復旧案内を追加
+ * Ver.01.58.01 Shunji Ogawa  2026/12/25  音声の共有登録が一致しない場合の案内を追加
  * </pre>
  *
  * @note Application icon、executable version、manifest、および日本語UI文字列を定義します
@@ -536,6 +537,7 @@ BEGIN
 	IDS_DETAIL_AUDIO_PARENT "音声コンポーネントの親機器が動作中か確認できませんでした。"
 	IDS_DETAIL_AUDIO_REGISTERED "現在使用中の署名付き音声ドライバーを確認できませんでした。"
 	IDS_DETAIL_AUDIO_SELECTION "Windowsでの適合とドライバーの優先順位を確認できませんでした。"
+	IDS_DETAIL_AUDIO_CHANGED "既存の音声COM登録を引き継げません。メーカーの音声パッケージを確認してください。"
 	IDS_DETAIL_AUDIO_OWNERSHIP "現在の音声サービスと共有設定を確認できませんでした。"
 	IDS_DETAIL_AUDIO_RECHECK "候補や機器の状態を再確認できませんでした。更新を検索し直してください。"
 	IDS_DETAIL_AUDIO_OBSERVED "この機器への適合を確認しました。インストールは保留中です。"

@@ -2,7 +2,7 @@
 /**
  * @file inf_dependency_native.cpp
  * @brief 実path・署名・OSを固定する非実行INF依存adapterの実装
- * @version 01.58.00
+ * @version 01.59.00
  * @date 2026/10/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -88,6 +88,7 @@
  * Ver.01.56.00 Shunji Ogawa  2026/11/29  新規PCIフィルターの同名サービスと配備先の競合を確認
  * Ver.01.57.00 Shunji Ogawa  2026/11/29  元サービスの全照合結果をPCIフィルターの端末別計画に渡す
  * Ver.01.58.00 Shunji Ogawa  2026/12/03  Windows標準音声INFを元署名と対応Storeへ固定して読み取る
+ * Ver.01.59.00 Shunji Ogawa  2026/12/25  正規の音声CapX選択と二つの保護コピーを照合
  * </pre>
  *
  * @note 共通内容factoryの私有選択節へ接続します。旧引数経路のpackage由来は未検査を維持します
@@ -1561,6 +1562,8 @@ private:
 	std::uint64_t							 storAhciInboxDocument_{} ;
 	/// 正規WindowsとDriver Storeが一致した収集専用同梱WinUSB文書。適用なしの場合0
 	std::uint64_t							 winUsbInboxDocument_{} ;
+	/// 標準音声CapXの署名と同一Storeを確認した文書。選択外なら0
+	std::uint64_t							 wdmAudioCapXDocument_{} ;
 	/// 元NVMeのHW節が参照する正規PCI INFの文書識別子です
 	std::uint64_t							 pciNvmeInboxDocument_{} ;
 	/// 固定RunOnceだけが発行する遅延登録factです
@@ -4147,6 +4150,18 @@ NativeError NativeLoader::verifyTypedEffects( const InfDependencyNativeResult &r
 				return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
 			}
 
+			// 保護された正規音声INFの機器節だけをCapXの全登録検査へ接続する
+			if( section.context == SystemInfContext::DEVICE &&
+			   equalName( section.name, L"mssysfx.CopyFilesAndRegisterCapX") &&
+			   equalName( files_[document->fileIndex]->path, windows_ + L"\\INF\\wdmaudio.inf")) {
+				// 別文書の同名選択で先に到達した文書を上書きしない
+				if( wdmAudioCapXDocument_ != 0U && wdmAudioCapXDocument_ != section.document) {
+					return HRESULT_FROM_WIN32( ERROR_DUP_NAME) ;
+				}
+
+				wdmAudioCapXDocument_ = section.document ;
+			}
+
 			// 同じWindowsの正規INFを、原署名と一致するStoreの検査後にだけ型へ結びます
 			if( sdHostCollector &&
 			   equalName( files_[document->fileIndex]->path, windows_ + L"\\INF\\sdbus.inf")) {
@@ -4302,6 +4317,7 @@ NativeError NativeLoader::verifyTypedEffects( const InfDependencyNativeResult &r
 	api.pciNvmeInboxDocument	  = pciNvmeInboxDocument_ ;
 	api.storAhciInboxDocument	  = storAhciInboxDocument_ ;
 	api.winUsbInboxDocument		  = winUsbInboxDocument_ ;
+	api.wdmAudioCapXDocument	  = wdmAudioCapXDocument_ ;
 	api.wifiBusInboxDocument	  = wifiBusInboxDocument ;
 	api.netPciAspmMachineDocument = netPciAspmMachineDocument_ ;
 	api.netPciAspmPciDocument	  = netPciAspmPciDocument_ ;
@@ -4409,6 +4425,8 @@ NativeError NativeLoader::verifyTypedEffects( const InfDependencyNativeResult &r
 					 section.document == pciNvmeInboxDocument_ ||
 					 section.document == storAhciInboxDocument_ ||
 					 section.document == winUsbInboxDocument_ ||
+					 (section.document == wdmAudioCapXDocument_ &&
+					  equalName( section.name, L"FXCapX.AddReg")) ||
 					 section.document == wifiBusInboxDocument ||
 					 section.document == netPciAspmPciDocument_ ||
 					 section.document == pciBridgePciDocument_ ||
@@ -5829,6 +5847,7 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 		}
 	}
 
+	bool capXCopied{} ;	// 両DLLの同一配備と元CATを確認した場合だけ成立する
 	// Needsで要求された正確な節だけを作用検査します
 	for( std::size_t ordinal = 0U; ordinal < effectSections.size(); ++ordinal) {
 		const auto &visited = effectSections[ordinal] ;	// 同元graphの正確な節です
@@ -5907,8 +5926,12 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 								   visited.identity == documents_.front().value.identity &&
 								   // 元フィルターのコピーです
 								   equalName( visited.section, selectedBase_) ;
-		const bool protectedInboxCopy = pciBridgeCopy || sdBusCopySection || portsCopySection ||
-										nvmeCopySection || ahciCopySection ||
+		const bool capXCopy = wdmAudioCapXDocument_ != 0U &&
+							  visited.identity == wdmAudioCapXDocument_ &&
+							  // 登録と同じ機器節
+							  equalName( visited.section, L"mssysfx.CopyFilesAndRegisterCapX") ;
+		const bool protectedInboxCopy = capXCopy || pciBridgeCopy || sdBusCopySection ||
+										portsCopySection || nvmeCopySection || ahciCopySection ||
 										winUsbCopySection ;	// 型付き標準作用の元保護コピーだけです
 		const HINF opened = SetupOpenInfFileW( files_[fileIndex]->path.c_str(), nullptr,
 											  INF_STYLE_WIN4 | INF_STYLE_CACHE_DISABLE,
@@ -6096,7 +6119,7 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 			}
 
 			// 空copyと過大を未検査のまま認定しません
-			if( fields == 0U || fields > 64U || (pciFilterCopy && fields != 1U)) {
+			if( fields == 0U || fields > 64U || ((pciFilterCopy || capXCopy) && fields != 1U)) {
 				return E_INVALIDARG ;
 			}
 
@@ -6176,6 +6199,11 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 						return E_INVALIDARG ;
 					}
 
+					// 二つの標準音声DLLを一度だけ元登録のリストへ結合する
+					if( capXCopy && (capXCopied || rows != 2 || !equalName( list, L"FX.CopyList"))) {
+						return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
+					}
+
 					// 元PCI配布は保護付きの正規PCI_COPYFILES一行だけを使います
 					if( pciBridgeCopy && (rows != 1 || !equalName( list, L"PCI_COPYFILES"))) {
 						return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
@@ -6230,6 +6258,24 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 							return error ;
 						}
 
+						// CapXは無名の保護コピー二行を元登録順で要求する
+						if( capXCopy) {
+							std::wstring copyKey ;	// 元行が名前付きかを区別する
+							const auto	 keyError =
+								// 無名ならパラメータ不正
+								field( copy, 0U, copyKey) ;
+							// 同名への代入や異なるファイルへの差し替えも許可しない
+							if( keyError != HRESULT_FROM_WIN32( ERROR_INVALID_PARAMETER) ||
+							   !equalName( name,
+										  position == 0 ? L"WMALFXGFXDSP.dll" : L"SysFxUI.dll")) {
+								return keyError != 0U && keyError != HRESULT_FROM_WIN32(
+																		 ERROR_INVALID_PARAMETER)
+										   ? keyError
+										   : static_cast<NativeError>(
+												 HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED)) ;
+							}
+						}
+
 						// 同じWindowsのpci.sysだけをこの保護コピーの対象にします
 						if( (pciBridgeCopy && !equalName( name, L"pci.sys")) ||
 						   (pciFilterCopy && !equalName( name, pciBridgeFilterService_ + L".sys"))) {
@@ -6278,8 +6324,8 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 							// 既存のコピー条件を維持し、補助サービスの全欄も元証拠に照合する
 							if( error != 0 ||
 							   (auxiliaryCopy && option != auxiliaryCopy->fields[value - 1U]) ||
-							   (serialEnumeratorOnly && portsCopySection && value < 4U &&
-								!option.empty()) ||
+							   ((capXCopy || (serialEnumeratorOnly && portsCopySection)) &&
+								value < 4U && !option.empty()) ||
 							   (!option.empty() &&
 								!((value == 2U && equalName( option, name)) ||
 								  (value == 4U &&
@@ -6393,6 +6439,7 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 						// 有限なWindows/System32とdrivers以外は未確認です
 						if( !SetupGetIntField( &destination, 1U, &dirId) ||
 						   (dirId != 11 && dirId != 12) || SetupGetFieldCount( &destination) > 2U ||
+						   (capXCopy && (dirId != 11 || SetupGetFieldCount( &destination) != 1U)) ||
 						   (pciBridgeCopy &&
 							(dirId != 12 || SetupGetFieldCount( &destination) != 1U))) {
 							return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
@@ -6500,6 +6547,7 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 					nvmeCopy   = nvmeCopy || nvmeCopySection ;
 					ahciCopy   = ahciCopy || ahciCopySection ;
 					winUsbCopy = winUsbCopy || winUsbCopySection ;
+					capXCopied = capXCopied || capXCopy ;
 
 					// 収集時に確認した実sourceと配備済み同byteも終了時に元CATへ再照合します
 					if( collector_) {
@@ -6550,6 +6598,11 @@ NativeError NativeLoader::verifyNeedsEffects( const InfDependencyNativeResult	&r
 
 	// AHCIの順位と同じ元CATの保護コピーを両方検査した場合だけ確定する
 	if( storAhciInboxDocument_ != 0U && (!ahciScore || !ahciCopy)) {
+		return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
+	}
+
+	// 登録の一致だけでは保護コピーの検査を代替しない
+	if( wdmAudioCapXDocument_ != 0U && !capXCopied) {
 		return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;
 	}
 

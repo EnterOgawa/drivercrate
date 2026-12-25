@@ -2,7 +2,7 @@
 /**
  * @file system_inf_effects_internal.cpp
  * @brief 選択SYSTEM原文の閉じた作用を二相で検査します
- * @version 01.16.00
+ * @version 01.17.00
  * @date 2026/11/13
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -37,6 +37,7 @@
  * Ver.01.14.00 Shunji Ogawa  2026/11/27  空白付きDisplay補助サービスの構成と変更権限を照合
  * Ver.01.15.00 Shunji Ogawa  2026/11/29  機器別PCI ASPMの同梱二文書と一つのDWORDを検査
  * Ver.01.16.00 Shunji Ogawa  2026/11/29  選択機器の同梱PCIブリッジ三節と元起動作用を検査
+ * Ver.01.17.00 Shunji Ogawa  2026/12/25  標準音声CapXの全登録と二つの実体を照合
  * </pre>
  *
  * @note 全原文/参照/実file確認後だけ私有tupleを返し、導入/registry/SCM変更を行いません
@@ -45,6 +46,7 @@
 //------------------------------------------------------------------------------
 #include "platform/system_inf_effects_internal.h"
 #include "platform/inf_dependency_native.h"
+#include "platform/official_file_verifier.h"
 #include <Windows.h>
 #include <Aclapi.h>
 #include <Sddl.h>
@@ -2922,6 +2924,115 @@ NativeError verifyPciBridgeInboxEffects( EffectState &state)
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 元の標準音声文書でのみCapXの全登録を通常の媒体メタデータから区別する
+ * @param[in] api 同期検査中に署名とStoreを確認した文書の識別子
+ * @param[in] source 同じ選択から到達した登録節
+ * @return 元の機器節から参照した同一文書のCapX登録節ならtrue
+ */
+//------------------------------------------------------------------------------
+bool isCapXRegistry( const SystemInfEffectApi &api, const SystemInfSection &source)
+{
+	return api.wdmAudioCapXDocument != 0U && source.document == api.wdmAudioCapXDocument &&
+		   source.context == SystemInfContext::REGISTRY &&
+		   source.scope == SystemInfContext::DEVICE && source.owner.empty() &&
+		   same( source.name, L"FXCapX.AddReg") ;
+}
+//------------------------------------------------------------------------------
+/**
+ * @brief 選択した標準音声CapXの二つの指示と全登録を原順に照合し、両DLLを確認する
+ * @param[in,out] state 全節の列挙結果と同じ文書を読む同期検査。失敗時は最初の拒否地点を保持する
+ * @return 対象外又は完全一致なら0、未知の構成や署名不成立はHRESULT
+ * @note 先頭から各15行が二つのAPO、残る18行が設定画面と型ライブラリ。署名とコピーの証拠は別に必要
+ * @see docs/adr/0648-driver-preparation-evidence.md
+ */
+//------------------------------------------------------------------------------
+NativeError verifyCapXEffects( EffectState &state)
+{
+	const auto document = state.api.wdmAudioCapXDocument ;	// 文書の署名と選択を確認した場合だけ非零
+	// 他の媒体では従来のCOM検査を維持する
+	if( document == 0U) {
+		return 0U ;
+	}
+
+	constexpr std::wstring_view DIGEST =
+		L"e4fc1f0fac013035a46d1a9326615a9a8782897f05988548a562ca2f3739a859" ;	// 原48行の全欄
+	constexpr std::size_t UNITS = 4714U ;										// 空欄を含む各欄の末尾に零を一つ付けたUTF-16単位数
+	std::wstring		  fields ;												// 比較前に元欄の境界を保持する
+	std::size_t			  directives{} ;										// 元節の指示数
+	std::size_t			  registrations{} ;										// 元登録の行番号
+	// 他の標準音声登録は独立に検査し、CapXの二節だけをこの照合に使う
+	for( const auto &effect : state.result.effects) {
+		const auto &source = effect.source ;	// 同じ行の参照先
+		const auto &row	   = effect.row ;		// 省略のない元欄
+		// 別文書には同名の登録があってもこの例外を使わない
+		if( source.document != document) {
+			continue ;
+		}
+
+		// 保護コピーと登録を二つの独立した指示に限定する
+		if( same( source.name, L"mssysfx.CopyFilesAndRegisterCapX")) {
+			// 別の所有者、追加行、参照先の差し替えを認めない
+			if( source.context != SystemInfContext::DEVICE ||
+			   source.scope != SystemInfContext::DEVICE || !source.owner.empty() ||
+			   directives >= 2U || row.ordinal != directives ||
+			   !same( row.key, directives == 0U ? L"CopyFiles" : L"AddReg") ||
+			   row.values.size() != 1U ||
+			   !same( row.values.front(), directives == 0U ? L"FX.CopyList" : L"FXCapX.AddReg")) {
+				return rejected( state, SystemInfDiagnosticStage::COM_METADATA) ;
+			}
+
+			++directives ;
+		}
+		// 全欄の境界と元順を確認してから固定の登録内容と比較する
+		else if( isCapXRegistry( state.api, source)) {
+			// key指定や余分な欄を捨てて同じ登録にはしない
+			if( !row.key.empty() || row.ordinal != registrations || registrations >= 48U ||
+			   row.values.size() != 5U) {
+				return rejected( state, SystemInfDiagnosticStage::COM_METADATA) ;
+			}
+
+			++registrations ;
+			// root、パス、値名、型、データの順で、空欄も含めて区切る
+			for( const auto &value : row.values) {
+				// 区切りの混入と全長超過を追加前に拒否する
+				if( value.size() >= UNITS - fields.size() || value.find( L'\0') != value.npos) {
+					return rejected( state, SystemInfDiagnosticStage::COM_METADATA) ;
+				}
+
+				fields.append( value).push_back( L'\0') ;
+			}
+		}
+	}
+
+	// 部分的な登録や異なる指示の組を実体検査へ進めない
+	if( directives != 2U || registrations != 48U || fields.size() != UNITS) {
+		return rejected( state, SystemInfDiagnosticStage::COM_METADATA) ;
+	}
+
+	std::string bytes( fields.size() * sizeof( wchar_t), '\0') ;	// WindowsのUTF-16LE、BOMなし
+	std::memcpy( bytes.data(), fields.data(), bytes.size()) ;
+	std::wstring digest ;										// 大文字小文字や空欄も区別する原順の比較値
+	auto		 error = computeBytesSha256( bytes, digest) ;	// 既存の上限付きCNG検査
+	// 原登録の差異は一欄でも拒否し、計算失敗は元の診断を返す
+	if( error != 0U || digest != DIGEST) {
+		return error != 0U ? error : rejected( state, SystemInfDiagnosticStage::COM_METADATA) ;
+	}
+
+	// 固定登録の両モジュールを同じWindowsの保護と署名へ接続する
+	for( const auto path :
+		{L"%SystemRoot%\\System32\\WMALFXGFXDSP.dll", L"%SystemRoot%\\System32\\SysFxUI.dll"}) {
+		error = verifyModule( state, document, path, SystemInfModuleRole::CAPX_DLL) ;
+		// 片方だけの成功を採用しない
+		if( error != 0U) {
+			return error ;
+		}
+	}
+
+	return 0U ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 全SYSTEM registry行を元scope/閉型/実moduleへ結びます
  * @param[in,out] state 全原行と共有registry予算を持つ検査です
  * @param[in] effect 同原document/文脈の一行です
@@ -2930,6 +3041,11 @@ NativeError verifyPciBridgeInboxEffects( EffectState &state)
 //------------------------------------------------------------------------------
 NativeError verifyRegistry( EffectState &state, const SystemInfEffect &effect)
 {
+	// 同じ機器節の全登録と二つの実体を照合済みの場合だけ、一般のHKCR規則と区別する
+	if( isCapXRegistry( state.api, effect.source)) {
+		return 0U ;
+	}
+
 	// PCIブリッジの元行と所有先は同梱二文書の全作用から検査済みです
 	if( state.api.pciBridgePciDocument != 0U &&
 	   effect.source.document == state.api.pciBridgePciDocument) {
@@ -3251,7 +3367,7 @@ NativeError verifyRelations( EffectState &state)
 
 		const auto &v = effect.row.values ;	// 既全field検査済みの元dataです
 		// 元の不正/不一致又は不足を成功へ補完しません
-		if( v.size() == 5U &&
+		if( !isCapXRegistry( state.api, effect.source) && v.size() == 5U &&
 		   same( v[0], L"HKCR")) {	// 不明/不一致の元値を成功や別scopeへ補完しません
 			const auto parts =
 				// 元field/型の全消費を確認する局所位置又は閉じた分類です
@@ -3782,6 +3898,11 @@ NativeError inspectSystemInfEffects( std::span<const SystemInfSection> seeds,
 	// 起動サービスの型を許可する前に、選択で到達したWindows PCIの全作用を照合します
 	if( error == 0U) {
 		error = verifyPciBridgeInboxEffects( state) ;
+	}
+
+	// 機器別の標準音声登録を一般の媒体作用から区別する前に全欄を照合する
+	if( error == 0U) {
+		error = verifyCapXEffects( state) ;
 	}
 
 	// 列挙不成立なら型/実体の一部成功を返しません

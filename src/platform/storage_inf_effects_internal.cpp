@@ -2,7 +2,7 @@
 /**
  * @file storage_inf_effects_internal.cpp
  * @brief 元storage全作用を型/所有scopeと安定service観測へ結びます
- * @version 01.42.00
+ * @version 01.42.01
  * @date 2026/11/15
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -64,6 +64,7 @@
  * Ver.01.40.00 Shunji Ogawa  2026/11/27  Display登録処理が読むSoftwareComponentクラスを観測
  * Ver.01.41.00 Shunji Ogawa  2026/11/27  選択DisplayのOpenCL登録値と共有の旧マーカーを観測
  * Ver.01.42.00 Shunji Ogawa  2026/12/03  音声子の旧署名と共有COM・サービスの現用観測を結合
+ * Ver.01.42.01 Shunji Ogawa  2026/12/25  旧共有登録と候補の対応不一致を区別
  * </pre>
  *
  * @note 既SYSTEM policyを変更せず、PACKAGEは同由来のまま扱います。実registry/SCM変更はありません
@@ -4458,7 +4459,7 @@ NativeError observeAudioComponentCom( std::span<const SelectedComponentComWrite>
 		if( std::ranges::count_if( candidate, [&]( const auto &target) {
 			   return sameAudioComAddress( prior, target) ;
 		   }) != 1) {
-			return UNSUPPORTED ;
+			return static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_REVISION_MISMATCH)) ;
 		}
 	}
 

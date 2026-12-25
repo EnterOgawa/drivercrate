@@ -2,7 +2,7 @@
 /**
  * @file resource.h
  * @brief DriverCrateリソースID定義
- * @version 01.56.00
+ * @version 01.56.01
  * @date 2026/10/24
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -134,6 +134,7 @@
  * Ver.01.54.00 Shunji Ogawa  2026/12/03  格納済み更新の候補版と件数の文字列IDを追加
  * Ver.01.55.00 Shunji Ogawa  2026/12/24  準備できない更新の一覧と除外操作の識別子を追加
  * Ver.01.56.00 Shunji Ogawa  2026/12/24  音声機能の事前注意と復旧案内を追加
+ * Ver.01.56.01 Shunji Ogawa  2026/12/25  音声の登録移行を保留する理由を追加
  * </pre>
  *
  * @note Win32 control、icon、および日本語文字列のresource IDを定義します
@@ -1099,6 +1100,8 @@
 #define IDS_DETAIL_AUDIO_SELECTION 9112
 // 現用のサービスや共有COMの照合が成立しない状態
 #define IDS_DETAIL_AUDIO_OWNERSHIP 9113
+// 現用の共有登録を更新後も維持できない場合の保留理由
+#define IDS_DETAIL_AUDIO_CHANGED 9199
 // 元機器・取得の再照合が成立しない状態
 #define IDS_DETAIL_AUDIO_RECHECK 9114
 // 端末での順位・現用所有は確認し、導入は保留する状態

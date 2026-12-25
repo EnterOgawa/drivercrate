@@ -2,7 +2,7 @@
 /**
  * @file official_driver_rank.cpp
  * @brief 公式driverのPnP具体性およびrank非退行判定実装
- * @version 01.02.03
+ * @version 01.02.05
  * @date 2026/09/04
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -32,6 +32,8 @@
  * Ver.01.02.01 Shunji Ogawa  2026/11/11  宣言・定義の独立契約と参照省略禁止へコメントを整合
  * Ver.01.02.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.02.03 Shunji Ogawa  2026/11/13  bounded opaque PnP IDのrank照合と限定回帰を接続
+ * Ver.01.02.04 Shunji Ogawa  2026/12/25  一覧間の重複時に同じハードウェアIDと完全順位を要求
+ * Ver.01.02.05 Shunji Ogawa  2026/12/25  複数行の順位照合を追加
  * </pre>
  *
  * @note Windowsが返したrank値を再計算せず、IDの完全一致と非退行だけをallocationなしで判定します
@@ -359,7 +361,6 @@ bool evaluateOfficialDriverRank( const OfficialDriverRankEvidence &evidence,
 		validateIdentifiers( evidence.deviceHardwareIds, MAXIMUM_DEVICE_HARDWARE_IDS) &&
 		validateIdentifiers( evidence.deviceCompatibleIds, MAXIMUM_DEVICE_COMPATIBLE_IDS) &&
 		validateIdentifiers( evidence.candidateIds, MAXIMUM_CANDIDATE_IDS) &&
-		identifiersDisjoint( evidence.deviceHardwareIds, evidence.deviceCompatibleIds) &&
 		(initialInstall ? evidence.currentMatchingDeviceId.empty() && !evidence.currentRank
 						: isValidIdentifier( evidence.currentMatchingDeviceId)) ;
 	// classやIDの根拠が不正なら比較を成立させず、監査不能の結果を残す
@@ -367,6 +368,22 @@ bool evaluateOfficialDriverRank( const OfficialDriverRankEvidence &evidence,
 	   (evidence.currentState != OfficialDriverRankCurrentState::KNOWN_DRIVER && !initialInstall)) {
 		audit.decision = OfficialDriverRankDecision::INVALID_EVIDENCE ;
 		return false ;
+	}
+
+	// 両一覧に同じIDがある場合は、同じ単独のハードウェアIDと完全順位を持つ更新だけを比較する
+	if( !identifiersDisjoint( evidence.deviceHardwareIds, evidence.deviceCompatibleIds)) {
+		const auto position =
+			findIdentifierPosition( evidence.currentMatchingDeviceId, evidence.deviceHardwareIds,
+								   evidence.deviceCompatibleIds) ;	// 元のハードウェアID位置
+		// Windowsの照合種別と位置が一致しない場合は互換IDとの曖昧性を解消できない
+		if( initialInstall || !evidence.currentRank ||
+		   evidence.currentRank != evidence.candidateRank || evidence.candidateIds.size() != 1U ||
+		   !stringsEqual( evidence.currentMatchingDeviceId, evidence.candidateIds.front()) ||
+		   position.kind != PnpIdentifierKind::HARDWARE_ID ||
+		   (*evidence.currentRank & IDENTIFIER_SCORE_MASK) != position.index) {
+			audit.decision = OfficialDriverRankDecision::INVALID_EVIDENCE ;
+			return false ;
+		}
 	}
 
 	// 異なるdriver classの候補はrank比較の良否に関係なく対象外とする
@@ -453,6 +470,52 @@ bool evaluateOfficialDriverRank( const OfficialDriverRankEvidence &evidence,
 
 	audit.decision = OfficialDriverRankDecision::APPLICABLE ;
 	return true ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 端末の二つのID一覧が同じ識別子を含むか調べる
+ * @param[in] hardware 端末のハードウェアID一覧
+ * @param[in] compatible 端末の互換ID一覧
+ * @return 一覧間の重複があり選択行を確認する場合はtrue
+ */
+//------------------------------------------------------------------------------
+bool requiresDriverRankModel( std::span<const std::wstring> hardware,
+							 std::span<const std::wstring> compatible) noexcept
+{
+	return !identifiersDisjoint( hardware, compatible) ;
+}
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 端末のIDが重複するときだけ元INFに属する唯一最良の選択行で順位を判定する
+ * @param[in] evidence 元の候補一覧と端末の順位根拠
+ * @param[in] modelIds Windowsの選択行の全ID。重複がない場合は空でもよい
+ * @param[out] audit 不整合時は根拠不正を保持する判定結果
+ * @return 順位を判定できた場合はtrue。適用可否は判定結果で確認する
+ */
+//------------------------------------------------------------------------------
+bool evaluateOfficialDriverModelRank( OfficialDriverRankEvidence	   evidence,
+									 std::span<const std::wstring> modelIds,
+									 OfficialDriverRankAudit	  &audit) noexcept
+{
+	// 端末側に重複があるときは非選択行のIDを順位の根拠に含めない
+	if( requiresDriverRankModel( evidence.deviceHardwareIds, evidence.deviceCompatibleIds)) {
+		// 元一覧の不整合や行の欠落、複数IDを先頭要素の抽出で隠さない
+		if( modelIds.size() != 1U ||
+		   !validateIdentifiers( evidence.candidateIds, MAXIMUM_CANDIDATE_IDS) ||
+		   !std::ranges::any_of( evidence.candidateIds, [&]( const auto &id) {
+			   return stringsEqual( id, modelIds.front()) ;
+		   })) {
+			audit		   = {} ;
+			audit.decision = OfficialDriverRankDecision::INVALID_EVIDENCE ;
+			return false ;
+		}
+
+		evidence.candidateIds = modelIds ;
+	}
+
+	return evaluateOfficialDriverRank( evidence, audit) ;
 }
 
 } // namespace drivercrate

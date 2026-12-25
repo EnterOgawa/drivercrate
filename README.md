@@ -119,6 +119,7 @@ Windowsのドライバークラスと配布情報をもとに、デバイスの�
 
 ## 📚 もっと詳しく
 
+- [1.0.43の変更点](docs/release-notes-1.0.43.md)
 - [1.0.41の変更点](docs/release-notes-1.0.41.md)
 - [1.0.35の変更点](docs/release-notes-1.0.35.md)
 - [1.0.31の変更点](docs/release-notes-1.0.31.md)

@@ -2,7 +2,7 @@
 /**
  * @file main_window_assessment.cpp
  * @brief Device観測と全候補の詳細表示・一候補の明示選択
- * @version 01.28.00
+ * @version 01.28.01
  * @date 2026/09/15
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -53,6 +53,7 @@
  * Ver.01.26.00 Shunji Ogawa  2026/11/29  端末適合性の検査結果を詳細の要約に表示
  * Ver.01.27.00 Shunji Ogawa  2026/12/03  音声コンポーネントの確認状態と現用設定を候補詳細に表示
  * Ver.01.28.00 Shunji Ogawa  2026/12/24  推奨表示から同じ機器の旧版を明示選択できるように変更
+ * Ver.01.28.01 Shunji Ogawa  2026/12/25  既存音声登録の不一致を候補詳細に表示
  * </pre>
  *
  * @note UI thread限定。固定理由と診断だけを表示し、取得・導入・同意を実行しない
@@ -1474,6 +1475,10 @@ bool MainWindow::showSelectedCandidateDetails()
 						audio.diagnostic ==
 							static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_REVISION_MISMATCH))
 					? IDS_DETAIL_AUDIO_NOT_NEWER
+				: audio.stage == AudioComponentAuditStage::OWNERSHIP &&
+						audio.diagnostic ==
+							static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_REVISION_MISMATCH))
+					? IDS_DETAIL_AUDIO_CHANGED
 					: AUDIO_MESSAGES[audioIndex] ;
 			explanation		 = loadString( audioResource) ;
 			entry.columns[4] = explanation ;

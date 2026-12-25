@@ -2,7 +2,7 @@
 /**
  * @file inf_dependency_native_api_tests.cpp
  * @brief 架空OS・署名・Storeと実fileでnative障害を再現する専用試験
- * @version 01.28.00
+ * @version 01.29.00
  * @date 2026/10/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -56,6 +56,7 @@
  * Ver.01.26.00 Shunji Ogawa  2026/11/29  同梱PCI ASPMの四参照と機器相対レジストリ作用を回帰
  * Ver.01.27.00 Shunji Ogawa  2026/11/29  標準PCIブリッジの全作用と稼働中の起動サービスを回帰
  * Ver.01.28.00 Shunji Ogawa  2026/12/03  標準音声INFの読取り境界と実機の確認入口を追加
+ * Ver.01.29.00 Shunji Ogawa  2026/12/25  標準音声CapXの全登録欄と両DLLの拒否を検証
  * </pre>
  *
  * @note この専用targetではtrust／OS APIを全て架空化する。実署名・実device・導入の測定ではない
@@ -4652,6 +4653,159 @@ void typedPciBridgeInboxCases( TestContext &context)
 
 //------------------------------------------------------------------------------
 /**
+ * @brief 標準CapXの二つのAPOと設定画面の登録を組み立て、各欄の差し替えを拒否する
+ * @param[in,out] context 同期試験の成否を受け取る集計
+ * @note 登録操作や実ファイル参照はせず、署名と実体の検査結果だけを模擬する
+ */
+//------------------------------------------------------------------------------
+void typedCapXCases( TestContext &context)
+{
+	const SystemInfSection	  seed{2U,
+								   L"mssysfx.CopyFilesAndRegisterCapX",
+								   SystemInfContext::DEVICE,
+								   SystemInfContext::DEVICE,
+								   {}} ;	// 架空の署名文書で選択する元節
+	std::vector<SystemInfRow> install{{0U, L"CopyFiles", {L"FX.CopyList"}},
+									  {1U, L"AddReg", {L"FXCapX.AddReg"}}} ;	// 元の二行
+	std::vector<SystemInfRow> rows ;											// 全登録を元順に保持する
+	// 同期中だけ行列を借用し、空の値名と型も独立した欄として追加する
+	const auto add = [&rows]( std::wstring path, std::wstring name, std::wstring value,
+							 std::wstring type = L"") {
+		rows.push_back(
+			{static_cast<std::uint32_t>( rows.size()), {}, {L"HKCR", path, name, type, value}}) ;
+	} ;
+	const std::wstring dsp = L"%SystemRoot%\\System32\\WMALFXGFXDSP.dll" ;	// APOの登録先
+	const std::wstring ui  = L"%SystemRoot%\\System32\\SysFxUI.dll" ;		// 設定画面の登録先
+	// ローカルとグローバルの二つの処理オブジェクトへ同じ接続上限を設定する
+	for( const bool local : {true, false}) {
+		const std::wstring id	  = local ? L"{C9453E73-8C5C-4463-9984-AF8BAB2F5447}"
+										  : L"{13AB3EBD-137E-4903-9D89-60BE8277FD17}" ;	// 固定のクラス
+		const auto		   server = L"CLSID\\" + id + L"\\InProcServer32" ;				// クラス別の登録先
+		const auto apo = L"AudioEngine\\AudioProcessingObjects\\" + id ;				// エンジンが読む属性
+		add( L"CLSID\\" + id, L"", local ? L"WM LFX APO" : L"WM GFX APO") ;
+		add( server, L"", dsp, L"0x00020000") ;
+		add( server, L"ThreadingModel", L"Both") ;
+		add( apo, L"FriendlyName", local ? L"WM audio LFX APO" : L"WM audio GFX APO") ;
+		add( apo, L"Copyright", L"Copyright Microsoft") ;
+		// 九つの数値は全て同じDWORD型で原順を保持する
+		for( const std::wstring_view name :
+			{L"MajorVersion", L"MinorVersion", L"Flags", L"MinInputConnections",
+			 L"MaxInputConnections", L"MinOutputConnections", L"MaxOutputConnections",
+			 L"MaxInstances", L"NumAPOInterfaces"}) {
+			add( apo, std::wstring{name},
+				name == L"Flags"		  ? L"0x0000000d"
+				: name == L"MaxInstances" ? L"0xffffffff"
+										  : L"1",
+				L"0x00010001") ;
+		}
+
+		add( apo, L"APOInterface0", L"{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}") ;
+	}
+
+	const std::wstring page = L"CLSID\\{5860E1C5-F95C-4a7a-8EC8-8AEF24F379A1}" ;	// 設定画面のクラス
+	const std::wstring app	= L"{A7D2EC8B-B70F-434C-A0CE-0DF324805F7D}" ;			// 設定画面の登録識別子
+	const std::wstring face =
+		L"Interface\\{E6DB299B-B925-415A-879B-4A76D072F39A}" ;					// 設定画面の生成元
+	const std::wstring lib	   = L"{87D5F036-FAC3-4390-A1E8-DFA8A62C09E7}" ;	// 型ライブラリの識別子
+	const auto		   version = L"TypeLib\\" + lib + L"\\1.0" ;				// 版を含む登録先
+	add( page, L"", L"CplPage Class") ;
+	add( page + L"\\InProcServer32", L"", ui, L"0x00020000") ;
+	add( page + L"\\InProcServer32", L"ThreadingModel", L"Apartment") ;
+	add( page + L"\\Programmable", L"", L"") ;
+	add( L"AppID\\SysFxUi.DLL", L"AppID", app) ;
+	add( L"AppID\\" + app, L"", L"SysFxUi") ;
+	add( face, L"", L"IMyPageFactory") ;
+	add( face + L"\\ProxyStubClsid", L"", L"{00020424-0000-0000-C000-000000000046}") ;
+	add( face + L"\\ProxyStubClsid32", L"", L"{00020424-0000-0000-C000-000000000046}") ;
+	add( face + L"\\TypeLib", L"", lib) ;
+	add( face + L"\\TypeLib", L"Version", L"1.0") ;
+	add( L"TypeLib\\" + lib, L"", L"") ;
+	add( version, L"", L"SysFxUi 1.0 Type Library") ;
+	add( version + L"\\0", L"", L"") ;
+	add( version + L"\\0\\win32", L"", L"SysFxUi 1.0 Type Library") ;
+	add( version + L"\\0\\win32", L"", ui, L"0x00020000") ;
+	add( version + L"\\FLAGS", L"", L"0") ;
+	add( version + L"\\HELPDIR", L"", L"%SystemRoot%\\System32", L"0x00020000") ;
+
+	// 書き換えた入力をこの同期試行中だけ借用し、失敗時の部分結果も検査する
+	const auto check = [&]( bool accept, std::uint64_t document = 2U, std::wstring_view deny = {}) {
+		std::size_t				  count{} ;	// 共有登録行数
+		std::vector<std::wstring> modules ;	// 参照する実体の順序
+		SystemInfEffectApi		  api ;		// 試行ごとに独立した操作
+		api.registryRows		 = &count ;
+		api.wdmAudioCapXDocument = document ;
+		// 同じ元文書だけを同期中に参照する
+		api.read = [&]( const SystemInfSection	 &section,
+					   std::vector<SystemInfRow> &out) -> NativeError {
+			// 同じ署名文書の二節以外に登録内容を返さない
+			if( section != seed && section.name != L"FXCapX.AddReg") {
+				return E_INVALIDARG ;
+			}
+
+			out = section == seed ? install : rows ;
+			return 0U ;
+		} ;
+		// 指定した実体の拒否を元の証明エラーとして返す
+		api.module = [&]( std::uint64_t id, std::wstring_view path) -> NativeError {
+			modules.emplace_back( path) ;
+			return id == seed.document && path != deny
+					   ? 0U
+					   : static_cast<NativeError>( TRUST_E_BAD_DIGEST) ;
+		} ;
+		api.legacyRegistry = []( const SystemInfEffect &, bool) -> NativeError { return E_NOTIMPL ; } ;
+		api.service		   = []( std::wstring_view, SystemServiceEvidence &) -> NativeError {
+			   return E_NOTIMPL ;
+		} ;
+		SystemInfEffects result ;		// 完全成功時の全行
+		std::uint32_t	 stage{} ;		// 最初の拒否段階
+		std::uint32_t	 observed{} ;	// 拒否した実体の役割
+		const auto		 error =
+			// 判定結果
+			inspectSystemInfEffects( std::span{&seed, 1U}, api, result, stage, observed) ;
+		// 正例は両DLLと全登録を独立に要求する
+		if( accept) {
+			DRIVERCRATE_EXPECT( context, error == 0U && count == 48U && modules.size() == 2U &&
+											modules[0] == dsp && modules[1] == ui &&
+											result.effects.size() == 50U &&
+											result.copySections.size() == 1U &&
+											result.copySections.front() == seed) ;
+		} else {
+			DRIVERCRATE_EXPECT( context, error != 0U && result.effects.empty() &&
+											result.copySections.empty()) ;
+		}
+
+		// 実体の証明失敗を成功や一般の構文拒否に変えない
+		if( !deny.empty()) {
+			DRIVERCRATE_EXPECT(
+				context, error == static_cast<NativeError>( TRUST_E_BAD_DIGEST) &&
+							 stage == static_cast<std::uint32_t>( SystemInfDiagnosticStage::MODULE)) ;
+		}
+	} ;
+	check( true) ;
+	check( false, 0U) ;
+	check( false, 3U) ;
+	check( false, 2U, ui) ;
+	check( false, 2U, dsp) ;
+	// 全登録の各欄を一つずつ変え、空欄を含めて差異を検出する
+	for( auto &row : rows) {
+		// 同期試行ごとに変更を戻し、別の不一致で拒否を代用しない
+		for( auto &value : row.values) {
+			const auto original = value ;	// 空欄以外は長さを保ってダイジェストの相違を検査する
+			value.replace( 0U, 1U, value.starts_with( L'X') ? L"Y" : L"X") ;
+			check( false) ;
+			value = original ;
+		}
+	}
+
+	install.front().values.front() = L"Other.CopyList" ;
+	check( false) ;
+	install.front().values.front() = L"FX.CopyList" ;
+	rows.pop_back() ;
+	check( false) ;
+}
+
+//------------------------------------------------------------------------------
+/**
  * @brief 同梱WinUSBの三選択節、相対値およびサービス実体を同じ文書で要求することを確認します
  * @param[in,out] context 同じ試験processの集計です
  * @note 文書と実体の証拠を架空化し、端末のサービス設定を読み取らずに検査します
@@ -5530,6 +5684,7 @@ int main( int argc, char **argv)
 		drivercrate::test::typedNvmeInboxCases( context) ;
 		drivercrate::test::typedNetPciAspmInboxCases( context) ;
 		drivercrate::test::typedPciBridgeInboxCases( context) ;
+		drivercrate::test::typedCapXCases( context) ;
 		drivercrate::test::typedWinUsbInboxCases( context) ;
 		drivercrate::test::rangedStoragePowerCases( context) ;
 		drivercrate::test::storagePowerChangeCases( context) ;

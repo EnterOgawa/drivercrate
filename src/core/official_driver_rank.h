@@ -2,7 +2,7 @@
 /**
  * @file official_driver_rank.h
  * @brief 公式driverのPnP具体性およびrank非退行判定定義
- * @version 01.02.05
+ * @version 01.02.06
  * @date 2026/09/04
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -34,6 +34,7 @@
  * Ver.01.02.03 Shunji Ogawa  2026/11/13  元適用性errorへ固定失敗leafとcode由来だけを接続
  * Ver.01.02.04 Shunji Ogawa  2026/11/19  独自クラスの登録読取り失敗を専用段階へ追加
  * Ver.01.02.05 Shunji Ogawa  2026/11/23  同梱INF委譲の読取り失敗を診断段階へ追加
+ * Ver.01.02.06 Shunji Ogawa  2026/12/25  複数行の順位照合を追加
  * </pre>
  *
  * @note SetupAPIが算出したrankと端末内PnP IDだけを比較し、versionや日付で適用性を補完しません。実PnP IDを結果へ複写しません
@@ -382,5 +383,29 @@ struct OfficialDriverRankAudit {
 //------------------------------------------------------------------------------
 [[nodiscard]] bool evaluateOfficialDriverRank( const OfficialDriverRankEvidence &evidence,
 											  OfficialDriverRankAudit		   &audit) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 端末の二つのID一覧が同じ識別子を含むか調べる
+ * @param[in] hardware 端末のハードウェアID一覧
+ * @param[in] compatible 端末の互換ID一覧
+ * @return 一覧間の重複があり選択行を確認する場合はtrue
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool requiresDriverRankModel( std::span<const std::wstring> hardware,
+										   std::span<const std::wstring> compatible) noexcept ;
+
+//------------------------------------------------------------------------------
+/**
+ * @brief 端末のIDが重複するときだけ元INFに属する唯一最良の選択行で順位を判定する
+ * @param[in] evidence 元の候補一覧と端末の順位根拠
+ * @param[in] modelIds Windowsの選択行の全ID。重複がない場合は空でもよい
+ * @param[out] audit 不整合時は根拠不正を保持する判定結果
+ * @return 順位を判定できた場合はtrue。適用可否は判定結果で確認する
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool evaluateOfficialDriverModelRank( OfficialDriverRankEvidence	 evidence,
+												   std::span<const std::wstring> modelIds,
+												   OfficialDriverRankAudit		&audit) noexcept ;
 
 } // namespace drivercrate

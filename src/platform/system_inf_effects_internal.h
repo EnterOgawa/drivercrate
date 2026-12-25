@@ -2,7 +2,7 @@
 /**
  * @file system_inf_effects_internal.h
  * @brief 同選択SYSTEM原文の型付き作用と不変tupleの内部契約です
- * @version 01.16.00
+ * @version 01.17.00
  * @date 2026/11/13
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -37,6 +37,7 @@
  * Ver.01.14.00 Shunji Ogawa  2026/11/27  Display補助サービスの有効名とSCM保護の読取を追加
  * Ver.01.15.00 Shunji Ogawa  2026/11/29  NetのPCI ASPMに必要な同梱二文書を区別
  * Ver.01.16.00 Shunji Ogawa  2026/11/29  PCIブリッジの委譲元と末端の文書を区別
+ * Ver.01.17.00 Shunji Ogawa  2026/12/25  標準音声CapXの文書識別と実体拒否の分類を追加
  * </pre>
  *
  * @note NativeLoaderが検証済みSYSTEM/INBOX/Storeの正確な選択だけを渡します。公開許可DTOではありません
@@ -152,6 +153,8 @@ enum class SystemInfModuleRole : std::uint32_t {
 	EXISTING_SERVICE = 5U,
 	/// 同DDInstallのNTMPDriverと同serviceの実体です
 	STREAM_SYS = 6U,
+	/// 正規の音声処理又は設定画面の実体です
+	CAPX_DLL = 7U,
 } ;
 /** @brief 元APIの一行を所有し任意本文を一般logへ出さない内部値です */
 struct SystemInfRow {
@@ -378,6 +381,8 @@ struct SystemInfEffectApi {
 	std::uint64_t											  pciBridgePciDocument{} ;
 	/// 収集で署名とStoreの同一性を確認した正規winusb.infのIDです。該当しないときは0です
 	std::uint64_t											  winUsbInboxDocument{} ;
+	/// 標準音声CapXの機器節に到達し、署名とStoreを確認したwdmaudio.infです。対象外なら0
+	std::uint64_t											  wdmAudioCapXDocument{} ;
 } ;
 /** @brief 一つのストレージ電源設定の元ValueRangeと既定値です */
 struct RangedStoragePowerSetting {

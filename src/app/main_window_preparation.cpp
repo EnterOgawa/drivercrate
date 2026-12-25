@@ -2,7 +2,7 @@
 /**
  * @file main_window_preparation.cpp
  * @brief 公式配布物の取得確認と結果表示
- * @version 01.21.00
+ * @version 01.21.01
  * @date 2026/09/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -63,6 +63,7 @@
  * Ver.01.20.01 Shunji Ogawa  2026/12/02  通常取得した配置付きSFXの保留を元候補の詳細に反映
  * Ver.01.20.02 Shunji Ogawa  2026/12/02  集約前の索引診断件数を取得と検査の詳細へ反映
  * Ver.01.21.00 Shunji Ogawa  2026/12/24  準備未成立の対象と理由を一覧表示し明示操作で成立分だけ選び直す
+ * Ver.01.21.01 Shunji Ogawa  2026/12/25  準備失敗一覧を選択した音声子の所有と設定保持の観測へ結合
  * </pre>
  *
  * @note UI thread専用です。Payload URL・端末識別子は非表示で、EULA内のURLは文字列に限ります
@@ -291,11 +292,13 @@ UINT preparationStateResource( const OfficialPreparationItemState state) noexcep
  * @brief 一つの取得対象で確認できた停止段階と元の診断コードを返す
  * @param[in] result 元選択と同じ操作の確定結果
  * @param[in] target 準備前に記録した配布物の識別子。空の場合は未確認とする
+ * @param[in] identity 準備前に選択した候補の識別子
  * @return 表示する文字列の識別子と元エラー。複数機器の判定を区別できない場合は原因を断定しない
  */
 //------------------------------------------------------------------------------
 std::pair<UINT, NativeError> preparationIssue( const OfficialPreparationOperationResult &result,
-											  const std::wstring					   &target)
+											  const std::wstring					   &target,
+											  const std::wstring					   &identity)
 {
 	const auto item =
 		// 対応する取得
@@ -321,6 +324,32 @@ std::pair<UINT, NativeError> preparationIssue( const OfficialPreparationOperatio
 	// 監査結果の欠落時は未確認を保つ
 	if( audit == result.auditReports.end()) {
 		return {IDS_PREP_ISSUE_UNKNOWN, 0} ;
+	}
+
+	// 共有配布物でも選択した音声子自身に結び付いた観測だけを表示する
+	const auto selected =
+		std::ranges::find( audit->candidates, identity,
+						  &OfficialPreparationCandidateAudit::identity) ;	// 元の候補に限定した監査行
+	// 音声サービスの所有と設定保持の保留を一般の適合失敗と区別する
+	if( selected != audit->candidates.end()) {
+		const auto &audio = selected->audit.audioComponent ;	// 選択した一台の観測
+		// 旧登録の移行不一致を一般の所有確認失敗から分ける
+		if( audio.stage == AudioComponentAuditStage::OWNERSHIP) {
+			return {audio.diagnostic ==
+							static_cast<NativeError>( HRESULT_FROM_WIN32( ERROR_REVISION_MISMATCH))
+						? IDS_DETAIL_AUDIO_CHANGED
+						: IDS_DETAIL_AUDIO_OWNERSHIP,
+					audio.diagnostic} ;
+		}
+
+		// 読取り成功だけでは導入できないため保持を確認できない現在設定を示す
+		if( audio.stage == AudioComponentAuditStage::OBSERVED) {
+			return {audio.hasDependencies && audio.hasRecovery ? IDS_DETAIL_AUDIO_PENDING_BOTH
+					: audio.hasDependencies ? IDS_DETAIL_AUDIO_PENDING_DEPENDENCIES
+					: audio.hasRecovery		? IDS_DETAIL_AUDIO_PENDING_RECOVERY
+											: IDS_DETAIL_AUDIO_OBSERVED,
+					0} ;
+		}
 	}
 
 	// 内容検査が成立しない場合は機器別の照合へ進んだと表現しない
@@ -1077,7 +1106,7 @@ void MainWindow::continuePreparedInstall( const OfficialPreparationOperationResu
 			}) ;
 			auto [label, error] =
 				// 確認できた停止理由
-				preparationIssue( result, binding->targetIdentity) ;
+				preparationIssue( result, binding->targetIdentity, binding->candidateIdentity) ;
 			// 適合する候補の選び直しは取得エラーと区別する
 			if( resolution.state != PreparedInstallResolutionState::NOT_READY) {
 				label = resolution.state == PreparedInstallResolutionState::AMBIGUOUS

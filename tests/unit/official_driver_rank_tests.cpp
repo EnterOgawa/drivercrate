@@ -2,7 +2,7 @@
 /**
  * @file official_driver_rank_tests.cpp
  * @brief 公式driver rank監査単体試験実装
- * @version 01.01.04
+ * @version 01.01.06
  * @date 2026/09/04
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -32,6 +32,8 @@
  * Ver.01.01.02 Shunji Ogawa  2026/11/12  コメント末尾と初回履歴の表記を統一
  * Ver.01.01.03 Shunji Ogawa  2026/11/13  bounded opaque PnP IDのrank照合と限定回帰を接続
  * Ver.01.01.04 Shunji Ogawa  2026/11/19  元Models全IDと選択一行の順位評価の差を確認
+ * Ver.01.01.05 Shunji Ogawa  2026/12/25  一覧間の重複と順位差を回帰確認
+ * Ver.01.01.06 Shunji Ogawa  2026/12/25  複数行の元一覧と選択行の一致を回帰確認
  * </pre>
  *
  * @note 架空PnP IDとrankを使用し、実deviceまたはSetupAPIへ依存しません
@@ -206,6 +208,45 @@ void runOfficialDriverRankTests( TestContext &context)
 		DRIVERCRATE_EXPECT( context, evaluateOfficialDriverRank( makeEvidence( fixture), audit)) ;
 		DRIVERCRATE_EXPECT( context,
 						   audit.decision == OfficialDriverRankDecision::OVERALL_RANK_REGRESSION) ;
+	}
+	{
+		RankFixture fixture ;	// 列挙順を維持したまま両一覧の共通IDを照合する
+		fixture.hardwareIds		  = {L"Specific", L"Shared"} ;
+		fixture.compatibleIds	  = {L"shared", L"Generic"} ;
+		fixture.candidateIds	  = {L"SHARED"} ;
+		fixture.currentMatchingId = L"Shared" ;
+		fixture.currentRank		  = 0x00ff0001U ;
+		fixture.candidateRank	  = fixture.currentRank ;
+		OfficialDriverRankAudit audit ;	// 順位と位置を含む監査結果
+		DRIVERCRATE_EXPECT( context, evaluateOfficialDriverRank( makeEvidence( fixture), audit)) ;
+		DRIVERCRATE_EXPECT( context, audit.decision == OfficialDriverRankDecision::APPLICABLE) ;
+		DRIVERCRATE_EXPECT( context, audit.candidatePosition.index == 1U) ;
+		const auto row		 = fixture.candidateIds ;	// Windowsが固定した一行のID
+		fixture.candidateIds = {L"OtherA", L"OtherB", L"Shared", L"OtherC"} ;
+		DRIVERCRATE_EXPECT( context, !evaluateOfficialDriverRank( makeEvidence( fixture), audit)) ;
+		DRIVERCRATE_EXPECT( context,
+						   evaluateOfficialDriverModelRank( makeEvidence( fixture), row, audit)) ;
+		DRIVERCRATE_EXPECT( context, audit.decision == OfficialDriverRankDecision::APPLICABLE) ;
+		DRIVERCRATE_EXPECT( context,
+						   !evaluateOfficialDriverModelRank( makeEvidence( fixture), {}, audit)) ;
+		DRIVERCRATE_EXPECT( context, !evaluateOfficialDriverModelRank( makeEvidence( fixture),
+																	 fixture.candidateIds, audit)) ;
+		fixture.candidateIds[2] = L"OtherD" ;
+		DRIVERCRATE_EXPECT( context,
+						   !evaluateOfficialDriverModelRank( makeEvidence( fixture), row, audit)) ;
+		fixture.candidateIds  = row ;
+		fixture.currentRank	  = 0x00ff0000U ;
+		fixture.candidateRank = fixture.currentRank ;
+		DRIVERCRATE_EXPECT( context, !evaluateOfficialDriverRank( makeEvidence( fixture), audit)) ;
+		fixture.currentRank	  = 0x00ff0001U ;
+		fixture.candidateRank = 0x00ff0002U ;
+		DRIVERCRATE_EXPECT( context, !evaluateOfficialDriverRank( makeEvidence( fixture), audit)) ;
+		fixture.candidateRank = fixture.currentRank ;
+		fixture.candidateIds  = {L"Specific"} ;
+		DRIVERCRATE_EXPECT( context, !evaluateOfficialDriverRank( makeEvidence( fixture), audit)) ;
+		fixture.candidateIds	  = {L"Generic"} ;
+		fixture.currentMatchingId = L"Generic" ;
+		DRIVERCRATE_EXPECT( context, !evaluateOfficialDriverRank( makeEvidence( fixture), audit)) ;
 	}
 	{
 		RankFixture fixture ;	// Hardware IDをcase違いで重複させた不正evidence fixture
