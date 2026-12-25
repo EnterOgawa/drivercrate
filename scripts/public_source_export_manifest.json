@@ -41,6 +41,7 @@
     "docs/release-notes-1.0.35.md",
     "docs/release-notes-1.0.41.md",
     "docs/release-notes-1.0.43.md",
+    "docs/release-notes-1.0.45.md",
     "docs/release-notes-1.0.6.md",
     "docs/release-notes-1.0.7.md",
     "docs/security.md",
@@ -12051,6 +12052,6 @@
     "finalAllowlist=false; this static manifest is not release approval or a fresh build result.",
     "Native Debug/Release, required tests, quality and static analysis of the frozen snapshot remain separate.",
     "Previous results and signatures do not establish acceptance of new source or executable bytes.",
-    "CMakeLists.txt is the public 1.0.43 consumer projection. Collector and LocalIndexSigner are disabled. Static closure does not certify a build."
+    "CMakeLists.txt is the public 1.0.45 consumer projection. Collector and LocalIndexSigner are disabled. Static closure does not certify a build."
   ]
 }

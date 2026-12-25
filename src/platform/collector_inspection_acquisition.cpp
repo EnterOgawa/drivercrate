@@ -2,7 +2,7 @@
 /**
  * @file collector_inspection_acquisition.cpp
  * @brief 台帳起点の実HTML確認と一回payload取得の共通接続
- * @version 01.47.00
+ * @version 01.47.01
  * @date 2026/10/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -73,6 +73,7 @@
  * Ver.01.45.00 Shunji Ogawa  2026/12/02  規約文書の未完了転送を元配布ページの完了と分離
  * Ver.01.46.00 Shunji Ogawa  2026/12/02  同じ収集中の検証済み本体を共通取得の出力へ再利用
  * Ver.01.47.00 Shunji Ogawa  2026/12/03  一意なINF名の方式を公式Catalogの可視欄と完全対象へ結合
+ * Ver.01.47.01 Shunji Ogawa  2026/12/25  CatalogのWindows 10以降の宣言を同一の製品表記で再確認
  * </pre>
  *
  * @note 同期収集worker専用。公開bool・研究hashで公式取得根拠を復元しない
@@ -1383,6 +1384,25 @@ bool readCatalogDetailFields( std::wstring_view html, std::wstring_view expected
 			(owners[0] == 1U && owners[1] == 1U && !products->empty() && !architecture->empty())) ;
 }
 } // namespace
+//------------------------------------------------------------------------------
+/**
+ * @brief Catalogの同じWindows 10製品表記に続く「and later」を大小文字を区別せず確認する
+ * @param[in] products 同一更新の有限な詳細本文または可視製品欄を同期中だけ借用する
+ * @return Windows 10の直後または既知のリリース名に続く明示表記がある場合だけtrue
+ * @throws std::bad_alloc 比較用文字列の確保に失敗した場合
+ * @throws std::regex_error 固定比較式の処理に失敗した場合
+ * @note 他製品や別の欄をまたいで対象を広げない。最低buildと実機の適用性は別に確認する
+ */
+//------------------------------------------------------------------------------
+bool catalogHasWindows10AndLater( std::wstring_view products)
+{
+	// 製品名と継承宣言の間は既知のリリース名だけとし、各区切りを空白16文字以内に制限する
+	static const std::wregex label{
+		LR"(\bwindows\s{1,16}10(?:,?\s{1,16}(?:(?:fall\s{1,16})?creators\s{1,16}update|)"
+		LR"(anniversary\s{1,16}update|vibranium|version\s{1,16}(?:[0-9]{4}|[0-9]{2}h[12])))?)"
+		LR"(\s{1,16}and\s{1,16}later\b)"} ;
+	return std::regex_search( catalogDetailLower( products), label) ;
+}
 //------------------------------------------------------------------------------
 /**
  * @brief 同GUIDの厳密Catalog walkerで可視の製品欄とアーキテクチャ欄を確認する
@@ -2904,10 +2924,9 @@ NativeError observeDefinitionCatalogDetails( const std::wstring						 &html,
 									: html ;											// 名前選択は可視の製品欄
 		const bool	windows10 = products.find( L"Windows 10") != std::wstring::npos ;	// 原宣言です
 		const bool	windows11 = products.find( L"Windows 11") != std::wstring::npos ;	// 原宣言です
-		const bool	later =
-			windows10 && products.find( L"and later") != std::wstring::npos ;	// 継承宣言だけです
-		bool matches{} ;														// 未知を対応成功にしません
-		bool completeServer = true ;											// 一版の明記を同targetの他Server版へ流用しません
+		const bool	later	  = catalogHasWindows10AndLater( products) ;				// 同じ製品の継承宣言だけです
+		bool		matches{} ;															// 未知を対応成功にしません
+		bool		completeServer = true ;												// 一版の明記を同targetの他Server版へ流用しません
 		// 元OS集合との共通部分だけをmetadata条件とします
 		for( const auto &os : definition.catalogTargetOs) {
 			matches = matches || (os == L"WINDOWS_10" && windows10) ||
@@ -3110,7 +3129,7 @@ NativeError observePairedCatalogDetails( const std::wstring						 &html,
 	// 宣言したclient系列と、指定時だけ同更新の最低buildを照合します
 	if( (definition.catalogTargetOs[0] == L"WINDOWS_10"
 			? !windows10
-			: !windows11 && (!windows10 || product.find( L"and later") == product.npos)) ||
+			: !windows11 && !catalogHasWindows10AndLater( products)) ||
 	   (definition.clientMinimumBuild &&
 		!clientMinimumBuildFieldsMatch( products, architecture, *definition.clientMinimumBuild))) {
 		return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED) ;

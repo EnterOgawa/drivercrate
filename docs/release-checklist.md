@@ -1,4 +1,4 @@
-# Release checklist — DriverCrate 1.0.43 App
+# Release checklist — DriverCrate 1.0.45 App
 
 ## アプリの更新確認用ファイル
 
@@ -10,7 +10,7 @@
 この一覧は工程条件であり、未完了項目を過去版の成功で埋めません。最新のrelease指示は必要なsource push/tag/Release登録を含み、
 既存Publicへの反映のための汎用再承認flowは追加しません。新たなvisibility変更は別判断です。
 
-変更点は[1.0.43のリリースノート](release-notes-1.0.43.md)に記載します。
+変更点は[1.0.45のリリースノート](release-notes-1.0.45.md)に記載します。
 
 ## 今回の順序
 
@@ -20,7 +20,7 @@
 
 既存Public mainのconsumer構成を正本とし、署名付き索引と個別候補の期限分離、および回帰試験を含めます。静的閉包、開発中の試験、公開snapshot自身のfresh buildと試験を区別します。
 
-- [ ] CMake正本、VERSIONINFO、package、Release title、tag v1.0.43を一致させる。
+- [ ] CMake正本、VERSIONINFO、package、Release title、tag v1.0.45を一致させる。
 - [ ] consumerの明示集合についてpath/mode/checkout byte/SHA-256、include/fixture/文書link、license/noticeを固定する。
 - [ ] 私有source/registry/定義、work、鍵、credential、inventory、driver、build/PDB、個人絶対pathを除外する。
 - [ ] 公開mainの既履歴を親として保持する。Private履歴の混入・force・root作り直しをしない。

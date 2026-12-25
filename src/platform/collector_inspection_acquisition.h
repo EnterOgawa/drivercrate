@@ -2,7 +2,7 @@
 /**
  * @file collector_inspection_acquisition.h
  * @brief 外部台帳の一recordを生存検査取得へ接続する収集専用境界
- * @version 01.21.00
+ * @version 01.21.01
  * @date 2026/10/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -47,6 +47,7 @@
  * Ver.01.19.00 Shunji Ogawa  2026/11/29  ASUS機種別ZIPの公式一覧を読む定義用入口を追加
  * Ver.01.20.00 Shunji Ogawa  2026/11/29  ASUS機種別ZIPの元行と原期限を一回の封印取得へ結合
  * Ver.01.21.00 Shunji Ogawa  2026/12/02  同じ収集中の本体の共有状態を借用
+ * Ver.01.21.01 Shunji Ogawa  2026/12/25  CatalogのWindows 10以降の製品表記を判定する関数を宣言
  * </pre>
  *
  * @note 同期収集workerで所有し、公開JSONから取得証拠を復元しない
@@ -121,6 +122,17 @@ struct CollectorInspectionSource {
 //------------------------------------------------------------------------------
 [[nodiscard]] bool normalizeCollectorCatalogDetailVersion( std::wstring_view literal,
 														  std::wstring	   &normalized) noexcept ;
+//------------------------------------------------------------------------------
+/**
+ * @brief Catalogの同じWindows 10製品表記に続く「and later」を大小文字を区別せず確認する
+ * @param[in] products 同一更新の有限な詳細本文または可視製品欄を同期中だけ借用する
+ * @return Windows 10の直後または既知のリリース名に続く明示表記がある場合だけtrue
+ * @throws std::bad_alloc 比較用文字列の確保に失敗した場合
+ * @throws std::regex_error 固定比較式の処理に失敗した場合
+ * @note 他製品や別の欄をまたいで対象を広げない。最低buildと実機の適用性は別に確認する
+ */
+//------------------------------------------------------------------------------
+[[nodiscard]] bool catalogHasWindows10AndLater( std::wstring_view products) ;
 //------------------------------------------------------------------------------
 /**
  * @brief 同じupdateの一意な可視IDと詳細版を有限HTMLから照合します

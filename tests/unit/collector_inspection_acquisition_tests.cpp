@@ -2,7 +2,7 @@
 /**
  * @file collector_inspection_acquisition_tests.cpp
  * @brief 外部台帳の一回収集取得scopeを完全非通信で検証する独立試験
- * @version 01.16.00
+ * @version 01.16.01
  * @date 2026/10/06
  * @author Shunji Ogawa
  * @copyright Copyright (c) 2026 EnterSystem CO.,LTD.
@@ -42,6 +42,7 @@
  * Ver.01.14.01 Shunji Ogawa  2026/12/22  収集HTMLの媒体型と受信待ちをJSON・配布から区別して検証
  * Ver.01.15.00 Shunji Ogawa  2026/12/23  収集HTMLと転送先の短い受信上限を検証
  * Ver.01.16.00 Shunji Ogawa  2026/12/23  探索の全待機上限と配布物の受信上限を個別に検証
+ * Ver.01.16.01 Shunji Ogawa  2026/12/25  Catalogの大小文字差と別製品の以降表記を取得前に区別
  * </pre>
  *
  * @note 全HTTP／DNSをfixtureへ置換し、実network・導入・Taskを使用しない
@@ -1203,7 +1204,7 @@ std::vector<ServerProductCatalogCase> serverProductCatalogCases()
 
 //------------------------------------------------------------------------------
 /**
- * @brief 実acquireDefinitionへ明示Server集合を渡し取得前のmetadata拒否を確認します
+ * @brief 実acquireDefinitionへ明示OS集合を渡し取得前のmetadata拒否を確認します
  * @param[in] systems 同targetが宣言するexact Server/client集合です
  * @param[in] details 同updateの架空原details本文です。原応答を変更せず渡します
  * @param[in] accepted 同metadataの受理期待です。内容/CAT/導入成功ではありません
@@ -1309,13 +1310,23 @@ void runDefinitionServerCatalogCase(
 
 //------------------------------------------------------------------------------
 /**
- * @brief 四Server版とhidden/数値参照/部分宣言のnative取得前境界を固定します
+ * @brief Clientの継承表記、四Server版とhidden/数値参照/部分宣言のnative取得前境界を固定します
  * @throws std::runtime_error 実fake I/Oの期待が異なる場合です
- * @note client/default試験は既runDefinitionsのままです。mixed成功はServer metadataだけです
+ * @note mixed成功はServer metadataだけです
  */
 //------------------------------------------------------------------------------
 void runDefinitionServerCatalog()
 {
+	// 同一の製品表記だけを継承し、他の製品や別欄の宣言では配布票に進まない
+	runDefinitionServerCatalogCase(
+		{L"WINDOWS_11"}, "AMD64 Windows 10 Creators Update and Later Servicing Drivers", true) ;
+	runDefinitionServerCatalogCase( {L"WINDOWS_11"}, "AMD64 Windows 10, Vibranium and later", true) ;
+	runDefinitionServerCatalogCase( {L"WINDOWS_11"},
+								   "AMD64 Windows 10, Windows Server 2022 and later", false) ;
+	runDefinitionServerCatalogCase( {L"WINDOWS_11"}, "AMD64 Windows 10</span><span>and later",
+								   false) ;
+	runDefinitionServerCatalogCase( {L"WINDOWS_11"},
+								   "AMD64 Windows 10 Creators Update and laterally", false) ;
 	// 四版を個別に明示し、他のServer版やclientから成功を借りません
 	for( const auto *year : {"2016", "2019", "2022", "2025"}) {
 		const std::string  narrowYear{year} ;	// 固定ASCII四桁だけです
